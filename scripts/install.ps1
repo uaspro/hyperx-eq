@@ -69,13 +69,16 @@ Write-Host "Registered Start Menu shortcut -> $shortcutPath" -ForegroundColor Gr
 $ngenuityPrefs = Join-Path $env:APPDATA "NGENUITY\preferences.json"
 if ($PresetName -and -not (Test-Path $configPath) -and (Test-Path $ngenuityPrefs)) {
     Write-Host "Importing '$PresetName' from NGENUITY preferences..." -ForegroundColor Cyan
-    & $installedExe --import-ngenuity $PresetName
+    $importProc = Start-Process -FilePath $installedExe -ArgumentList @("--import-ngenuity", $PresetName) -Wait -PassThru
+    if ($importProc.ExitCode -ne 0) {
+        throw "Failed to import preset '$PresetName' (exit code $($importProc.ExitCode))."
+    }
 }
 
 if (-not $NoStartup) {
-    & $installedExe --install-startup
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to register Windows startup entry."
+    $startupProc = Start-Process -FilePath $installedExe -ArgumentList "--install-startup" -Wait -PassThru
+    if ($startupProc.ExitCode -ne 0) {
+        throw "Failed to register Windows startup entry (exit code $($startupProc.ExitCode))."
     }
     Write-Host "Enabled Windows login auto-start (HKCU Run\HyperXEQ)." -ForegroundColor Green
 }

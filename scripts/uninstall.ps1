@@ -25,7 +25,7 @@ if ($running) {
 }
 
 if (Test-Path $installedExe) {
-    & $installedExe --uninstall-startup
+    Start-Process -FilePath $installedExe -ArgumentList "--uninstall-startup" -Wait | Out-Null
 } else {
     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HyperXEQ" -ErrorAction SilentlyContinue
 }
