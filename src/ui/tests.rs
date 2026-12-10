@@ -1,0 +1,324 @@
+//! Drives the real window contents headlessly, with the daemon replaced by plain channels.
+
+use super::*;
+use crate::config::{BUILTIN_PRESETS, DEFAULT_PRESET_NAME};
+use crate::ipc::BatteryInfoDto;
+use crate::protocol::PromptSoundMode;
+use eframe::egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+struct Rig {
+    harness: Harness<'static, StudioApp>,
+    cmds: Receiver<WorkerCommand>,
+    events: Sender<WorkerEvent>,
+}
+
+fn daemon_state() -> DaemonState {
+    let mut config = Config::default();
+    config.custom_presets.push(SavedPreset {
+        name: "Late night".to_owned(),
+        gains_db: [-4.0, -3.0, -1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, -2.0],
+    });
+    DaemonState {
+        connection: ConnectionState::Active,
+        serial: Some("TEST0001".to_owned()),
+        mcu_fw: Some(24870),
+        headset_fw: Some(0x6126),
+        battery: Some(BatteryInfoDto {
+            charging: false,
+            percent: 64,
+        }),
+        playback_volume: Some(80),
+        playback_muted: Some(false),
+        chat_mix_level: Some(128),
+        prompt_mode: Some(PromptSoundMode::Tone),
+        led_brightness: Some(50),
+        startup_enabled: true,
+        config,
+        syncing: false,
+        last_message: String::new(),
+    }
+}
+
+impl Rig {
+    fn new(size: [f32; 2], state: DaemonState) -> Self {
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (events, evt_rx) = mpsc::channel();
+        let harness = Harness::builder()
+            .with_size(Vec2::from(size))
+            .with_step_dt(1.0 / 30.0)
+            .build_eframe(move |cc| StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, false));
+        let mut rig = Self {
+            harness,
+            cmds,
+            events,
+        };
+        rig.frames(45);
+        rig.applied();
+        rig
+    }
+
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.harness.step();
+        }
+    }
+
+    fn click(&mut self, label: &str) {
+        self.harness.get_by_label(label).click();
+        self.frames(3);
+    }
+
+    fn config(&self) -> &Config {
+        &self.harness.state().state.config
+    }
+
+    /// Configs sent to the daemon since the last call.
+    fn applied(&self) -> Vec<Config> {
+        self.cmds
+            .try_iter()
+            .filter_map(|c| match c {
+                WorkerCommand::ApplyConfig(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reply(&mut self, state: DaemonState, origin: Origin) {
+        self.events
+            .send(WorkerEvent::State(Box::new(state), origin))
+            .unwrap();
+        self.frames(1);
+    }
+}
+
+fn to_rect(bounds: Option<egui::accesskit::Rect>) -> Rect {
+    let b = bounds.expect("widget has bounds");
+    Rect::from_min_max(
+        Pos2::new(b.x0 as f32, b.y0 as f32),
+        Pos2::new(b.x1 as f32, b.y1 as f32),
+    )
+}
+
+const DEFAULT_SIZE: [f32; 2] = [1080.0, 720.0];
+const MIN_SIZE: [f32; 2] = [920.0, 640.0];
+
+#[test]
+fn choosing_a_preset_sends_it_once() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("FPS Footsteps");
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].preset_name, "FPS Footsteps");
+    let expected = BUILTIN_PRESETS
+        .iter()
+        .find(|p| p.name == "FPS Footsteps")
+        .unwrap();
+    assert_eq!(sent[0].gains_db, expected.gains_db);
+}
+
+#[test]
+fn dragging_a_band_is_one_undo_step() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let original = rig.config().gains_db;
+    let band = to_rect(rig.harness.get_by_label("1k Hz").raw_bounds());
+    let x = band.center().x;
+    let input = |rig: &mut Rig, e: egui::Event| {
+        rig.harness.input_mut().events.push(e);
+        rig.frames(1);
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let from = Pos2::new(x, band.top() + 60.0);
+    let to = Pos2::new(x, band.top() + 180.0);
+    input(&mut rig, egui::Event::PointerMoved(from));
+    input(&mut rig, button(from, true));
+    let high = rig.config().gains_db[5];
+    for i in 1..=10 {
+        let p = from + (to - from) * i as f32 / 10.0;
+        input(&mut rig, egui::Event::PointerMoved(p));
+        // Holding still mid-drag must not split the undo step.
+        rig.frames(8);
+    }
+    input(&mut rig, button(to, false));
+    rig.frames(2);
+    let low = rig.config().gains_db[5];
+    assert!(
+        high > low + 2.0,
+        "pointer down should lower the band: {high} -> {low}"
+    );
+    assert_eq!(rig.applied().last().unwrap().gains_db[5], low);
+
+    rig.click("Undo (Ctrl+Z)");
+    assert_eq!(rig.config().gains_db, original);
+    assert_eq!(rig.applied().last().unwrap().gains_db, original);
+    rig.click("Redo (Ctrl+Y)");
+    assert_eq!(rig.config().gains_db[5], low);
+}
+
+#[test]
+fn wheel_steps_half_a_decibel_and_shift_a_tenth() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Reset to flat");
+    let pos = to_rect(rig.harness.get_by_label("250 Hz").raw_bounds()).center();
+    let notch = |rig: &mut Rig, modifiers: Modifiers| {
+        let input = rig.harness.input_mut();
+        input.modifiers = modifiers;
+        input.events.push(egui::Event::PointerMoved(pos));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers,
+        });
+        rig.frames(1);
+        rig.harness.input_mut().modifiers = Modifiers::NONE;
+        rig.frames(1);
+    };
+    // The first event only tells egui where the pointer is.
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(2);
+    notch(&mut rig, Modifiers::NONE);
+    assert_eq!(rig.config().gains_db[3], 0.5);
+    notch(&mut rig, Modifiers::SHIFT);
+    assert_eq!(rig.config().gains_db[3], 0.6);
+}
+
+#[test]
+fn switching_away_from_unsaved_edits_can_be_undone() {
+    let mut state = daemon_state();
+    state.config.gains_db[0] = -8.0;
+    let mut rig = Rig::new(DEFAULT_SIZE, state);
+    rig.click("Warm Immersion");
+    assert_eq!(rig.config().gains_db[0], 4.5);
+    rig.click("Undo");
+    assert_eq!(rig.config().gains_db[0], -8.0);
+    assert_eq!(rig.config().preset_name, DEFAULT_PRESET_NAME);
+}
+
+#[test]
+fn deleting_a_preset_can_be_undone() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Late night");
+    rig.click("Delete Late night");
+    assert!(rig.config().custom_presets.is_empty());
+    rig.click("Undo");
+    assert_eq!(rig.config().custom_presets.len(), 1);
+}
+
+#[test]
+fn stale_daemon_replies_never_revert_a_newer_edit() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Harman Reference");
+    rig.reply(daemon_state(), Origin::Poll);
+    assert_eq!(rig.config().preset_name, "Harman Reference");
+
+    // Later changes made elsewhere, such as the tray menu, do show up.
+    let applied = DaemonState {
+        config: rig.config().clone(),
+        ..daemon_state()
+    };
+    rig.reply(applied, Origin::Apply);
+    rig.frames(75);
+    rig.reply(daemon_state(), Origin::Poll);
+    assert_eq!(rig.config().preset_name, DEFAULT_PRESET_NAME);
+}
+
+#[test]
+fn edits_made_while_the_service_is_down_are_sent_when_it_returns() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Warm Immersion");
+    rig.applied();
+    rig.events
+        .send(WorkerEvent::Unreachable(Origin::Apply))
+        .unwrap();
+    rig.frames(75);
+    assert!(rig.harness.query_by_label("Start service").is_some());
+
+    rig.reply(daemon_state(), Origin::Poll);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].preset_name, "Warm Immersion");
+}
+
+#[test]
+fn lights_are_edited_by_selecting_them_on_the_station() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Lights");
+    rig.frames(10);
+    rig.click("Sidetone button");
+    rig.click("Violet");
+    let lights = &rig.applied().pop().unwrap().lighting;
+    assert_eq!(lights.button_colors[2], [165, 0, 255]);
+    assert_eq!(
+        lights.button_colors[0],
+        crate::config::FACTORY_BUTTON_COLORS[0]
+    );
+
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Station lights")
+        .click();
+    rig.frames(3);
+    assert!(!rig.config().lighting.all_lights_enabled);
+    rig.click("Turn lights on");
+    assert!(rig.config().lighting.all_lights_enabled);
+}
+
+/// Every control must stay inside the window and clear of its neighbors at the smallest size.
+#[test]
+fn all_controls_fit_the_smallest_window() {
+    let mut edited = daemon_state();
+    edited.config.gains_db[4] = -3.0;
+    edited.connection = ConnectionState::HeadsetSleeping;
+    let mut rig = Rig::new(MIN_SIZE, edited);
+    rig.frames(60);
+    for page in ["Equalizer", "Lights", "Headset"] {
+        if page != "Equalizer" {
+            rig.click(page);
+            rig.frames(15);
+        }
+        let mut seen: Vec<(String, Rect)> = Vec::new();
+        for role in [
+            Role::Button,
+            Role::CheckBox,
+            Role::RadioButton,
+            Role::Slider,
+        ] {
+            for node in rig.harness.query_all_by_role(role) {
+                let name = node.label().unwrap_or_default();
+                // Rows further down the preset list are reached by scrolling.
+                let preset =
+                    |n: &str| BUILTIN_PRESETS.iter().any(|p| p.name == n) || n == "Late night";
+                if preset(&name)
+                    || name.starts_with("Delete ")
+                    || name.starts_with("Restore original")
+                {
+                    continue;
+                }
+                let r = to_rect(node.raw_bounds());
+                assert!(
+                    r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 920.0 && r.max.y <= 640.0,
+                    "{page}: {name} leaves the window: {r:?}"
+                );
+                seen.push((name, r.shrink(1.0)));
+            }
+        }
+        assert!(
+            seen.len() >= 5,
+            "{page}: only {} controls found",
+            seen.len()
+        );
+        for (i, (a, ra)) in seen.iter().enumerate() {
+            for (b, rb) in &seen[i + 1..] {
+                assert!(!ra.intersects(*rb), "{page}: {a} overlaps {b}");
+            }
+        }
+    }
+}

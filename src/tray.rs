@@ -1,0 +1,1309 @@
+//! Native Win32 system tray icon, USB hotplug & power-resume listener, local IPC server,
+//! and zero-CPU HID monitor (sole HID owner).
+
+use crate::config::{
+    Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
+};
+use crate::engine::{EngineError, apply_preset, apply_station_lighting};
+use crate::hid::{HidDevice, HidError, WaitEvent};
+use crate::ipc::{
+    BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, serve_pipe,
+    wake_pipe_for_shutdown,
+};
+use crate::protocol::{
+    BatteryInfo, Notification, PromptSoundMode, playback_volume_raw_to_percent,
+};
+use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
+use crate::{log_error, log_info, log_warn};
+
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, HBITMAP, ReleaseDC,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DBT_DEVTYP_DEVICEINTERFACE,
+    DEV_BROADCAST_DEVICEINTERFACE_W, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GWLP_USERDATA, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SW_RESTORE, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, UnregisterDeviceNotification, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DEVICECHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
+};
+use windows_sys::core::GUID;
+
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_STATUS_UPDATE: u32 = WM_APP + 2;
+const WM_SHOW_UI: u32 = WM_APP + 3;
+const WM_QUIT_DAEMON: u32 = WM_APP + 4;
+const TIMER_RETRY_TRAY: usize = 1;
+
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+
+const IDM_STATUS: usize = 1001;
+const IDM_OPEN_UI: usize = 1002;
+const IDM_TOGGLE_EQ: usize = 1003;
+const IDM_REAPPLY: usize = 1004;
+const IDM_STARTUP: usize = 1005;
+const IDM_OPEN_CONFIG: usize = 1006;
+const IDM_OPEN_LOG: usize = 1007;
+const IDM_QUIT: usize = 1008;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayColor {
+    Green, // Headset connected & EQ active
+    Amber, // Base station connected, headset sleeping or EQ bypassed
+    Gray,  // Disconnected
+    Red,   // Error
+}
+
+#[derive(Debug, Clone)]
+struct MonitorStatus {
+    color: TrayColor,
+    headline: String,
+    tooltip: String,
+}
+
+impl MonitorStatus {
+    fn initial(cfg: &Config) -> Self {
+        Self {
+            color: TrayColor::Gray,
+            headline: "Searching for HyperX Cloud Alpha 2...".to_string(),
+            tooltip: format!("HyperX EQ — Starting ({})", cfg.preset_name),
+        }
+    }
+}
+
+struct SharedState {
+    status: Mutex<MonitorStatus>,
+    daemon_state: Mutex<DaemonState>,
+    stop_flag: Arc<AtomicBool>,
+    force_reapply: AtomicBool,
+    wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
+}
+
+impl SharedState {
+    fn wake(&self) {
+        unsafe { SetEvent(self.wake_event as HANDLE) };
+    }
+}
+
+struct WindowContext {
+    shared: Arc<SharedState>,
+    hwnd: HWND,
+    icons: TrayIcons,
+    taskbar_created_msg: u32,
+    dev_notify: *mut core::ffi::c_void,
+    tray_added: AtomicBool,
+}
+
+struct TrayIcons {
+    green: HICON,
+    amber: HICON,
+    gray: HICON,
+    red: HICON,
+}
+
+impl TrayIcons {
+    fn create() -> Self {
+        Self {
+            green: make_circle_icon(0x22, 0xC5, 0x5E), // emerald green
+            amber: make_circle_icon(0xF5, 0x9E, 0x0B), // warm amber
+            gray: make_circle_icon(0x94, 0xA3, 0xB8),  // slate gray
+            red: make_circle_icon(0xEF, 0x44, 0x44),   // alert red
+        }
+    }
+
+    fn for_color(&self, c: TrayColor) -> HICON {
+        match c {
+            TrayColor::Green => self.green,
+            TrayColor::Amber => self.amber,
+            TrayColor::Gray => self.gray,
+            TrayColor::Red => self.red,
+        }
+    }
+}
+
+impl Drop for TrayIcons {
+    fn drop(&mut self) {
+        unsafe {
+            for icon in [self.green, self.amber, self.gray, self.red] {
+                if !icon.is_null() {
+                    DestroyIcon(icon);
+                }
+            }
+        }
+    }
+}
+
+/// Run the Win32 system tray daemon + zero-CPU background HID monitor + Named Pipe IPC server.
+pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<(), String> {
+    let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if wake_event.is_null() {
+        return Err("Failed to create Win32 wake event".to_string());
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let initial_daemon_state = DaemonState {
+        connection: ConnectionState::Disconnected,
+        serial: None,
+        mcu_fw: None,
+        headset_fw: None,
+        battery: None,
+        playback_volume: None,
+        playback_muted: None,
+        chat_mix_level: None,
+        prompt_mode: Some(initial_config.prompt_mode),
+        led_brightness: None,
+        startup_enabled: is_startup_enabled(),
+        config: initial_config.clone(),
+        syncing: false,
+        last_message: "Searching for headset...".to_string(),
+    };
+
+    let shared = Arc::new(SharedState {
+        status: Mutex::new(MonitorStatus::initial(&initial_config)),
+        daemon_state: Mutex::new(initial_daemon_state),
+        stop_flag: Arc::clone(&stop_flag),
+        force_reapply: AtomicBool::new(false),
+        wake_event: wake_event as usize,
+    });
+
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(null()) };
+    let class_name = to_wide("HyperXEQTrayWindowClass");
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: null_mut(),
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    unsafe { RegisterClassW(&wc) };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            to_wide("HyperX EQ Tray").as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        unsafe { CloseHandle(wake_event) };
+        return Err("CreateWindowExW failed".to_string());
+    }
+
+    let dev_notify = register_hid_device_notifications(hwnd);
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
+
+    let ctx = Box::new(WindowContext {
+        shared: Arc::clone(&shared),
+        hwnd,
+        icons: TrayIcons::create(),
+        taskbar_created_msg,
+        dev_notify,
+        tray_added: AtomicBool::new(false),
+    });
+    let ctx_ptr = Box::into_raw(ctx);
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize) };
+
+    unsafe {
+        if !add_or_update_tray_icon(&*ctx_ptr, NIM_ADD) {
+            SetTimer(hwnd, TIMER_RETRY_TRAY, 2_000, None);
+        }
+    }
+
+    let hwnd_usize = hwnd as usize;
+
+    // Dedicated background HID monitor thread
+    let worker_shared = Arc::clone(&shared);
+    let worker = thread::spawn(move || {
+        monitor_loop(worker_shared, hwnd_usize);
+    });
+
+    // Dedicated Named Pipe IPC server thread for on-demand `--ui` window & Start Menu activation
+    let ipc_shared = Arc::clone(&shared);
+    let ipc_stop = Arc::clone(&stop_flag);
+    let ipc_thread = thread::spawn(move || {
+        serve_pipe(ipc_stop, move |req| {
+            handle_ipc_request(&ipc_shared, hwnd_usize, req)
+        });
+    });
+
+    log_info!("HyperX EQ tray daemon started");
+    if open_ui_on_start {
+        spawn_or_focus_ui();
+    }
+
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    shared.wake();
+    wake_pipe_for_shutdown();
+    let _ = worker.join();
+    let _ = ipc_thread.join();
+
+    unsafe {
+        let ctx_box = Box::from_raw(ctx_ptr);
+        remove_tray_icon(ctx_box.hwnd);
+        if !ctx_box.dev_notify.is_null() {
+            UnregisterDeviceNotification(ctx_box.dev_notify);
+        }
+        CloseHandle(wake_event);
+    }
+
+    log_info!("HyperX EQ tray daemon exited cleanly");
+    Ok(())
+}
+
+fn handle_ipc_request(
+    shared: &Arc<SharedState>,
+    hwnd_usize: usize,
+    req: IpcRequest,
+) -> IpcResponse {
+    match req {
+        IpcRequest::GetState => {
+            let mut st = shared
+                .daemon_state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| DaemonState {
+                    connection: ConnectionState::Error,
+                    serial: None,
+                    mcu_fw: None,
+                    headset_fw: None,
+                    battery: None,
+                    playback_volume: None,
+                    playback_muted: None,
+                    chat_mix_level: None,
+                    prompt_mode: None,
+                    led_brightness: None,
+                    startup_enabled: is_startup_enabled(),
+                    config: Config::default(),
+                    syncing: false,
+                    last_message: "State lock error".to_string(),
+                });
+            st.startup_enabled = is_startup_enabled();
+            IpcResponse::State(st)
+        }
+        IpcRequest::UpdateConfig { config, force } => {
+            if let Err(e) = config.save() {
+                return IpcResponse::Error(e);
+            }
+            if let Ok(mut st) = shared.daemon_state.lock() {
+                st.config = config;
+                st.syncing = true;
+            }
+            if force {
+                shared.force_reapply.store(true, Ordering::Release);
+            }
+            shared.wake();
+            let st = shared.daemon_state.lock().unwrap().clone();
+            IpcResponse::State(st)
+        }
+        IpcRequest::SetStartup { enabled } => {
+            let res = if enabled {
+                install_startup().map(|_| "Enabled Windows login startup".to_string())
+            } else {
+                uninstall_startup().map(|()| "Disabled Windows login startup".to_string())
+            };
+            if let Ok(mut st) = shared.daemon_state.lock() {
+                st.startup_enabled = is_startup_enabled();
+            }
+            match res {
+                Ok(msg) => IpcResponse::Ok(msg),
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::ImportNgenuity { preset_name } => {
+            let path = ngenuity_preferences_path();
+            match import_preset_from_ngenuity(&path, &preset_name) {
+                Ok(gains) => {
+                    let mut cfg = shared
+                        .daemon_state
+                        .lock()
+                        .map(|g| g.config.clone())
+                        .unwrap_or_default();
+                    cfg.preset_name = preset_name.clone();
+                    cfg.gains_db = gains;
+                    cfg.enabled = true;
+                    if let Err(e) = cfg.save() {
+                        return IpcResponse::Error(e);
+                    }
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.config = cfg;
+                        st.syncing = true;
+                    }
+                    shared.wake();
+                    IpcResponse::Ok(format!("Imported `{preset_name}` from NGENUITY"))
+                }
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::ShowUi => {
+            unsafe { PostMessageW(hwnd_usize as HWND, WM_SHOW_UI, 0, 0) };
+            IpcResponse::Ok("Opening UI".to_string())
+        }
+        IpcRequest::QuitDaemon => {
+            unsafe { PostMessageW(hwnd_usize as HWND, WM_QUIT_DAEMON, 0, 0) };
+            IpcResponse::Ok("Shutting down".to_string())
+        }
+    }
+}
+
+pub fn spawn_or_focus_ui() {
+    // If the UI window is already open, bring it to foreground instead of spawning a second one
+    let title = to_wide("HyperX EQ — Cloud Alpha 2 Wireless");
+    let existing = unsafe { FindWindowW(null(), title.as_ptr()) };
+    if !existing.is_null() {
+        unsafe {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--ui").spawn();
+    }
+}
+
+fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
+    let wake_event = shared.wake_event as HANDLE;
+    let mut device: Option<HidDevice> = None;
+    let mut last_battery: Option<BatteryInfo> = None;
+    let mut last_volume: Option<u8> = None;
+    let mut last_muted: Option<bool> = None;
+    let mut last_chat_mix: Option<u8> = None;
+    let mut last_prompt: Option<PromptSoundMode> = None;
+    let mut last_brightness: Option<u8> = None;
+    let mut last_applied_lighting: Option<StationLightingConfig> = None;
+
+    while !shared.stop_flag.load(Ordering::Acquire) {
+        let cfg = match Config::load_or_create() {
+            Ok(c) => c,
+            Err(e) => {
+                log_error!("Config load error: {e}");
+                Config::default()
+            }
+        };
+
+        let force = shared.force_reapply.swap(false, Ordering::AcqRel);
+
+        if device.is_none() {
+            match HidDevice::open_alpha2() {
+                Ok(dev) => {
+                    log_info!(
+                        "Detected HyperX Cloud Alpha 2 Wireless base station: {}",
+                        dev.path()
+                    );
+                    device = Some(dev);
+                    last_applied_lighting = None;
+                }
+                Err(HidError::NotFound) => {
+                    update_all_state(
+                        &shared,
+                        hwnd_usize,
+                        MonitorStatus {
+                            color: TrayColor::Gray,
+                            headline: "Headset base station not connected".to_string(),
+                            tooltip: format!("HyperX EQ — Disconnected ({})", cfg.preset_name),
+                        },
+                        ConnectionState::Disconnected,
+                        &cfg,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "Headset base station not detected",
+                    );
+                    unsafe { WaitForSingleObject(wake_event, 5_000) };
+                    continue;
+                }
+                Err(e) => {
+                    log_warn!("HID open failed: {e}");
+                    let msg = format!("HID error: {e}");
+                    update_all_state(
+                        &shared,
+                        hwnd_usize,
+                        MonitorStatus {
+                            color: TrayColor::Red,
+                            headline: msg.clone(),
+                            tooltip: "HyperX EQ — HID open error (retrying)".to_string(),
+                        },
+                        ConnectionState::Error,
+                        &cfg,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &msg,
+                    );
+                    unsafe { WaitForSingleObject(wake_event, 3_000) };
+                    continue;
+                }
+            }
+        }
+
+        let dev = device.as_mut().unwrap();
+
+        // Sync base station lighting whenever lighting config changed or on fresh connect.
+        // Station LEDs live on the USB base station, so this works even if the headset is sleeping.
+        if force || last_applied_lighting.as_ref() != Some(&cfg.lighting) {
+            match apply_station_lighting(dev, &cfg.lighting) {
+                Ok(()) => {
+                    last_applied_lighting = Some(cfg.lighting.clone());
+                    last_brightness = Some(if cfg.lighting.is_fully_off() {
+                        0
+                    } else {
+                        cfg.lighting.brightness
+                    });
+                    log_info!(
+                        "Synced station lighting (all_on={}, brightness={}%, ring_on={}, buttons_on={})",
+                        cfg.lighting.all_lights_enabled,
+                        cfg.lighting.brightness,
+                        cfg.lighting.ring_enabled,
+                        cfg.lighting.buttons_enabled
+                    );
+                }
+                Err(EngineError::Hid(HidError::Disconnected)) => {
+                    log_info!("Base station disconnected during lighting sync");
+                    device = None;
+                    last_applied_lighting = None;
+                    continue;
+                }
+                Err(e) => {
+                    log_warn!("Station lighting sync warning: {e}");
+                }
+            }
+        }
+
+        let wait_ms = match apply_preset(dev, &cfg, force) {
+            Ok(outcome) => {
+                let info = outcome.snapshot.info;
+                if let Some(br) = outcome.snapshot.led_brightness {
+                    last_brightness = Some(br);
+                }
+                if !outcome.snapshot.rf_connected {
+                    update_all_state(
+                        &shared,
+                        hwnd_usize,
+                        MonitorStatus {
+                            color: TrayColor::Amber,
+                            headline: "Base station ready • Headset sleeping".to_string(),
+                            tooltip: format!("HyperX EQ — Waiting for headset ({})", cfg.preset_name),
+                        },
+                        ConnectionState::HeadsetSleeping,
+                        &cfg,
+                        Some(info.serial),
+                        Some(info.mcu_fw),
+                        Some(info.headset_fw),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        last_brightness,
+                        "Headset sleeping",
+                    );
+                    10_000
+                } else {
+                    if let Some(b) = outcome.snapshot.battery {
+                        last_battery = Some(b);
+                    }
+                    if let Some(audio) = &outcome.snapshot.audio_settings {
+                        last_volume = Some(playback_volume_raw_to_percent(audio.playback_level));
+                        last_muted = Some(!audio.playback_unmuted);
+                        last_chat_mix = Some(audio.chat_mix_level);
+                    }
+                    if let Some(pm) = outcome.snapshot.prompt_mode {
+                        last_prompt = Some(pm);
+                    }
+                    if outcome.bands_written || outcome.slot_switched || outcome.prompt_updated {
+                        log_info!(
+                            "Synced `{}` (enabled={}) to slot {} (bands_written={}, slot_switched={}, prompt_updated={}, serial={})",
+                            cfg.preset_name,
+                            cfg.enabled,
+                            cfg.onboard_slot,
+                            outcome.bands_written,
+                            outcome.slot_switched,
+                            outcome.prompt_updated,
+                            info.serial
+                        );
+                    }
+                    let bat_str = match last_battery {
+                        Some(b) if b.charging => format!(" • {}% (charging)", b.percent),
+                        Some(b) => format!(" • {}%", b.percent),
+                        None => String::new(),
+                    };
+                    let (color, conn, headline, tooltip) = if cfg.enabled {
+                        (
+                            TrayColor::Green,
+                            ConnectionState::Active,
+                            format!("Cloud Alpha 2 • EQ Active (Slot {}){}", cfg.onboard_slot, bat_str),
+                            format!("HyperX EQ — Active: {}{}", cfg.preset_name, bat_str),
+                        )
+                    } else {
+                        (
+                            TrayColor::Amber,
+                            ConnectionState::Bypassed,
+                            format!("Cloud Alpha 2 • EQ Disabled (Flat){}", bat_str),
+                            format!("HyperX EQ — Bypassed (Flat){}", bat_str),
+                        )
+                    };
+                    update_all_state(
+                        &shared,
+                        hwnd_usize,
+                        MonitorStatus {
+                            color,
+                            headline,
+                            tooltip,
+                        },
+                        conn,
+                        &cfg,
+                        Some(info.serial),
+                        Some(info.mcu_fw),
+                        Some(info.headset_fw),
+                        last_battery,
+                        last_volume,
+                        last_muted,
+                        last_chat_mix,
+                        last_prompt,
+                        last_brightness,
+                        if cfg.enabled { "HW DSP Synced" } else { "EQ Bypassed" },
+                    );
+                    60_000
+                }
+            }
+            Err(EngineError::Hid(HidError::Disconnected)) => {
+                log_info!("Base station disconnected");
+                device = None;
+                last_battery = None;
+                last_applied_lighting = None;
+                continue;
+            }
+            Err(e) => {
+                log_warn!("Apply attempt failed: {e}");
+                if matches!(e, EngineError::Hid(_)) {
+                    device = None;
+                    last_applied_lighting = None;
+                }
+                let msg = format!("Retrying: {e}");
+                update_all_state(
+                    &shared,
+                    hwnd_usize,
+                    MonitorStatus {
+                        color: TrayColor::Amber,
+                        headline: msg.clone(),
+                        tooltip: "HyperX EQ — Retrying headset sync".to_string(),
+                    },
+                    ConnectionState::Error,
+                    &cfg,
+                    None,
+                    None,
+                    None,
+                    last_battery,
+                    last_volume,
+                    last_muted,
+                    last_chat_mix,
+                    last_prompt,
+                    last_brightness,
+                    &msg,
+                );
+                unsafe { WaitForSingleObject(wake_event, 2_000) };
+                continue;
+            }
+        };
+
+        // Zero-CPU wait on HID input pipe + wake signal
+        loop {
+            if shared.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(dev) = device.as_mut() else {
+                break;
+            };
+            match dev.wait_notification_or_signal(wake_event, wait_ms) {
+                Ok(WaitEvent::Notification(Notification::BatteryChanged(b))) => {
+                    if last_battery != Some(b) {
+                        last_battery = Some(b);
+                        log_info!("Battery update: {}% (charging={})", b.percent, b.charging);
+                        if let Ok(mut st) = shared.daemon_state.lock() {
+                            st.battery = Some(BatteryInfoDto::from(b));
+                        }
+                        let bat_str = if b.charging {
+                            format!(" • {}% (charging)", b.percent)
+                        } else {
+                            format!(" • {}%", b.percent)
+                        };
+                        if let Ok(mut guard) = shared.status.lock() {
+                            guard.headline = if cfg.enabled {
+                                format!("Cloud Alpha 2 • EQ Active (Slot {}){}", cfg.onboard_slot, bat_str)
+                            } else {
+                                format!("Cloud Alpha 2 • EQ Disabled (Flat){}", bat_str)
+                            };
+                            guard.tooltip = if cfg.enabled {
+                                format!("HyperX EQ — Active: {}{}", cfg.preset_name, bat_str)
+                            } else {
+                                format!("HyperX EQ — Bypassed (Flat){}", bat_str)
+                            };
+                        }
+                        unsafe { PostMessageW(hwnd_usize as HWND, WM_STATUS_UPDATE, 0, 0) };
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::PlaybackLevelChanged { level })) => {
+                    last_volume = Some(level);
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.playback_volume = Some(level);
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::PlaybackMuteChanged { unmuted })) => {
+                    let muted = !unmuted;
+                    last_muted = Some(muted);
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.playback_muted = Some(muted);
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::ChatMixChanged { level })) => {
+                    last_chat_mix = Some(level);
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.chat_mix_level = Some(level);
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::BrightnessChanged { percent })) => {
+                    last_brightness = Some(percent);
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.led_brightness = Some(percent);
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::RfConnectionChanged { connected })) => {
+                    log_info!("Headset wireless RF state changed: connected={connected}");
+                    if connected {
+                        unsafe { WaitForSingleObject(wake_event, 400) };
+                    }
+                    break;
+                }
+                Ok(WaitEvent::Notification(Notification::PlaybackEqChanged { eq_index })) => {
+                    if eq_index != cfg.onboard_slot {
+                        log_info!(
+                            "Device reported playback EQ index changed to {eq_index}; restoring slot {}",
+                            cfg.onboard_slot
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                Ok(WaitEvent::Notification(Notification::Other { .. })) => continue,
+                Ok(WaitEvent::WokenBySignal) => {
+                    unsafe { ResetEvent(wake_event) };
+                    break;
+                }
+                Ok(WaitEvent::Timeout) => break,
+                Err(HidError::Disconnected) => {
+                    log_info!("HID read reported disconnect");
+                    device = None;
+                    last_battery = None;
+                    last_applied_lighting = None;
+                    break;
+                }
+                Err(e) => {
+                    log_warn!("HID notification wait error: {e}");
+                    device = None;
+                    last_applied_lighting = None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_all_state(
+    shared: &Arc<SharedState>,
+    hwnd_usize: usize,
+    new_status: MonitorStatus,
+    connection: ConnectionState,
+    cfg: &Config,
+    serial: Option<String>,
+    mcu_fw: Option<u16>,
+    headset_fw: Option<u16>,
+    battery: Option<BatteryInfo>,
+    playback_volume: Option<u8>,
+    playback_muted: Option<bool>,
+    chat_mix_level: Option<u8>,
+    prompt_mode: Option<PromptSoundMode>,
+    led_brightness: Option<u8>,
+    last_message: &str,
+) {
+    if let Ok(mut guard) = shared.status.lock() {
+        *guard = new_status;
+    }
+    if let Ok(mut st) = shared.daemon_state.lock() {
+        st.connection = connection;
+        if serial.is_some() {
+            st.serial = serial;
+        }
+        if mcu_fw.is_some() {
+            st.mcu_fw = mcu_fw;
+        }
+        if headset_fw.is_some() {
+            st.headset_fw = headset_fw;
+        }
+        st.battery = battery.map(BatteryInfoDto::from);
+        st.playback_volume = playback_volume;
+        st.playback_muted = playback_muted;
+        st.chat_mix_level = chat_mix_level;
+        st.prompt_mode = prompt_mode;
+        st.led_brightness = led_brightness;
+        st.startup_enabled = is_startup_enabled();
+        st.config = cfg.clone();
+        st.syncing = false;
+        st.last_message = last_message.to_string();
+    }
+    unsafe {
+        PostMessageW(hwnd_usize as HWND, WM_STATUS_UPDATE, 0, 0);
+    }
+}
+
+fn register_hid_device_notifications(hwnd: HWND) -> *mut core::ffi::c_void {
+    let mut hid_guid = GUID::from_u128(0);
+    unsafe { HidD_GetHidGuid(&mut hid_guid) };
+    let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+        dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+        dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+        dbcc_reserved: 0,
+        dbcc_classguid: hid_guid,
+        dbcc_name: [0],
+    };
+    unsafe {
+        RegisterDeviceNotificationW(
+            hwnd as HANDLE,
+            &filter as *const _ as *const _,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    }
+}
+
+unsafe fn add_or_update_tray_icon(ctx: &WindowContext, msg: u32) -> bool {
+    let (color, tip) = match ctx.shared.status.lock() {
+        Ok(s) => (s.color, s.tooltip.clone()),
+        Err(_) => (TrayColor::Gray, "HyperX EQ".to_string()),
+    };
+
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = ctx.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = ctx.icons.for_color(color);
+
+    let wide_tip = to_wide(&tip);
+    let max_len = nid.szTip.len().saturating_sub(1);
+    let copy_len = wide_tip.len().min(max_len);
+    nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
+    nid.szTip[copy_len] = 0;
+
+    let actual_msg = if msg == NIM_MODIFY && !ctx.tray_added.load(Ordering::Relaxed) {
+        NIM_ADD
+    } else {
+        msg
+    };
+
+    let ok = unsafe { Shell_NotifyIconW(actual_msg, &nid) };
+    if ok != 0 {
+        if actual_msg == NIM_ADD {
+            ctx.tray_added.store(true, Ordering::Relaxed);
+            unsafe { KillTimer(ctx.hwnd, TIMER_RETRY_TRAY) };
+            log_info!(
+                "System tray icon registered (hwnd={:p}, hIcon={:p})",
+                nid.hWnd,
+                nid.hIcon
+            );
+        }
+        true
+    } else {
+        let err = unsafe { GetLastError() };
+        if actual_msg == NIM_MODIFY && unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
+            ctx.tray_added.store(true, Ordering::Relaxed);
+            return true;
+        }
+        log_warn!(
+            "Shell_NotifyIconW(msg={actual_msg}) failed (err={err}, hIcon={:p}, hwnd={:p})",
+            nid.hIcon,
+            nid.hWnd
+        );
+        false
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+unsafe fn show_context_menu(ctx: &WindowContext) {
+    let headline = match ctx.shared.status.lock() {
+        Ok(s) => s.headline.clone(),
+        Err(_) => "HyperX EQ".to_string(),
+    };
+    let eq_enabled = ctx
+        .shared
+        .daemon_state
+        .lock()
+        .map(|s| s.config.enabled)
+        .unwrap_or(true);
+
+    let hmenu = unsafe { CreatePopupMenu() };
+    if hmenu.is_null() {
+        return;
+    }
+
+    let eq_flags = if eq_enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let startup_flags = if is_startup_enabled() {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+
+    unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_STRING | MF_GRAYED,
+            IDM_STATUS,
+            to_wide(&headline).as_ptr(),
+        );
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_OPEN_UI,
+            to_wide("Open Equalizer Studio...").as_ptr(),
+        );
+        AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ Enabled").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, IDM_REAPPLY, to_wide("Re-apply EQ Now").as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            hmenu,
+            startup_flags,
+            IDM_STARTUP,
+            to_wide("Start with Windows").as_ptr(),
+        );
+        AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_OPEN_CONFIG,
+            to_wide("Open Config Folder").as_ptr(),
+        );
+        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_LOG, to_wide("Open Log File").as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        AppendMenuW(hmenu, MF_STRING, IDM_QUIT, to_wide("Quit").as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(ctx.hwnd);
+        TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            ctx.hwnd,
+            null(),
+        );
+        DestroyMenu(hmenu);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowContext;
+    if !ptr.is_null() {
+        let ctx = unsafe { &*ptr };
+
+        if msg == ctx.taskbar_created_msg && msg != 0 {
+            ctx.tray_added.store(false, Ordering::Relaxed);
+            unsafe { add_or_update_tray_icon(ctx, NIM_ADD) };
+            return 0;
+        }
+
+        match msg {
+            WM_TIMER if wparam == TIMER_RETRY_TRAY => {
+                unsafe { add_or_update_tray_icon(ctx, NIM_ADD) };
+                return 0;
+            }
+            WM_STATUS_UPDATE => {
+                unsafe { add_or_update_tray_icon(ctx, NIM_MODIFY) };
+                return 0;
+            }
+            WM_SHOW_UI => {
+                spawn_or_focus_ui();
+                return 0;
+            }
+            WM_QUIT_DAEMON => {
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            WM_DEVICECHANGE => {
+                ctx.shared.wake();
+                return 1;
+            }
+            WM_POWERBROADCAST => {
+                if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                    log_info!("System resumed from sleep; triggering EQ check");
+                    ctx.shared.wake();
+                }
+                return 1;
+            }
+            WM_TRAY_ICON => {
+                let mouse_msg = (lparam as u32) & 0xFFFF;
+                if mouse_msg == WM_LBUTTONUP {
+                    spawn_or_focus_ui();
+                } else if mouse_msg == WM_RBUTTONUP {
+                    unsafe { show_context_menu(ctx) };
+                }
+                return 0;
+            }
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                match id {
+                    IDM_OPEN_UI => spawn_or_focus_ui(),
+                    IDM_TOGGLE_EQ => {
+                        let mut cfg = Config::load_or_create().unwrap_or_default();
+                        cfg.enabled = !cfg.enabled;
+                        if let Err(e) = cfg.save() {
+                            log_error!("Failed to save EQ toggle: {e}");
+                        } else {
+                            log_info!("Tray toggled EQ enabled={}", cfg.enabled);
+                            if let Ok(mut st) = ctx.shared.daemon_state.lock() {
+                                st.config = cfg;
+                            }
+                            ctx.shared.wake();
+                        }
+                    }
+                    IDM_REAPPLY => {
+                        log_info!("Manual EQ re-apply requested from tray");
+                        ctx.shared.force_reapply.store(true, Ordering::Release);
+                        ctx.shared.wake();
+                    }
+                    IDM_STARTUP => {
+                        if is_startup_enabled() {
+                            if let Err(e) = uninstall_startup() {
+                                log_error!("Failed to remove startup entry: {e}");
+                            } else {
+                                log_info!("Removed Windows startup entry");
+                            }
+                        } else {
+                            match install_startup() {
+                                Ok(cmd) => log_info!("Installed Windows startup entry: {cmd}"),
+                                Err(e) => log_error!("Failed to install startup entry: {e}"),
+                            }
+                        }
+                    }
+                    IDM_OPEN_CONFIG => {
+                        let _ = Config::load_or_create();
+                        let dir = Config::config_dir();
+                        open_shell_path(&dir.to_string_lossy());
+                    }
+                    IDM_OPEN_LOG => {
+                        let path = crate::log::log_path();
+                        open_shell_path(&path.to_string_lossy());
+                    }
+                    IDM_QUIT => {
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            _ => {}
+        }
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn open_shell_path(path: &str) {
+    let op = to_wide("open");
+    let target = to_wide(path);
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), 1);
+    }
+}
+
+/// Generate a crisp 32x32 32-bit ARGB tray icon matching the HyperX EQ app icon
+/// (dark squircle + silver headphones + crimson V-curve EQ bars + bright status badge dot).
+fn make_circle_icon(r: u8, g: u8, b: u8) -> HICON {
+    const W: usize = 32;
+    const H: usize = 32;
+    const SS: usize = 3;
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: W as i32,
+            biHeight: -(H as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [unsafe { std::mem::zeroed() }],
+    };
+
+    let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+    let hdc = unsafe { GetDC(null_mut()) };
+    let color_bmp: HBITMAP = unsafe {
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0)
+    };
+    if !hdc.is_null() {
+        unsafe { ReleaseDC(null_mut(), hdc) };
+    }
+
+    if color_bmp.is_null() || bits_ptr.is_null() {
+        log_warn!("CreateDIBSection failed (err={})", unsafe { GetLastError() });
+        return null_mut();
+    }
+
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, W * H * 4) };
+    let mut mask_bits = [0xFFu8; (W / 8) * H];
+    let badge_col = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+
+    let inv = 1.0 / (W * SS) as f32;
+    let ss2 = (SS * SS) as f32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let mut ar = 0.0f32;
+            let mut ag = 0.0f32;
+            let mut ab = 0.0f32;
+            let mut aa = 0.0f32;
+
+            for sy in 0..SS {
+                let v = ((y * SS + sy) as f32 + 0.5) * inv;
+                for sx in 0..SS {
+                    let u = ((x * SS + sx) as f32 + 0.5) * inv;
+                    let (sr, sg, sb, sa) = sample_tray_icon(u, v, Some(badge_col));
+                    ar += sr * sa;
+                    ag += sg * sa;
+                    ab += sb * sa;
+                    aa += sa;
+                }
+            }
+
+            let out_a = (aa / ss2).clamp(0.0, 1.0);
+            let (pr, pg, pb) = if out_a > 1e-5 {
+                (
+                    ((ar / ss2) / out_a).clamp(0.0, 1.0),
+                    ((ag / ss2) / out_a).clamp(0.0, 1.0),
+                    ((ab / ss2) / out_a).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let idx = (y * W + x) * 4;
+            pixels[idx] = (pb * 255.0).round() as u8;
+            pixels[idx + 1] = (pg * 255.0).round() as u8;
+            pixels[idx + 2] = (pr * 255.0).round() as u8;
+            pixels[idx + 3] = (out_a * 255.0).round() as u8;
+            if out_a >= 0.5 {
+                mask_bits[y * (W / 8) + (x / 8)] &= !(0x80 >> (x % 8));
+            }
+        }
+    }
+
+    unsafe {
+        let mask_bmp: HBITMAP = CreateBitmap(W as i32, H as i32, 1, 1, mask_bits.as_ptr() as *const _);
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info);
+        if icon.is_null() {
+            log_warn!("CreateIconIndirect failed (err={})", GetLastError());
+        }
+        DeleteObject(color_bmp as _);
+        if !mask_bmp.is_null() {
+            DeleteObject(mask_bmp as _);
+        }
+        icon
+    }
+}
+
+/// Shared clean app icon sampler used by the egui viewport icon.
+pub fn sample_app_icon_rgba(u: f32, v: f32) -> (f32, f32, f32, f32) {
+    sample_tray_icon(u, v, None)
+}
+
+fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - hx + r;
+    let dy = (py - cy).abs() - hy + r;
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+}
+
+fn sdf_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay)).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h) - r
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn blend_rgba(dst: (f32, f32, f32, f32), src: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let out_a = src.3 + dst.3 * (1.0 - src.3);
+    if out_a <= 1e-6 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let k = dst.3 * (1.0 - src.3);
+    (
+        (src.0 * src.3 + dst.0 * k) / out_a,
+        (src.1 * src.3 + dst.1 * k) / out_a,
+        (src.2 * src.3 + dst.2 * k) / out_a,
+        out_a,
+    )
+}
+
+fn sample_tray_icon(u: f32, v: f32, badge: Option<(f32, f32, f32)>) -> (f32, f32, f32, f32) {
+    let aa = 0.022;
+    let mut col = (0.0, 0.0, 0.0, 0.0);
+
+    let bg_d = sdf_rounded_box(u, v, 0.5, 0.5, 0.46, 0.46, 0.20);
+    let bg_a = 1.0 - smoothstep(-aa, aa, bg_d);
+    if bg_a > 0.0 {
+        let rim = smoothstep(-0.045, -0.015, bg_d) * (1.0 - smoothstep(-0.008, 0.01, bg_d));
+        col = blend_rgba(
+            col,
+            (
+                (0.09 + 0.16 * rim).min(1.0),
+                (0.095 + 0.17 * rim).min(1.0),
+                (0.13 + 0.22 * rim).min(1.0),
+                bg_a,
+            ),
+        );
+    }
+
+    let arch_cy = 0.53;
+    let arch_r = 0.30;
+    let d_arch = if v <= arch_cy + 0.04 {
+        ((u - 0.5).hypot(v - arch_cy) - arch_r).abs() - 0.050
+    } else {
+        (u - (0.5 - arch_r))
+            .hypot(v - arch_cy)
+            .min((u - (0.5 + arch_r)).hypot(v - arch_cy))
+            - 0.050
+    };
+    let cup_l = sdf_rounded_box(u, v, 0.215, 0.61, 0.070, 0.145, 0.052);
+    let cup_r = sdf_rounded_box(u, v, 0.785, 0.61, 0.070, 0.145, 0.052);
+    let hp_a = 1.0 - smoothstep(-aa, aa, d_arch.min(cup_l).min(cup_r));
+    if hp_a > 0.0 {
+        col = blend_rgba(col, (0.93, 0.95, 0.98, hp_a));
+    }
+
+    let bars = [(0.38, 0.28), (0.50, 0.15), (0.62, 0.26)];
+    let base_y = 0.74;
+    for (bx, bh) in bars {
+        let bd = sdf_capsule(u, v, bx, base_y - bh, bx, base_y, 0.036);
+        let ba = 1.0 - smoothstep(-aa, aa, bd);
+        if ba > 0.0 {
+            col = blend_rgba(col, (0.96, 0.18, 0.28, ba));
+        }
+    }
+
+    if let Some(badge) = badge {
+        let dot_d = (u - 0.79).hypot(v - 0.79);
+        let ring_a = 1.0 - smoothstep(-aa, aa, dot_d - 0.205);
+        if ring_a > 0.0 {
+            col = blend_rgba(col, (0.07, 0.08, 0.10, ring_a));
+        }
+        let dot_a = 1.0 - smoothstep(-aa, aa, dot_d - 0.145);
+        if dot_a > 0.0 {
+            col = blend_rgba(col, (badge.0, badge.1, badge.2, dot_a));
+        }
+    }
+
+    col
+}

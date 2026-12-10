@@ -1,0 +1,1078 @@
+//! HyperX EQ Studio window (`eframe`/`egui`).
+//!
+//! Runs on demand as `hyperx-eq --ui` and talks over the local Named Pipe to the background tray
+//! daemon (sole HID owner). Closing the window releases all GPU memory while the daemon keeps
+//! monitoring at 0% CPU.
+//!
+//! Pages edit `state.config` directly. `update` compares the config before and after drawing, so
+//! undo recording and syncing to the headset happen in one place for every control.
+
+mod equalizer;
+mod headset;
+mod history;
+mod lighting;
+mod motion;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod widgets;
+
+use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
+use crate::ipc::{ConnectionState, DaemonState, IpcRequest, IpcResponse, send_request};
+use crate::startup::{is_startup_enabled, to_wide};
+use history::{EditSource, History};
+use lighting::Zone;
+use motion::{CurveMotion, Spring};
+use theme::icon;
+use widgets::Kind;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Frame, Key, KeyboardShortcut, Layout, Margin,
+    Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+/// The tray daemon finds the open window by this exact title.
+const WINDOW_TITLE: &str = "HyperX EQ — Cloud Alpha 2 Wireless";
+
+const SYNC_DEBOUNCE: f64 = 0.11;
+const POLL_INTERVAL: f64 = 0.65;
+const POLL_INTERVAL_SYNCING: f64 = 0.12;
+/// The daemon may briefly report the previous config while it is still writing a new one.
+const LOCAL_EDIT_GRACE: f64 = 2.0;
+const CONFIRM_TIMEOUT: f64 = 6.0;
+const SAVED_NOTICE: f64 = 2.0;
+const OFFLINE_NOTICE_DELAY: f64 = 1.5;
+const PAGE_TRANSITION: f64 = 0.24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Equalizer,
+    Lights,
+    Headset,
+}
+
+const PAGES: [Page; 3] = [Page::Equalizer, Page::Lights, Page::Headset];
+
+enum WorkerCommand {
+    PollState,
+    ApplyConfig(Config),
+    SetStartup(bool),
+    ImportNgenuity(String),
+    StartDaemon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Poll,
+    Apply,
+    Import,
+    Other,
+}
+
+enum WorkerEvent {
+    State(Box<DaemonState>, Origin),
+    Notice(String),
+    /// The daemon answered but refused the request.
+    Rejected(String, Origin),
+    /// The daemon could not be reached.
+    Unreachable(Origin),
+}
+
+/// The undoable part of the equalizer page.
+#[derive(Clone, PartialEq)]
+struct EqSnapshot {
+    preset_name: String,
+    gains_db: [f32; 10],
+    custom_presets: Vec<SavedPreset>,
+}
+
+impl EqSnapshot {
+    fn of(cfg: &Config) -> Self {
+        Self {
+            preset_name: cfg.preset_name.clone(),
+            gains_db: cfg.gains_db,
+            custom_presets: cfg.custom_presets.clone(),
+        }
+    }
+
+    fn restore(self, cfg: &mut Config) {
+        cfg.preset_name = self.preset_name;
+        cfg.gains_db = self.gains_db;
+        cfg.custom_presets = self.custom_presets;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryStep {
+    Undo,
+    Redo,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    undo: bool,
+    at: f64,
+}
+
+impl Toast {
+    fn lifetime(&self) -> f64 {
+        if self.undo || self.error { 6.0 } else { 2.6 }
+    }
+}
+
+struct StudioApp {
+    state: DaemonState,
+    cmd_tx: Sender<WorkerCommand>,
+    evt_rx: Receiver<WorkerEvent>,
+
+    page: Page,
+    page_dir: f32,
+    page_at: f64,
+    now: f64,
+    reduced_motion: bool,
+
+    curve: CurveMotion,
+    volume: Spring,
+    battery: Spring,
+    mix: Spring,
+    seen_preset: String,
+
+    // Sync with the daemon
+    dirty_since: Option<f64>,
+    pending_applies: usize,
+    /// An edit the daemon never received; it is sent again once the daemon is back.
+    unsent: bool,
+    confirm_since: Option<f64>,
+    saved_at: Option<f64>,
+    last_local_edit: f64,
+    poll_in_flight: bool,
+    last_poll: f64,
+    service_down: bool,
+    offline_since: Option<f64>,
+    notice: (&'static str, &'static str),
+
+    // Editing
+    eq_history: History<EqSnapshot>,
+    light_history: History<StationLightingConfig>,
+    pending_step: Option<HistoryStep>,
+    edit_tag: Option<usize>,
+    gesture: u64,
+    grab_offset: f32,
+    wheel_travel: f32,
+    new_preset: Option<String>,
+    focus_new_preset: bool,
+    import_name: String,
+    zone: Zone,
+
+    toast: Option<Toast>,
+}
+
+pub fn run_ui_window() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(WINDOW_TITLE)
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([920.0, 640.0])
+            .with_icon(build_viewport_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "HyperX EQ",
+        options,
+        Box::new(|cc| {
+            tint_title_bar();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let state = initial_state();
+            thread::spawn(move || ipc_worker(cmd_rx, evt_tx, ctx));
+            Ok(Box::new(StudioApp::new(
+                &cc.egui_ctx,
+                state,
+                cmd_tx,
+                evt_rx,
+                motion::reduced_motion(),
+            )))
+        }),
+    )
+    .map_err(|e| format!("UI failed to start: {e}"))
+}
+
+fn initial_state() -> DaemonState {
+    if let Ok(IpcResponse::State(s)) = send_request(&IpcRequest::GetState, 500) {
+        return s;
+    }
+    DaemonState {
+        connection: ConnectionState::Disconnected,
+        serial: None,
+        mcu_fw: None,
+        headset_fw: None,
+        battery: None,
+        playback_volume: None,
+        playback_muted: None,
+        chat_mix_level: None,
+        prompt_mode: None,
+        led_brightness: None,
+        startup_enabled: is_startup_enabled(),
+        config: Config::load_or_create().unwrap_or_default(),
+        syncing: false,
+        last_message: String::new(),
+    }
+}
+
+impl StudioApp {
+    fn new(
+        ctx: &egui::Context,
+        state: DaemonState,
+        cmd_tx: Sender<WorkerCommand>,
+        evt_rx: Receiver<WorkerEvent>,
+        reduced_motion: bool,
+    ) -> Self {
+        theme::apply(ctx, reduced_motion);
+        Self {
+            seen_preset: state.config.preset_name.clone(),
+            state,
+            cmd_tx,
+            evt_rx,
+            page: Page::Equalizer,
+            page_dir: 0.0,
+            page_at: f64::NEG_INFINITY,
+            now: 0.0,
+            reduced_motion,
+            curve: CurveMotion::new(reduced_motion),
+            volume: Spring::default(),
+            battery: Spring::default(),
+            mix: Spring::at(0.5),
+            dirty_since: None,
+            pending_applies: 0,
+            unsent: false,
+            confirm_since: None,
+            saved_at: None,
+            last_local_edit: f64::NEG_INFINITY,
+            poll_in_flight: false,
+            last_poll: f64::NEG_INFINITY,
+            service_down: false,
+            offline_since: None,
+            notice: ("", ""),
+            eq_history: History::default(),
+            light_history: History::default(),
+            pending_step: None,
+            edit_tag: None,
+            gesture: 0,
+            grab_offset: 0.0,
+            wheel_travel: 0.0,
+            new_preset: None,
+            focus_new_preset: false,
+            import_name: String::new(),
+            zone: Zone::Knob,
+            toast: None,
+        }
+    }
+
+    /// Animation clock for looping light effects; frozen when the user prefers reduced motion.
+    fn clock(&self) -> f32 {
+        if self.reduced_motion {
+            0.0
+        } else {
+            (self.now % 3600.0) as f32
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.push_toast(text.into(), false, false);
+    }
+
+    fn toast_undo(&mut self, text: impl Into<String>) {
+        self.push_toast(text.into(), false, true);
+    }
+
+    fn push_toast(&mut self, text: String, error: bool, undo: bool) {
+        self.toast = Some(Toast {
+            text,
+            error,
+            undo,
+            at: self.now,
+        });
+    }
+
+    fn send(&self, cmd: WorkerCommand) {
+        // The worker only goes away together with the window.
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    fn connected(&self) -> bool {
+        !self.service_down
+            && matches!(
+                self.state.connection,
+                ConnectionState::Active | ConnectionState::Bypassed
+            )
+    }
+
+    fn flush(&mut self) {
+        self.dirty_since = None;
+        self.unsent = false;
+        self.pending_applies += 1;
+        self.confirm_since = Some(self.now);
+        self.send(WorkerCommand::ApplyConfig(self.state.config.clone()));
+    }
+
+    fn import_from_ngenuity(&mut self, name: String) {
+        if self.dirty_since.is_some() {
+            self.flush();
+        }
+        self.send(WorkerCommand::ImportNgenuity(name));
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            let origin = match &evt {
+                WorkerEvent::State(_, o)
+                | WorkerEvent::Rejected(_, o)
+                | WorkerEvent::Unreachable(o) => Some(*o),
+                WorkerEvent::Notice(_) => None,
+            };
+            match origin {
+                Some(Origin::Apply) => {
+                    self.pending_applies = self.pending_applies.saturating_sub(1);
+                }
+                Some(Origin::Poll) => self.poll_in_flight = false,
+                _ => {}
+            }
+            match evt {
+                WorkerEvent::State(state, origin) => self.merge_state(*state, origin),
+                WorkerEvent::Notice(text) => self.toast(text),
+                WorkerEvent::Rejected(text, _) => {
+                    self.confirm_since = None;
+                    self.push_toast(text, true, false);
+                }
+                WorkerEvent::Unreachable(origin) => {
+                    self.service_down = true;
+                    self.confirm_since = None;
+                    match origin {
+                        Origin::Apply => self.unsent = true,
+                        Origin::Import | Origin::Other => self.push_toast(
+                            "The background service is not responding".to_owned(),
+                            true,
+                            false,
+                        ),
+                        Origin::Poll => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge_state(&mut self, mut new: DaemonState, origin: Origin) {
+        self.service_down = false;
+        let local_edit_pending = self.dirty_since.is_some()
+            || self.pending_applies > 0
+            || self.unsent
+            || self.now - self.last_local_edit < LOCAL_EDIT_GRACE;
+        let confirmed = !new.syncing && new.config == self.state.config;
+        if origin == Origin::Import {
+            let before = EqSnapshot::of(&self.state.config);
+            if before != EqSnapshot::of(&new.config) {
+                self.record_eq(before);
+            }
+        } else if local_edit_pending {
+            std::mem::swap(&mut new.config, &mut self.state.config);
+        }
+        self.state = new;
+
+        if self.unsent {
+            self.flush();
+        } else if confirmed && self.pending_applies == 0 && self.confirm_since.take().is_some()
+            && self.connected()
+        {
+            self.saved_at = Some(self.now);
+            self.curve.start_pulse();
+        }
+    }
+
+    fn record_eq(&mut self, before: EqSnapshot) {
+        let source = self.edit_source(None);
+        self.eq_history.record(before, source);
+    }
+
+    fn edit_source(&self, gesture: Option<u64>) -> EditSource {
+        EditSource {
+            gesture,
+            band: self.edit_tag,
+            at: self.now,
+        }
+    }
+
+    /// Timers, polling and animation. Runs before drawing.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let (now, dt, pressed, released) = ctx.input(|i| {
+            (
+                i.time,
+                i.unstable_dt.min(0.05),
+                i.pointer.any_pressed(),
+                i.pointer.any_released(),
+            )
+        });
+        self.now = now;
+        if pressed {
+            self.gesture += 1;
+        }
+        self.handle_events();
+
+        if self
+            .dirty_since
+            .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
+        {
+            self.flush();
+        }
+        if self
+            .confirm_since
+            .is_some_and(|at| now - at > CONFIRM_TIMEOUT)
+        {
+            self.confirm_since = None;
+        }
+        let interval = if self.confirm_since.is_some() {
+            POLL_INTERVAL_SYNCING
+        } else {
+            POLL_INTERVAL
+        };
+        if !self.poll_in_flight && now - self.last_poll >= interval {
+            self.poll_in_flight = true;
+            self.last_poll = now;
+            self.send(WorkerCommand::PollState);
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| now - t.at > t.lifetime())
+        {
+            self.toast = None;
+        }
+        if self.connected() {
+            self.offline_since = None;
+        } else if self.offline_since.is_none() {
+            self.offline_since = Some(now);
+        }
+
+        if self.seen_preset != self.state.config.preset_name {
+            self.seen_preset = self.state.config.preset_name.clone();
+            self.curve.start_wave();
+        }
+        let mut moving = self.curve.tick(
+            &self.state.config.gains_db,
+            self.state.config.enabled,
+            now,
+            dt,
+        );
+        let volume = self.state.playback_volume.unwrap_or(0).min(100) as f32;
+        let battery = self.state.battery.map_or(0.0, |b| b.percent as f32);
+        let mix = self
+            .state
+            .chat_mix_level
+            .map_or(0.5, |m| (m.clamp(123, 133) - 123) as f32 / 10.0);
+        if self.reduced_motion {
+            self.volume = Spring::at(volume);
+            self.battery = Spring::at(battery);
+            self.mix = Spring::at(mix);
+        } else {
+            moving |= self.volume.step(volume, dt, 0.1);
+            moving |= self.battery.step(battery, dt, 0.1);
+            moving |= self.mix.step(mix, dt, 0.002);
+            moving |= now - self.page_at < PAGE_TRANSITION;
+        }
+
+        let lights = &self.state.config.lighting;
+        let effects_visible = self.page == Page::Lights
+            && !self.reduced_motion
+            && Self::lighting_is_moving(lights)
+            && (lights.ring_mode != RingLightMode::Solid || self.zone == Zone::Knob)
+            && ctx.input(|i| i.focused);
+        if moving {
+            ctx.request_repaint();
+        } else if effects_visible {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(
+                if self.dirty_since.is_some() || self.confirm_since.is_some() {
+                    0.06
+                } else {
+                    POLL_INTERVAL
+                },
+            ));
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if typing {
+            return;
+        }
+        let hit = |mods: Modifiers, key: Key| {
+            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key)))
+        };
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
+            self.pending_step = Some(HistoryStep::Redo);
+        } else if hit(Modifiers::COMMAND, Key::Z) {
+            self.pending_step = Some(HistoryStep::Undo);
+        }
+        if hit(Modifiers::COMMAND, Key::S)
+            && self.page == Page::Equalizer
+            && self.state.config.is_current_preset_modified()
+        {
+            self.save_active_preset();
+        }
+    }
+
+    /// Record undo steps for whatever this frame changed and schedule the sync.
+    fn commit_changes(&mut self, ctx: &egui::Context, before: Config) {
+        if self.state.config != before {
+            let held = ctx.input(|i| i.pointer.any_down());
+            let in_gesture = held || ctx.input(|i| i.pointer.any_released());
+            let source = self.edit_source(in_gesture.then_some(self.gesture));
+            let eq_before = EqSnapshot::of(&before);
+            if eq_before != EqSnapshot::of(&self.state.config) {
+                self.eq_history.record(eq_before, source);
+                self.expire_undo_toast();
+            }
+            if before.lighting != self.state.config.lighting {
+                self.light_history.record(before.lighting, source);
+                self.expire_undo_toast();
+            }
+            self.last_local_edit = self.now;
+            if held || self.edit_tag.is_some() {
+                self.dirty_since = Some(self.now);
+            } else {
+                self.flush();
+            }
+        }
+        self.edit_tag = None;
+
+        if let Some(step) = self.pending_step.take() {
+            self.apply_history(step);
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.dirty_since.is_some() {
+            60
+        } else {
+            650
+        }));
+    }
+
+    /// A toast's Undo button must only ever undo the edit it talks about.
+    fn expire_undo_toast(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.undo && t.at < self.now)
+        {
+            self.toast = None;
+        }
+    }
+
+    fn apply_history(&mut self, step: HistoryStep) {
+        let cfg = &mut self.state.config;
+        let changed = match self.page {
+            Page::Equalizer => {
+                let current = EqSnapshot::of(cfg);
+                let target = match step {
+                    HistoryStep::Undo => self.eq_history.undo(current),
+                    HistoryStep::Redo => self.eq_history.redo(current),
+                };
+                target.map(|t| t.restore(cfg)).is_some()
+            }
+            Page::Lights => {
+                let current = cfg.lighting.clone();
+                let target = match step {
+                    HistoryStep::Undo => self.light_history.undo(current),
+                    HistoryStep::Redo => self.light_history.redo(current),
+                };
+                target.map(|t| cfg.lighting = t).is_some()
+            }
+            Page::Headset => false,
+        };
+        if changed {
+            if self.toast.as_ref().is_some_and(|t| t.undo) {
+                self.toast = None;
+            }
+            self.last_local_edit = self.now;
+            self.flush();
+        }
+    }
+
+    fn go_to(&mut self, page: Page) {
+        if page != self.page {
+            self.page_dir = if page as u8 > self.page as u8 {
+                1.0
+            } else {
+                -1.0
+            };
+            self.page = page;
+            self.page_at = self.now;
+            // Undo in a toast applies to the page it appeared on.
+            if self.toast.as_ref().is_some_and(|t| t.undo) {
+                self.toast = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for StudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+        let before = self.state.config.clone();
+        self.handle_shortcuts(ctx);
+
+        egui::TopBottomPanel::top("header")
+            .exact_height(68.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show(ctx, |ui| self.draw_header(ui));
+
+        let offline = self
+            .offline_since
+            .is_some_and(|at| self.now - at > OFFLINE_NOTICE_DELAY);
+        egui::TopBottomPanel::top("notice")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::BG).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 12,
+            }))
+            .show_animated(ctx, offline, |ui| self.draw_notice(ui));
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme::BG).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 18,
+            }))
+            .show(ctx, |ui| {
+                let t = if self.reduced_motion {
+                    1.0
+                } else {
+                    ((self.now - self.page_at) / PAGE_TRANSITION).clamp(0.0, 1.0) as f32
+                };
+                let t = egui::emath::easing::cubic_out(t);
+                ui.multiply_opacity(t);
+                let shift = Vec2::new(self.page_dir * (1.0 - t) * 28.0, 0.0);
+                let rect = ui.max_rect().translate(shift);
+                match self.page {
+                    Page::Equalizer => self.draw_equalizer(ui, rect),
+                    Page::Lights => self.draw_lighting(ui, rect),
+                    Page::Headset => self.draw_headset(ui, rect),
+                }
+            });
+        self.draw_toast(ctx);
+        self.commit_changes(ctx, before);
+    }
+}
+
+impl StudioApp {
+    fn draw_header(&mut self, ui: &mut Ui) {
+        let full = ui.max_rect();
+        let logo = Rect::from_center_size(
+            Pos2::new(full.left() + 20.0, full.center().y),
+            Vec2::splat(40.0),
+        );
+        self.draw_logo(ui, logo);
+
+        let (color, status) = self.status();
+        let x = logo.right() + 12.0;
+        ui.painter().text(
+            Pos2::new(x, full.center().y - 9.0),
+            Align2::LEFT_CENTER,
+            "Cloud Alpha 2 Wireless",
+            theme::strong(14.5),
+            theme::TEXT,
+        );
+        let dot = Pos2::new(x + 4.0, full.center().y + 11.0);
+        if self.connected() {
+            widgets::glow(ui.painter(), dot, 8.0, theme::alpha(color, 0.5));
+        }
+        ui.painter().circle_filled(dot, 3.5, color);
+        ui.painter().text(
+            dot + Vec2::new(11.0, 0.0),
+            Align2::LEFT_CENTER,
+            status,
+            theme::body(12.5),
+            theme::TEXT_MUTED,
+        );
+
+        let tabs = Rect::from_center_size(full.center(), Vec2::new(354.0, 42.0));
+        let items = [
+            (icon::EQUALIZER, "Equalizer"),
+            (icon::LIGHT, "Lights"),
+            (icon::HEADSET, "Headset"),
+        ];
+        if let Some(i) = widgets::segmented(ui, tabs, "pages", &items, self.page as usize) {
+            self.go_to(PAGES[i]);
+        }
+
+        let right = Rect::from_min_max(Pos2::new(tabs.right() + 12.0, full.top()), full.max);
+        widgets::area(ui, right, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.draw_telemetry(ui);
+                self.draw_sync_status(ui);
+            });
+        });
+    }
+
+    fn status(&self) -> (Color32, &'static str) {
+        if self.service_down {
+            return (theme::ACCENT, "Service not running");
+        }
+        match self.state.connection {
+            ConnectionState::Active => (theme::GREEN, "Connected"),
+            ConnectionState::Bypassed => (theme::GREEN, "Connected, EQ off"),
+            ConnectionState::HeadsetSleeping => (theme::AMBER, "Headset is asleep"),
+            ConnectionState::Disconnected => (theme::TEXT_MUTED, "Base station not found"),
+            ConnectionState::Error => (theme::AMBER, "Reconnecting"),
+        }
+    }
+
+    fn draw_telemetry(&self, ui: &mut Ui) {
+        if let Some(b) = self.state.battery {
+            let color = if b.percent <= 15 && !b.charging {
+                theme::ACCENT
+            } else if b.charging {
+                theme::GREEN
+            } else {
+                theme::TEXT_SOFT
+            };
+            ui.label(
+                egui::RichText::new(format!("{}%", b.percent))
+                    .font(theme::strong(13.0))
+                    .color(theme::TEXT),
+            );
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 14.0), Sense::hover());
+            widgets::battery(ui.painter(), r, self.battery.value, color);
+            resp.on_hover_text(if b.charging {
+                "Headset battery, charging"
+            } else {
+                "Headset battery"
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(v) = self.state.playback_volume {
+            let muted = self.state.playback_muted == Some(true);
+            let text = if muted {
+                "Muted".to_owned()
+            } else {
+                format!("{}%", v.min(100))
+            };
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::strong(13.0))
+                    .color(if muted { theme::AMBER } else { theme::TEXT }),
+            );
+            ui.label(
+                egui::RichText::new(if muted { icon::MUTED } else { icon::VOLUME })
+                    .font(theme::icons(15.0))
+                    .color(theme::TEXT_SOFT),
+            )
+            .on_hover_text("Headset volume, set with the station knob");
+            ui.add_space(8.0);
+        }
+    }
+
+    fn draw_sync_status(&self, ui: &mut Ui) {
+        let saving =
+            self.connected() && (self.dirty_since.is_some() || self.confirm_since.is_some());
+        let since_saved = self.saved_at.map_or(f64::INFINITY, |at| self.now - at);
+        if saving {
+            ui.label(
+                egui::RichText::new("Saving")
+                    .font(theme::body(12.5))
+                    .color(theme::TEXT_MUTED),
+            );
+        } else if since_saved < SAVED_NOTICE {
+            let fade = ((SAVED_NOTICE - since_saved) / 0.4).min(1.0) as f32;
+            ui.multiply_opacity(fade);
+            ui.label(
+                egui::RichText::new("Saved")
+                    .font(theme::body(12.5))
+                    .color(theme::GREEN),
+            )
+            .on_hover_text("Stored in the headset");
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn draw_notice(&mut self, ui: &mut Ui) {
+        if !self.connected() {
+            self.notice = if self.service_down {
+                (
+                    "The background service is not running.",
+                    "Your changes are sent as soon as it is back.",
+                )
+            } else {
+                match self.state.connection {
+                    ConnectionState::HeadsetSleeping => (
+                        "The headset is asleep.",
+                        "You can keep editing. Changes apply when it wakes up.",
+                    ),
+                    ConnectionState::Error => (
+                        "Reconnecting to the headset.",
+                        "Changes apply once the connection is back.",
+                    ),
+                    _ => (
+                        "Base station not found.",
+                        "Plug it in over USB. Changes apply once it is connected.",
+                    ),
+                }
+            };
+        }
+        let (title, detail) = self.notice;
+        Frame::new()
+            .fill(Color32::from_rgb(46, 36, 22))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 6))
+            .show(ui, |ui| {
+                ui.set_min_height(34.0);
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(icon::INFO)
+                            .font(theme::icons(15.0))
+                            .color(theme::AMBER),
+                    );
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(theme::strong(13.5))
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(detail)
+                            .font(theme::body(13.5))
+                            .color(theme::TEXT_SOFT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.service_down
+                            && widgets::button(ui, None, "Start service", Kind::Quiet).clicked()
+                        {
+                            self.send(WorkerCommand::StartDaemon);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else { return };
+        let age = self.now - toast.at;
+        let left = toast.lifetime() - age;
+        let t = if self.reduced_motion {
+            1.0
+        } else {
+            egui::emath::easing::cubic_out((age.min(left) / 0.22).clamp(0.0, 1.0) as f32)
+        };
+        // Sit over empty space: the lights page has its brightness slider at the bottom edge.
+        let lift = if self.page == Page::Lights {
+            88.0
+        } else {
+            28.0
+        };
+        let mut undo = false;
+        let mut close = false;
+        egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                Align2::CENTER_BOTTOM,
+                Vec2::new(0.0, (1.0 - t) * 24.0 - lift),
+            )
+            .show(ctx, |ui| {
+                ui.multiply_opacity(t);
+                Frame::new()
+                    .fill(theme::HOVER)
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 8,
+                        top: 7,
+                        bottom: 7,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(34.0);
+                            ui.label(
+                                egui::RichText::new(widgets::status_icon(toast.error))
+                                    .font(theme::icons(14.0))
+                                    .color(if toast.error {
+                                        theme::AMBER
+                                    } else {
+                                        theme::GREEN
+                                    }),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&toast.text)
+                                        .font(theme::body(13.5))
+                                        .color(theme::TEXT),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            if toast.undo {
+                                undo = widgets::button(ui, None, "Undo", Kind::Quiet).clicked();
+                            }
+                            close =
+                                widgets::icon_button(ui, icon::CLOSE, "Dismiss", true).clicked();
+                        });
+                    });
+            });
+        if undo {
+            self.pending_step = Some(HistoryStep::Undo);
+        }
+        if close {
+            self.toast = None;
+        }
+        // Repaint through the entrance and exit only.
+        let wait = if age < 0.25 || left < 0.25 {
+            0.0
+        } else {
+            left - 0.25
+        };
+        ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.0)));
+    }
+
+    /// Headphones whose three bars follow the bass, mids and treble of the live curve.
+    fn draw_logo(&self, ui: &Ui, rect: Rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(12), theme::CARD);
+        let c = rect.center() + Vec2::new(0.0, 2.0);
+        let r = 11.0;
+        let band: Vec<Pos2> = (0..=16)
+            .map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 16.0);
+                c + Vec2::angled(a) * r
+            })
+            .collect();
+        p.add(Shape::line(band, Stroke::new(2.2, theme::TEXT)));
+        for side in [-r, r] {
+            p.rect_filled(
+                Rect::from_center_size(c + Vec2::new(side, 4.0), Vec2::new(4.6, 9.0)),
+                CornerRadius::same(2),
+                theme::TEXT,
+            );
+        }
+        let g = self.curve.gains();
+        let en = self.curve.enabled.value;
+        let avg = |from: usize, to: usize| {
+            g[from..to].iter().sum::<f32>() / (to - from) as f32 / 8.0 * en
+        };
+        let color = theme::mix(theme::TEXT_MUTED, theme::ACCENT, en);
+        for (dx, level) in [(-4.2, avg(0, 3)), (0.0, avg(3, 7)), (4.2, avg(7, 10))] {
+            let h = (6.5 + level * 5.0).clamp(2.0, 11.0);
+            p.rect_filled(
+                Rect::from_min_max(
+                    c + Vec2::new(dx - 1.1, 8.0 - h),
+                    c + Vec2::new(dx + 1.1, 8.0),
+                ),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+    }
+}
+
+fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::Context) {
+    while let Ok(cmd) = rx.recv() {
+        let (req, origin) = match cmd {
+            WorkerCommand::PollState => (IpcRequest::GetState, Origin::Poll),
+            WorkerCommand::ApplyConfig(config) => (
+                IpcRequest::UpdateConfig {
+                    config,
+                    force: false,
+                },
+                Origin::Apply,
+            ),
+            WorkerCommand::SetStartup(enabled) => {
+                (IpcRequest::SetStartup { enabled }, Origin::Other)
+            }
+            WorkerCommand::ImportNgenuity(preset_name) => {
+                (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
+            }
+            WorkerCommand::StartDaemon => {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Err(e) = std::process::Command::new(exe).arg("--background").spawn()
+                {
+                    let text = format!("Could not start the service: {e}");
+                    let _ = tx.send(WorkerEvent::Rejected(text, Origin::Other));
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+        };
+        let evt = match send_request(&req, 2000) {
+            Ok(IpcResponse::State(s)) => WorkerEvent::State(Box::new(s), origin),
+            Ok(IpcResponse::Ok(text)) => {
+                let _ = tx.send(WorkerEvent::Notice(text));
+                match send_request(&IpcRequest::GetState, 1000) {
+                    Ok(IpcResponse::State(s)) => WorkerEvent::State(Box::new(s), origin),
+                    _ => WorkerEvent::Unreachable(Origin::Other),
+                }
+            }
+            Ok(IpcResponse::Error(text)) => WorkerEvent::Rejected(text, origin),
+            Err(_) => WorkerEvent::Unreachable(origin),
+        };
+        if tx.send(evt).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Blend the native title bar into the window background. Windows 10 ignores the color attribute
+/// and keeps its dark title bar.
+fn tint_title_bar() {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    let title = to_wide(WINDOW_TITLE);
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    let bg = theme::BG;
+    let color = u32::from_le_bytes([bg.r(), bg.g(), bg.b(), 0]);
+    for (attr, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
+        (DWMWA_CAPTION_COLOR, color),
+    ] {
+        unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const value).cast(), 4) };
+    }
+}
+
+fn build_viewport_icon() -> egui::IconData {
+    const SIZE: usize = 64;
+    let rgba = (0..SIZE * SIZE)
+        .flat_map(|i| {
+            let u = ((i % SIZE) as f32 + 0.5) / SIZE as f32;
+            let v = ((i / SIZE) as f32 + 0.5) / SIZE as f32;
+            let (r, g, b, a) = crate::tray::sample_app_icon_rgba(u, v);
+            [r, g, b, a].map(|c| (c * 255.0).round() as u8)
+        })
+        .collect();
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
+}
