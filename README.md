@@ -1,71 +1,140 @@
-# HyperX EQ (`hyperx-eq`)
+<p align="center">
+  <img src="assets/readme/hero.svg" width="100%" alt="HyperX EQ: the lag-free, lightweight NGENUITY replacement for HyperX Cloud Alpha 2 Wireless">
+</p>
 
-Lightweight, native Rust replacement for **HyperX NGENUITY** targeting the **HyperX Cloud Alpha 2 Wireless** headset on Windows.
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0B0B0F?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Rust-native-0B0B0F?style=for-the-badge&logo=rust&logoColor=FF8A54" alt="Native Rust">
+  <img src="https://img.shields.io/badge/version-0.3.0-FF2E4D?style=for-the-badge" alt="Version 0.3.0">
+  <img src="https://img.shields.io/badge/license-MIT-0B0B0F?style=for-the-badge" alt="MIT license">
+</p>
 
-## Why?
+<h3 align="center">Your EQ runs inside the headset, not on your PC.</h3>
+<p align="center">
+  A small, open-source replacement for HyperX NGENUITY on the <b>Cloud Alpha 2 Wireless</b>.<br>
+  No virtual audio driver, no stack of background processes, and no crackling when your CPU is maxed out.
+</p>
 
-HyperX NGENUITY's default software EQ runs a 4-process stack (.NET Avalonia UI, ZeroMQ/FlatBuffers IPC, JUCE + ONNX Runtime `SONAMIGaming_x64.dll`, and a Virtual Audio Cable kernel driver `vachpxkd.sys`). Under heavy PC CPU load, that userspace loopback audio pipeline can starve, glitch, or reset.
+<p align="center">
+  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, presets, station lights, and headset status">
+</p>
 
-**`hyperx-eq` eliminates the entire software audio pipeline.** It speaks HyperX's Universal USB HID protocol (`VID_03F0&PID_08BE`, UsagePage `0xFF13`) directly to program your 10-band equalizer (`32..16000 Hz`, `0.1 dB` precision, `±8 dB`) into the headset's **onboard Airoha hardware DSP**:
+## Why switch?
 
-- **0.00% PC CPU during audio playback** — DSP runs inside the headset itself.
-- **0 ms added latency** — audio goes straight over Windows' native `usbaudio.sys` driver (`Headphones (HyperX Cloud Alpha 2 Wireless Game)`), no virtual audio cable required.
-- **Immune to 100% PC CPU load** — impossible to stutter, crackle, or fail under heavy load.
-- **On-Demand Animated Studio UI (`eframe`/`egui`)** — **Equalizer**: one frequency curve you edit directly (drag a point, scroll ±0.5 dB, `Shift+Scroll` ±0.1 dB, arrow keys, double-click to reset), presets with curve thumbnails, undo/redo (`Ctrl+Z` / `Ctrl+Y`), and 1-click hardware bypass. **Lights**: click the knob or a button on the live station preview to change its color and effect. **Headset**: battery, volume, game/chat balance, notification sounds, Windows startup, and NGENUITY import. Closing the window releases 100% of GPU/VRAM while the tray daemon stays at 0% CPU.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-## Quick Install (Windows)
+### 🎧 No lag, no crackle
+Your EQ is saved to the headset's own DSP chip, and sound goes straight through the standard Windows USB audio driver. You get **0 ms added latency** and **0% CPU** while listening, and a fully loaded PC can't make the audio stutter.
+
+</td>
+<td width="50%" valign="top">
+
+### 💡 Lights fully off, if you want
+One switch turns the whole base station dark: the volume ring and all six buttons (or run `--lights off`). You can also pick a color and effect for each light. Your choice is applied again every time the station reconnects.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🪶 Featherweight
+One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window frees all its GPU memory. Nothing else to install: no services, no drivers, no .NET runtime.
+
+</td>
+<td valign="top">
+
+### 🛡️ Built to be reliable
+Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🎚️ Easy to use
+Drag a point on the curve, scroll to fine-tune, undo and redo, pick a built-in preset, or turn the EQ off with one click to compare.
+
+</td>
+<td valign="top">
+
+### 🔒 Private and open
+No account, no internet access, no telemetry. MIT licensed, and you can bring your NGENUITY presets with you.
+
+</td>
+</tr>
+</table>
+
+## How it works
+
+<p align="center">
+  <img src="assets/readme/how-it-works.svg" width="100%" alt="NGENUITY routes audio through a virtual audio driver and EQ software on your CPU. HyperX EQ sends audio straight to the headset, which runs the EQ on its own chip.">
+</p>
+
+HyperX EQ programs the headset once over USB, then gets out of the way. Your PC just plays audio, and the headset does the rest.
+
+## Install
+
+You need Windows 10/11 and the [Rust toolchain](https://rustup.rs). Then run:
 
 ```powershell
+git clone https://github.com/uaspro/hyperx-eq
+cd hyperx-eq
 .\scripts\install.ps1
 ```
 
-This builds the release binary, installs it to `%LOCALAPPDATA%\hyperx-eq\hyperx-eq.exe`, creates a **HyperX EQ** Start Menu shortcut, enables Windows login auto-start (`HKCU\...\Run\HyperXEQ`), and starts the tray app. Pass `-PresetName "<name>"` to optionally import an existing preset from NGENUITY if no config exists yet.
+That's it. The script builds the app, adds **HyperX EQ** to the Start Menu, sets it to start with Windows, and launches it in the tray. To import an NGENUITY preset on first install, add `-PresetName "<name>"`.
 
-To uninstall:
+To remove it, run `.\scripts\uninstall.ps1` (add `-RemoveConfig` to delete your settings too).
 
-```powershell
-.\scripts\uninstall.ps1
-```
+## Requirements
 
-## Configuration
+- HyperX **Cloud Alpha 2 Wireless** with base station firmware `24870` or newer (the app shows yours under **Headset**)
+- Windows 10 or 11 (x64)
 
-Settings live in `%APPDATA%\hyperx-eq\config.toml` (auto-created with the `"Flat"` preset on first run):
-
-```toml
-preset_name = "Alpha 2 Clean V"
-onboard_slot = 1
-with_depop = true
-gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]
-```
-
-Bands correspond to `[32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]` Hz. The app reads back the headset's onboard EQ before writing so flash is only written when values differ, and preserves existing headset volume, mute, sidetone, and chat mix settings when activating the target slot.
-
-## CLI Commands
+<details>
+<summary><b>Command line</b></summary>
 
 ```powershell
 $app = "$env:LOCALAPPDATA\hyperx-eq\hyperx-eq.exe"
 
-& $app                                      # Start tray daemon and open Equalizer Studio UI
-& $app --background                         # Start silently in system tray (used on Windows login)
-& $app --ui                                 # Open Equalizer Studio UI window
-& $app --status                             # Show firmware, RF link, battery, and active DSP bands
-& $app --apply                              # Detect headset and apply EQ once (idempotent)
-& $app --force-apply                        # Rewrite onboard EQ slot even if bands already match
-& $app --enable / --disable                 # Toggle hardware EQ active vs flat 0.0 dB bypass
-& $app --prompt-mode tone | voice           # Switch headset prompt sound mode
-& $app --lights on | off                    # Enable or fully disable all base station lights
-& $app --import-ngenuity "<Preset Name>"    # Import a 10-band preset from NGENUITY preferences.json
-& $app --install-startup                    # Enable Windows login auto-start (--background)
-& $app --uninstall-startup                  # Disable Windows login auto-start
+& $app                                      # Start the tray app and open the window
+& $app --background                         # Start silently in the tray (used at Windows login)
+& $app --ui                                 # Open the window
+& $app --status                             # Firmware, wireless link, battery, and active EQ bands
+& $app --apply                              # Apply the EQ once (skips the write if already applied)
+& $app --force-apply                        # Rewrite the EQ even if it already matches
+& $app --enable / --disable                 # Turn the EQ on, or bypass it (flat 0 dB)
+& $app --lights on | off                    # Turn all base station lights on or fully off
+& $app --prompt-mode tone | voice           # Headset notifications: beeps or spoken messages
+& $app --import-ngenuity "<Preset Name>"    # Import a 10-band preset from NGENUITY
+& $app --install-startup                    # Start with Windows
+& $app --uninstall-startup                  # Don't start with Windows
 ```
 
-## Requirements
+</details>
 
-- Windows 10 / 11 (x64)
-- HyperX Cloud Alpha 2 Wireless with base station MCU firmware `>= 24870` (`0x6126`)
-- Rust toolchain (`x86_64-pc-windows-msvc`) to build from source
+<details>
+<summary><b>Configuration file</b></summary>
 
-## Verification
+Settings are saved to `%APPDATA%\hyperx-eq\config.toml`, which is created with the `Flat` preset on first run. The app keeps it up to date, so you rarely need to edit it.
+
+```toml
+preset_name = "Alpha 2 Clean V"
+onboard_slot = 1
+gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]   # 32 Hz to 16 kHz, ±8 dB
+
+[lighting]
+all_lights_enabled = false   # turns off every light on the base station
+```
+
+The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were.
+
+</details>
+
+<details>
+<summary><b>Build and test</b></summary>
 
 ```powershell
 cargo clippy --all-targets -- -D warnings
@@ -73,12 +142,16 @@ cargo test
 cargo build --release
 ```
 
+The app talks to the headset over HyperX's USB HID protocol (`VID_03F0&PID_08BE`, usage page `0xFF13`) and writes the EQ to the headset's onboard Airoha DSP.
+
+</details>
+
 ## Disclaimer
 
-This is an unofficial, independent open-source project and is not affiliated with, endorsed by, or supported by HyperX or HP Inc. **HyperX**, **Cloud Alpha**, and **NGENUITY** are trademarks of HP Inc.
+This is an unofficial, independent project. It is not affiliated with, endorsed by, or supported by HyperX or HP Inc. **HyperX**, **Cloud Alpha**, and **NGENUITY** are trademarks of HP Inc.
 
-This software communicates directly with your headset's USB HID interface and writes equalizer and lighting settings to onboard hardware memory. It is provided "as is", without warranty of any kind — use at your own risk.
+The app writes equalizer and lighting settings to your headset's onboard memory over USB. It is provided "as is", without warranty of any kind. Use it at your own risk.
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)
