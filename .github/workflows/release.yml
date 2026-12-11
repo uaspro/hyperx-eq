@@ -12,6 +12,7 @@ jobs:
   release:
     name: Build & Publish Windows Release
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,7 +48,8 @@ jobs:
           if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
             throw 'Inno Setup download does not match the pinned hash.'
           }
-          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/ALLUSERS', '/NORESTART', "/DIR=$env:RUNNER_TEMP\inno" -Wait -PassThru
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/ALLUSERS', '/NORESTART', "/DIR=$env:RUNNER_TEMP\inno" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw 'Inno Setup install timed out.' }
           if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
 
       - name: Build installer
@@ -66,29 +68,36 @@ jobs:
           $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\HyperX EQ.lnk"
           $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
           function Assert($ok, $what) { if (-not $ok) { throw "FAILED: $what" }; "ok: $what" }
+          # Start-Process -Wait would also wait for the app the installer starts, which keeps running.
           function Invoke-Setup($path) {
-            $p = Start-Process $path -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            $p = Start-Process $path -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
+            Assert ($p.WaitForExit(180000)) "$(Split-Path $path -Leaf) finished"
             Assert ($p.ExitCode -eq 0) "$(Split-Path $path -Leaf) exit code"
-            Start-Sleep 5
+          }
+          # The uninstaller hands over to a copy of itself, so poll for the outcome instead.
+          function Wait-Until($test, $what) {
+            for ($i = 0; $i -lt 60 -and -not (& $test); $i++) { Start-Sleep 1 }
+            Assert (& $test) $what
           }
           function Get-Startup { (Get-ItemProperty $run -ErrorAction SilentlyContinue).HyperXEQ }
           function Get-App { @(Get-Process hyperx-eq -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) }
 
           Invoke-Setup $setup
+          Wait-Until { (Get-App).Count -eq 1 } 'app is running'
           Assert (Test-Path $exe) 'app installed'
           Assert (Test-Path $link) 'Start Menu shortcut'
           Assert ((Get-Startup) -eq "`"$exe`" --background") 'starts with Windows'
-          Assert ((Get-App).Count -eq 1) 'app is running'
 
           Remove-ItemProperty $run -Name HyperXEQ
           Invoke-Setup $setup
           Assert ($null -eq (Get-Startup)) 'update keeps startup turned off'
-          Assert ((Get-App).Count -eq 1) 'app is running after the update'
+          Wait-Until { (Get-App).Count -eq 1 } 'app is running after the update'
 
           & $exe --install-startup | Out-Null
           Start-Sleep 2
           Invoke-Setup "$dir\unins000.exe"
-          Assert (-not (Test-Path $exe)) 'app removed'
+          Wait-Until { -not (Test-Path $exe) } 'app removed'
+          Wait-Until { (Get-App).Count -eq 0 } 'app stopped'
           Assert (-not (Test-Path $link)) 'shortcut removed'
           Assert ($null -eq (Get-Startup)) 'startup entry removed'
 
