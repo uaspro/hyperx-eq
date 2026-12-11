@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, presets, station lights, and headset status">
+  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, headset gain, presets, station lights, and headset status">
 </p>
 
 ## Why switch?
