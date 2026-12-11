@@ -136,10 +136,9 @@ pub fn query_generic_audio(dev: &mut HidDevice) -> Result<GenericAudioSettings, 
 /// Set the headset's hardware playback level (raw `0..=20`), the only gain stage besides the EQ
 /// bands that the HID protocol exposes. It is the same level the station knob controls.
 ///
-/// The set report also carries mic mute, sidetone and chat mix, so it must start from fresh values.
+/// The set report also carries mic mute, sidetone and chat mix, so it starts from a fresh read.
 pub fn set_playback_level(dev: &mut HidDevice, level: u8) -> Result<(), EngineError> {
     let level = level.min(MAX_PLAYBACK_VOLUME_RAW);
-    dev.drain_input()?;
     let mut audio = query_generic_audio(dev)?;
     if audio.playback_level == level {
         return Ok(());

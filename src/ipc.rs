@@ -6,9 +6,10 @@ use crate::protocol::{BatteryInfo, PromptSoundMode};
 use crate::startup::to_wide;
 use serde::{Deserialize, Serialize};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -85,28 +86,38 @@ pub enum IpcResponse {
 
 /// Send a single synchronous JSON-line request to the running tray daemon.
 pub fn send_request(req: &IpcRequest, timeout_ms: u32) -> Result<IpcResponse, String> {
-    let pipe_w = to_wide(PIPE_NAME);
-    unsafe {
-        let _ = WaitNamedPipeW(pipe_w.as_ptr(), timeout_ms);
-    }
+    send_request_to(PIPE_NAME, req, timeout_ms)
+}
 
-    let handle = unsafe {
-        CreateFileW(
-            pipe_w.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
+fn send_request_to(name: &str, req: &IpcRequest, timeout_ms: u32) -> Result<IpcResponse, String> {
+    let pipe_w = to_wide(name);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let handle = loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        // Zero would mean the server's default wait instead of "do not wait".
+        unsafe { WaitNamedPipeW(pipe_w.as_ptr(), left.max(1)) };
+        let handle = unsafe {
+            CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            break handle;
+        }
+        let err = unsafe { GetLastError() };
+        // Another client took the free instance between the wait and the open.
+        if err != ERROR_PIPE_BUSY || left == 0 {
+            return Err(format!(
+                "Cannot connect to HyperX EQ daemon (Win32 error {err})"
+            ));
+        }
     };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(format!(
-            "Cannot connect to HyperX EQ daemon (Win32 error {})",
-            unsafe { GetLastError() }
-        ));
-    }
 
     let res = (|| {
         let mut payload =
@@ -127,27 +138,31 @@ pub fn serve_pipe<F>(stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>, h
 where
     F: Fn(IpcRequest) -> IpcResponse,
 {
-    let pipe_w = to_wide(PIPE_NAME);
+    serve_pipe_at(PIPE_NAME, stop_flag, handler);
+}
+
+fn serve_pipe_at<F>(
+    name: &str,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handler: F,
+) where
+    F: Fn(IpcRequest) -> IpcResponse,
+{
+    let pipe_w = to_wide(name);
+    let mut listening = create_pipe_instance(&pipe_w);
     while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4,
-                16 * 1024,
-                16 * 1024,
-                0,
-                null(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        let Some(handle) = listening.take() else {
+            std::thread::sleep(Duration::from_millis(250));
+            listening = create_pipe_instance(&pipe_w);
             continue;
-        }
+        };
 
         let connected = unsafe { ConnectNamedPipe(handle, null_mut()) } != 0
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+
+        // The next instance must exist before this one closes. Otherwise the pipe disappears for a
+        // moment and a request sent right after a reply fails as if the daemon were not running.
+        listening = create_pipe_instance(&pipe_w);
 
         if connected
             && !stop_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -169,11 +184,34 @@ where
             CloseHandle(handle);
         }
     }
+    if let Some(handle) = listening {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+fn create_pipe_instance(pipe_w: &[u16]) -> Option<HANDLE> {
+    let handle = unsafe {
+        CreateNamedPipeW(
+            pipe_w.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            4,
+            16 * 1024,
+            16 * 1024,
+            0,
+            null(),
+        )
+    };
+    (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(handle)
 }
 
 /// Connect briefly to unblock a waiting `ConnectNamedPipe` during daemon shutdown.
 pub fn wake_pipe_for_shutdown() {
-    let pipe_w = to_wide(PIPE_NAME);
+    wake_pipe_at(PIPE_NAME);
+}
+
+fn wake_pipe_at(name: &str) {
+    let pipe_w = to_wide(name);
     let h = unsafe {
         CreateFileW(
             pipe_w.as_ptr(),
@@ -246,4 +284,46 @@ fn read_line(handle: HANDLE) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn back_to_back_and_parallel_requests_always_reach_the_daemon() {
+        let name = format!(r"\\.\pipe\HyperXEQ_test_{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (name, stop) = (name.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                serve_pipe_at(&name, stop, |_| IpcResponse::Ok("done".to_owned()));
+            })
+        };
+        let ask = |name: &str| send_request_to(name, &IpcRequest::GetState, 2000);
+        while ask(&name).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    (0..300)
+                        .filter_map(|_| send_request_to(&name, &IpcRequest::GetState, 2000).err())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for client in clients {
+            assert_eq!(client.join().unwrap(), Vec::<String>::new());
+        }
+
+        stop.store(true, Ordering::Release);
+        wake_pipe_at(&name);
+        server.join().unwrap();
+        assert!(ask(&name).is_err());
+    }
 }

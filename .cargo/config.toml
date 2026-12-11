@@ -1,0 +1,3 @@
+# Link the C runtime statically: a clean Windows install does not ship VCRUNTIME140.dll.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

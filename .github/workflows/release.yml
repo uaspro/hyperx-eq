@@ -39,25 +39,84 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup download does not match the pinned hash.'
+          }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/ALLUSERS', '/NORESTART', "/DIR=$env:RUNNER_TEMP\inno" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Qp installer\hyperx-eq.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+
+      # The runner is a clean PC: install, update and uninstall must work before anything is published.
+      - name: Test installer
+        shell: pwsh
+        run: |
+          $setup = 'target\installer\HyperX-EQ-Setup.exe'
+          $dir = "$env:LOCALAPPDATA\hyperx-eq"
+          $exe = "$dir\hyperx-eq.exe"
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\HyperX EQ.lnk"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Assert($ok, $what) { if (-not $ok) { throw "FAILED: $what" }; "ok: $what" }
+          function Invoke-Setup($path) {
+            $p = Start-Process $path -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            Assert ($p.ExitCode -eq 0) "$(Split-Path $path -Leaf) exit code"
+            Start-Sleep 5
+          }
+          function Get-Startup { (Get-ItemProperty $run -ErrorAction SilentlyContinue).HyperXEQ }
+          function Get-App { @(Get-Process hyperx-eq -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) }
+
+          Invoke-Setup $setup
+          Assert (Test-Path $exe) 'app installed'
+          Assert (Test-Path $link) 'Start Menu shortcut'
+          Assert ((Get-Startup) -eq "`"$exe`" --background") 'starts with Windows'
+          Assert ((Get-App).Count -eq 1) 'app is running'
+
+          Remove-ItemProperty $run -Name HyperXEQ
+          Invoke-Setup $setup
+          Assert ($null -eq (Get-Startup)) 'update keeps startup turned off'
+          Assert ((Get-App).Count -eq 1) 'app is running after the update'
+
+          & $exe --install-startup | Out-Null
+          Start-Sleep 2
+          Invoke-Setup "$dir\unins000.exe"
+          Assert (-not (Test-Path $exe)) 'app removed'
+          Assert (-not (Test-Path $link)) 'shortcut removed'
+          Assert ($null -eq (Get-Startup)) 'startup entry removed'
+
       - name: Prepare release assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release | Out-Null
           Copy-Item target\release\hyperx-eq.exe release\hyperx-eq.exe
 
-          $hash = (Get-FileHash release\hyperx-eq.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  hyperx-eq.exe" | Set-Content -Encoding ascii -NoNewline release\SHA256SUMS.txt
-          Add-Content -Encoding ascii release\SHA256SUMS.txt ""
+          Copy-Item target\installer\HyperX-EQ-Setup.exe release\HyperX-EQ-Setup.exe
+
+          $sums = 'HyperX-EQ-Setup.exe', 'hyperx-eq.exe' | ForEach-Object {
+            "$((Get-FileHash release\$_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_"
+          }
+          $sums | Set-Content -Encoding ascii release\SHA256SUMS.txt
 
           $tag = $env:GITHUB_REF_NAME
-          $sizeMb = [math]::Round((Get-Item release\hyperx-eq.exe).Length / 1MB, 2)
+          $sizeMb = [math]::Round((Get-Item release\HyperX-EQ-Setup.exe).Length / 1MB, 2)
           $notes = @'
           Pre-built Windows (x64) release of **HyperX EQ** (`__TAG__`), built directly by GitHub Actions from this commit.
 
           ### Quick start
-          1. Download **`hyperx-eq.exe`** (__SIZE__ MB) below and put it in a permanent folder.
-          2. Double-click it to launch the tray app and Studio UI.
-          3. (Optional) Open the **Headset** tab to enable **Start with Windows** or import an existing preset from NGENUITY.
+          1. Download and run **`HyperX-EQ-Setup.exe`** (__SIZE__ MB) below. No admin rights needed.
+          2. Click **Install**. The app opens when it is done.
+
+          The files are not code-signed, so Windows SmartScreen may warn about an unknown publisher: choose **More info**, then **Run anyway**.
+
+          `hyperx-eq.exe` is the portable version: the same app without an installer.
 
           ### Requirements
           - Windows 10 or 11 (x64)
@@ -65,10 +124,10 @@ jobs:
 
           ### SHA-256
           ```text
-          __HASH__  hyperx-eq.exe
+          __HASH__
           ```
           '@
-          $notes.Replace('__TAG__', $tag).Replace('__SIZE__', "$sizeMb").Replace('__HASH__', $hash) | Set-Content -Encoding utf8 release\NOTES.md
+          $notes.Replace('__TAG__', $tag).Replace('__SIZE__', "$sizeMb").Replace('__HASH__', ($sums -join "`n")) | Set-Content -Encoding utf8 release\NOTES.md
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -76,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create $env:GITHUB_REF_NAME `
+            release\HyperX-EQ-Setup.exe `
             release\hyperx-eq.exe `
             release\SHA256SUMS.txt `
             --title "HyperX EQ $env:GITHUB_REF_NAME" `

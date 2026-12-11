@@ -24,6 +24,12 @@ if ($running) {
     Start-Sleep -Milliseconds 300
 }
 
+# Installed with HyperX-EQ-Setup.exe: let its uninstaller also remove the entry in Settings > Apps
+$setupUninstaller = Join-Path $installDir "unins000.exe"
+if (Test-Path $setupUninstaller) {
+    Start-Process -FilePath $setupUninstaller -ArgumentList "/VERYSILENT", "/NORESTART" -Wait
+}
+
 if (Test-Path $installedExe) {
     Start-Process -FilePath $installedExe -ArgumentList "--uninstall-startup" -Wait | Out-Null
 } else {

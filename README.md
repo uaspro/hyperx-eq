@@ -76,9 +76,12 @@ HyperX EQ programs the headset once over USB, then gets out of the way. Your PC 
 
 ## Install
 
-1. Download **`hyperx-eq.exe`** from the [**Latest Release**](https://github.com/uaspro/hyperx-eq/releases/latest) (built directly by GitHub Actions, with SHA-256 checksum).
-2. Move it to a permanent folder and double-click it to open the app.
-3. Optional: open the **Headset** tab to turn on **Start with Windows** or import your existing preset from NGENUITY.
+1. Download **`HyperX-EQ-Setup.exe`** from the [**Latest Release**](https://github.com/uaspro/hyperx-eq/releases/latest) (built directly by GitHub Actions, with SHA-256 checksum) and run it. It doesn't need admin rights.
+2. Click **Install**. The app opens when it is done and starts with Windows unless you untick that.
+
+The installer is not code-signed, so Windows SmartScreen may warn about an unknown publisher: choose **More info**, then **Run anyway**. To update, run a newer installer; to remove the app, use **Settings > Apps**. Your settings are kept either way.
+
+Prefer no installer? `hyperx-eq.exe` from the same page is the portable version. Put it in a permanent folder before you turn on **Start with Windows** in the **Headset** tab.
 
 <details>
 <summary><b>Build and install from source</b></summary>

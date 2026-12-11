@@ -1052,7 +1052,8 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 let _ = tx.send(WorkerEvent::Notice(text));
                 match send_request(&IpcRequest::GetState, 1000) {
                     Ok(IpcResponse::State(s)) => WorkerEvent::State(Box::new(s), origin),
-                    _ => WorkerEvent::Unreachable(Origin::Other),
+                    // The request itself succeeded; the next poll reports a lost daemon.
+                    _ => continue,
                 }
             }
             Ok(IpcResponse::Error(text)) => WorkerEvent::Rejected(text, origin),

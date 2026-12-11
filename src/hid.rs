@@ -324,6 +324,7 @@ impl HidDevice {
     }
 
     /// Send a command and wait for the matching `(expected_report_id, expected_sub_id)` response,
+    /// after dropping stale replies so an old answer is never taken for this one,
     /// skipping ACK (`0xFF`) packets and buffering any unsolicited notifications (`0xFB`).
     pub fn transact(
         &mut self,
@@ -332,6 +333,7 @@ impl HidDevice {
         expected_sub: u8,
         timeout_ms: u32,
     ) -> Result<[u8; REPORT_LEN], HidError> {
+        self.drain_input()?;
         self.write_report(request, timeout_ms)?;
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
@@ -364,6 +366,7 @@ impl HidDevice {
         request: &[u8; REPORT_LEN],
         timeout_ms: u32,
     ) -> Result<(), HidError> {
+        self.drain_input()?;
         self.write_report(request, timeout_ms)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         while Instant::now() < deadline {
@@ -387,6 +390,9 @@ impl HidDevice {
     }
 
     /// Zero-CPU overlapped wait for either an incoming HID notification or an external Win32 wake event.
+    ///
+    /// Replies to other programs' queries reach this handle too; they are skipped, so a query from
+    /// `--status` or NGENUITY does not count as a headset event.
     pub fn wait_notification_or_signal(
         &mut self,
         signal_event: HANDLE,
@@ -395,6 +401,24 @@ impl HidDevice {
         if let Some(n) = self.pending_notifications.pop_front() {
             return Ok(WaitEvent::Notification(n));
         }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if left == 0 {
+                return Ok(WaitEvent::Timeout);
+            }
+            if let Some(event) = self.wait_once(signal_event, left)? {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// One read of the input pipe; `None` when it delivered a packet that is not a notification.
+    fn wait_once(
+        &mut self,
+        signal_event: HANDLE,
+        timeout_ms: u32,
+    ) -> Result<Option<WaitEvent>, HidError> {
 
         let mut raw = vec![0u8; self.input_len];
         unsafe { ResetEvent(self.read_event) };
@@ -425,7 +449,7 @@ impl HidDevice {
                     let mut dummy = 0u32;
                     GetOverlappedResult(self.handle, &ov, &mut dummy, 1);
                 }
-                return Ok(WaitEvent::WokenBySignal);
+                return Ok(Some(WaitEvent::WokenBySignal));
             } else if wait == WAIT_OBJECT_0 + 1 {
                 let ok2 = unsafe { GetOverlappedResult(self.handle, &ov, &mut read_bytes, 0) };
                 if ok2 == 0 {
@@ -440,7 +464,7 @@ impl HidDevice {
                     GetOverlappedResult(self.handle, &ov, &mut dummy, 1);
                 }
                 if wait == WAIT_TIMEOUT {
-                    return Ok(WaitEvent::Timeout);
+                    return Ok(Some(WaitEvent::Timeout));
                 }
                 return Err(HidError::Io {
                     op: "WaitForMultipleObjects",
@@ -458,11 +482,7 @@ impl HidDevice {
         };
         out[..src.len()].copy_from_slice(src);
 
-        if let Some(n) = parse_notification(&out) {
-            Ok(WaitEvent::Notification(n))
-        } else {
-            Ok(WaitEvent::Timeout)
-        }
+        Ok(parse_notification(&out).map(WaitEvent::Notification))
     }
 }
 
