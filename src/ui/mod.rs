@@ -962,7 +962,7 @@ impl StudioApp {
                 c + Vec2::angled(a) * r
             })
             .collect();
-        p.add(Shape::line(band, Stroke::new(2.2, theme::TEXT)));
+        p.add(Shape::line(band, Stroke::new(2.2_f32, theme::TEXT)));
         for side in [-r, r] {
             p.rect_filled(
                 Rect::from_center_size(c + Vec2::new(side, 4.0), Vec2::new(4.6, 9.0)),

@@ -92,13 +92,13 @@ pub fn apply(ctx: &egui::Context, reduced_motion: bool) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = RAISED;
-    v.window_stroke = Stroke::new(1.0, HOVER);
+    v.window_stroke = Stroke::new(1.0_f32, HOVER);
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
     v.extreme_bg_color = WELL;
     v.override_text_color = None;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SOFT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
     for (w, fill) in [
         (&mut v.widgets.inactive, RAISED),
         (&mut v.widgets.hovered, HOVER),
@@ -108,12 +108,12 @@ pub fn apply(ctx: &egui::Context, reduced_motion: bool) {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::NONE;
-        w.fg_stroke = Stroke::new(1.0, TEXT);
+        w.fg_stroke = Stroke::new(1.0_f32, TEXT);
         w.corner_radius = CornerRadius::same(8);
         w.expansion = 0.0;
     }
     v.selection.bg_fill = alpha(ACCENT, 0.4);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     style.visuals = v;
     ctx.set_style(style);
 }

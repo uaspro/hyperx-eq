@@ -77,7 +77,7 @@ pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: u8) {
         ui.painter().rect_stroke(
             rect.expand(2.0),
             CornerRadius::same(radius.saturating_add(2)),
-            Stroke::new(1.5, theme::TEXT),
+            Stroke::new(1.5_f32, theme::TEXT),
             StrokeKind::Outside,
         );
     }
@@ -349,7 +349,7 @@ pub fn color_choice(ui: &mut Ui, color: &mut [u8; 3]) {
             ui.painter().circle_stroke(
                 rect.center(),
                 r + 3.0,
-                Stroke::new(2.0, theme::alpha(theme::TEXT, sel)),
+                Stroke::new(2.0_f32, theme::alpha(theme::TEXT, sel)),
             );
             focus_ring(ui, &resp, rect, 8);
             if resp
@@ -449,7 +449,7 @@ pub fn tile_background(ui: &Ui, rect: Rect, selected: f32, hover: f32) {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(12),
-        Stroke::new(1.5, theme::alpha(theme::ACCENT, selected)),
+        Stroke::new(1.5_f32, theme::alpha(theme::ACCENT, selected)),
         StrokeKind::Inside,
     );
 }
@@ -460,7 +460,7 @@ pub fn battery(painter: &egui::Painter, rect: Rect, percent: f32, color: Color32
     painter.rect_stroke(
         shell,
         CornerRadius::same(4),
-        Stroke::new(1.4, theme::TEXT_MUTED),
+        Stroke::new(1.4_f32, theme::TEXT_MUTED),
         StrokeKind::Inside,
     );
     painter.rect_filled(

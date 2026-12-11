@@ -161,7 +161,7 @@ impl StudioApp {
         painter.circle_stroke(
             knob_c,
             knob_r * 0.82,
-            Stroke::new(1.0, Color32::from_rgb(52, 52, 65)),
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 65)),
         );
         let dot = (knob_r * 0.06).clamp(3.0, 6.0);
         for i in 0..STATION_RING_LED_COUNT {
@@ -180,7 +180,7 @@ impl StudioApp {
         painter.circle_stroke(
             knob_c,
             knob_r * 1.22,
-            Stroke::new(2.0, theme::alpha(theme::TEXT, sel)),
+            Stroke::new(2.0_f32, theme::alpha(theme::TEXT, sel)),
         );
         let (value, caption) = match (self.state.playback_volume, self.state.playback_muted) {
             (_, Some(true)) => ("Muted".to_owned(), "Volume"),
@@ -257,7 +257,7 @@ impl StudioApp {
             painter.rect_stroke(
                 r.expand(4.0 * sel),
                 CornerRadius::same(17),
-                Stroke::new(2.0, theme::alpha(theme::TEXT, sel)),
+                Stroke::new(2.0_f32, theme::alpha(theme::TEXT, sel)),
                 StrokeKind::Outside,
             );
             painter.text(

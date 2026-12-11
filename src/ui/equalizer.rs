@@ -180,11 +180,11 @@ impl StudioApp {
         ui.painter().hline(
             thumb.x_range(),
             thumb.center().y,
-            Stroke::new(1.0, theme::HOVER),
+            Stroke::new(1.0_f32, theme::HOVER),
         );
         ui.painter().add(Shape::line(
             catmull_rom(&points, 5, thumb),
-            Stroke::new(2.0, mix(theme::TEXT_MUTED, theme::ACCENT, sel)),
+            Stroke::new(2.0_f32, mix(theme::TEXT_MUTED, theme::ACCENT, sel)),
         ));
 
         let show_action = removable && (inside || active);
@@ -527,7 +527,7 @@ impl StudioApp {
             painter.hline(
                 plot.x_range(),
                 y,
-                Stroke::new(1.0, if db == 0 { theme::HOVER } else { GRID }),
+                Stroke::new(1.0_f32, if db == 0 { theme::HOVER } else { GRID }),
             );
             painter.text(
                 Pos2::new(plot.left() - 10.0, y),
@@ -589,7 +589,7 @@ impl StudioApp {
         if en < 0.99 {
             painter.add(Shape::line(
                 edge_to_edge(&nodes, inner),
-                Stroke::new(1.5, theme::alpha(theme::TEXT_MUTED, (1.0 - en) * 0.7)),
+                Stroke::new(1.5_f32, theme::alpha(theme::TEXT_MUTED, (1.0 - en) * 0.7)),
             ));
         }
         let live: Vec<Pos2> = nodes
