@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($tag -ne "v$cargoVersion") {
+            throw "Git tag '$tag' does not match Cargo.toml version 'v$cargoVersion'."
+          }
+
+      - name: Check with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target\release\hyperx-eq.exe release\hyperx-eq.exe
+
+          $hash = (Get-FileHash release\hyperx-eq.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  hyperx-eq.exe" | Set-Content -Encoding ascii -NoNewline release\SHA256SUMS.txt
+          Add-Content -Encoding ascii release\SHA256SUMS.txt ""
+
+          $tag = $env:GITHUB_REF_NAME
+          $sizeMb = [math]::Round((Get-Item release\hyperx-eq.exe).Length / 1MB, 2)
+          $notes = @'
+          Pre-built Windows (x64) release of **HyperX EQ** (`__TAG__`), built directly by GitHub Actions from this commit.
+
+          ### Quick start
+          1. Download **`hyperx-eq.exe`** (__SIZE__ MB) below and put it in a permanent folder.
+          2. Double-click it to launch the tray app and Studio UI.
+          3. (Optional) Open the **Headset** tab to enable **Start with Windows** or import an existing preset from NGENUITY.
+
+          ### Requirements
+          - Windows 10 or 11 (x64)
+          - HyperX Cloud Alpha 2 Wireless with base station firmware `24870` or newer
+
+          ### SHA-256
+          ```text
+          __HASH__  hyperx-eq.exe
+          ```
+          '@
+          $notes.Replace('__TAG__', $tag).Replace('__SIZE__', "$sizeMb").Replace('__HASH__', $hash) | Set-Content -Encoding utf8 release\NOTES.md
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME `
+            release\hyperx-eq.exe `
+            release\SHA256SUMS.txt `
+            --title "HyperX EQ $env:GITHUB_REF_NAME" `
+            --notes-file release\NOTES.md

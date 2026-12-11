@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0B0B0F?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/Rust-native-0B0B0F?style=for-the-badge&logo=rust&logoColor=FF8A54" alt="Native Rust">
-  <img src="https://img.shields.io/badge/version-0.3.0-FF2E4D?style=for-the-badge" alt="Version 0.3.0">
+  <a href="https://github.com/uaspro/hyperx-eq/releases/latest"><img src="https://img.shields.io/github/v/release/uaspro/hyperx-eq?style=for-the-badge&color=FF2E4D&label=download" alt="Download latest release"></a>
   <img src="https://img.shields.io/badge/license-MIT-0B0B0F?style=for-the-badge" alt="MIT license">
 </p>
 
@@ -76,7 +76,14 @@ HyperX EQ programs the headset once over USB, then gets out of the way. Your PC 
 
 ## Install
 
-You need Windows 10/11 and the [Rust toolchain](https://rustup.rs). Then run:
+1. Download **`hyperx-eq.exe`** from the [**Latest Release**](https://github.com/uaspro/hyperx-eq/releases/latest) (built directly by GitHub Actions, with SHA-256 checksum).
+2. Move it to a permanent folder and double-click it to open the app.
+3. Optional: open the **Headset** tab to turn on **Start with Windows** or import your existing preset from NGENUITY.
+
+<details>
+<summary><b>Build and install from source</b></summary>
+
+Requires the [Rust toolchain](https://rustup.rs):
 
 ```powershell
 git clone https://github.com/uaspro/hyperx-eq
@@ -84,9 +91,9 @@ cd hyperx-eq
 .\scripts\install.ps1
 ```
 
-That's it. The script builds the app, adds **HyperX EQ** to the Start Menu, sets it to start with Windows, and launches it in the tray. To import an NGENUITY preset on first install, add `-PresetName "<name>"`.
+This compiles the app, adds **HyperX EQ** to the Start Menu, enables Windows startup, and launches it in the tray. Add `-PresetName "<name>"` to import an NGENUITY preset on first install. To uninstall, run `.\scripts\uninstall.ps1` (add `-RemoveConfig` to delete your settings too).
 
-To remove it, run `.\scripts\uninstall.ps1` (add `-RemoveConfig` to delete your settings too).
+</details>
 
 ## Requirements
 
