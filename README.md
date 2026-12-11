@@ -54,7 +54,7 @@ Reconnects on its own and keeps running at full speed when the PC is busy. Edits
 <td valign="top">
 
 ### 🎚️ Easy to use
-Drag a point on the curve, scroll to fine-tune, undo and redo, pick a built-in preset, or turn the EQ off with one click to compare.
+Drag a point on the curve, scroll to fine-tune, undo and redo, pick a built-in preset, or turn the EQ off with one click to compare. The Gain slider next to the curve sets the headset's own hardware volume.
 
 </td>
 <td valign="top">

@@ -192,6 +192,23 @@ impl HidDevice {
         self.pending_notifications.pop_front()
     }
 
+    /// Discard replies still queued on this handle, keeping notifications. Windows delivers every
+    /// input report to every open handle, so another process's query can leave an old reply here
+    /// that the next `transact` would mistake for its own.
+    pub fn drain_input(&mut self) -> Result<(), HidError> {
+        loop {
+            match self.read_report(1) {
+                Ok(pkt) => {
+                    if let Some(notif) = parse_notification(&pkt) {
+                        self.pending_notifications.push_back(notif);
+                    }
+                }
+                Err(HidError::Timeout { .. }) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Write a 64-byte Universal command payload (automatically prepending report ID 0x00
     /// only if the device's OutputReportByteLength is 65).
     pub fn write_report(&mut self, payload: &[u8; REPORT_LEN], timeout_ms: u32) -> Result<(), HidError> {

@@ -4,14 +4,15 @@
 use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
-use crate::engine::{EngineError, apply_preset, apply_station_lighting};
+use crate::engine::{EngineError, apply_preset, apply_station_lighting, set_playback_level};
 use crate::hid::{HidDevice, HidError, WaitEvent};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, serve_pipe,
     wake_pipe_for_shutdown,
 };
 use crate::protocol::{
-    BatteryInfo, Notification, PromptSoundMode, playback_volume_raw_to_percent,
+    BatteryInfo, Notification, PromptSoundMode, playback_volume_percent_to_raw,
+    playback_volume_raw_to_percent,
 };
 use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
 use crate::{log_error, log_info, log_warn};
@@ -100,6 +101,8 @@ struct SharedState {
     daemon_state: Mutex<DaemonState>,
     stop_flag: Arc<AtomicBool>,
     force_reapply: AtomicBool,
+    /// Latest requested playback level (raw); newer requests replace ones not yet written.
+    pending_level: Mutex<Option<u8>>,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
 }
 
@@ -187,6 +190,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         daemon_state: Mutex::new(initial_daemon_state),
         stop_flag: Arc::clone(&stop_flag),
         force_reapply: AtomicBool::new(false),
+        pending_level: Mutex::new(None),
         wake_event: wake_event as usize,
     });
 
@@ -339,6 +343,23 @@ fn handle_ipc_request(
             }
             shared.wake();
             let st = shared.daemon_state.lock().unwrap().clone();
+            IpcResponse::State(st)
+        }
+        IpcRequest::SetPlaybackVolume { percent } => {
+            let raw = playback_volume_percent_to_raw(percent);
+            let st = {
+                let mut st = shared.daemon_state.lock().unwrap();
+                if !matches!(
+                    st.connection,
+                    ConnectionState::Active | ConnectionState::Bypassed
+                ) {
+                    return IpcResponse::Error("The headset is not connected".to_string());
+                }
+                st.playback_volume = Some(playback_volume_raw_to_percent(raw));
+                st.clone()
+            };
+            *shared.pending_level.lock().unwrap() = Some(raw);
+            shared.wake();
             IpcResponse::State(st)
         }
         IpcRequest::SetStartup { enabled } => {
@@ -526,6 +547,14 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     log_warn!("Station lighting sync warning: {e}");
                 }
             }
+        }
+
+        // The state refresh after `apply_preset` reports the level the headset really has.
+        let pending_level = shared.pending_level.lock().unwrap().take();
+        if let Some(level) = pending_level
+            && let Err(e) = set_playback_level(dev, level)
+        {
+            log_warn!("Playback level change failed: {e}");
         }
 
         let wait_ms = match apply_preset(dev, &cfg, force) {

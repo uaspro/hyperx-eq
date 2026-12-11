@@ -59,6 +59,7 @@ const PAGES: [Page; 3] = [Page::Equalizer, Page::Lights, Page::Headset];
 enum WorkerCommand {
     PollState,
     ApplyConfig(Config),
+    SetGain(u8),
     SetStartup(bool),
     ImportNgenuity(String),
     StartDaemon,
@@ -149,6 +150,9 @@ struct StudioApp {
     confirm_since: Option<f64>,
     saved_at: Option<f64>,
     last_local_edit: f64,
+    /// Gain lives in the headset, not in the config, so it syncs separately.
+    gain_dirty_since: Option<f64>,
+    last_gain_edit: f64,
     poll_in_flight: bool,
     last_poll: f64,
     service_down: bool,
@@ -254,6 +258,8 @@ impl StudioApp {
             confirm_since: None,
             saved_at: None,
             last_local_edit: f64::NEG_INFINITY,
+            gain_dirty_since: None,
+            last_gain_edit: f64::NEG_INFINITY,
             poll_in_flight: false,
             last_poll: f64::NEG_INFINITY,
             service_down: false,
@@ -382,6 +388,12 @@ impl StudioApp {
         } else if local_edit_pending {
             std::mem::swap(&mut new.config, &mut self.state.config);
         }
+        // Same for the gain, unless the headset went away and has no level to show.
+        if new.playback_volume.is_some()
+            && (self.gain_dirty_since.is_some() || self.now - self.last_gain_edit < LOCAL_EDIT_GRACE)
+        {
+            new.playback_volume = self.state.playback_volume;
+        }
         self.state = new;
 
         if self.unsent {
@@ -428,6 +440,15 @@ impl StudioApp {
             .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
         {
             self.flush();
+        }
+        if self
+            .gain_dirty_since
+            .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
+        {
+            self.gain_dirty_since = None;
+            if let Some(percent) = self.state.playback_volume {
+                self.send(WorkerCommand::SetGain(percent));
+            }
         }
         if self
             .confirm_since
@@ -497,7 +518,10 @@ impl StudioApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_secs_f64(
-                if self.dirty_since.is_some() || self.confirm_since.is_some() {
+                if self.dirty_since.is_some()
+                    || self.gain_dirty_since.is_some()
+                    || self.confirm_since.is_some()
+                {
                     0.06
                 } else {
                     POLL_INTERVAL
@@ -556,7 +580,8 @@ impl StudioApp {
         if let Some(step) = self.pending_step.take() {
             self.apply_history(step);
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.dirty_since.is_some() {
+        let syncing = self.dirty_since.is_some() || self.gain_dirty_since.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if syncing {
             60
         } else {
             650
@@ -781,7 +806,7 @@ impl StudioApp {
                     .font(theme::icons(15.0))
                     .color(theme::TEXT_SOFT),
             )
-            .on_hover_text("Headset volume, set with the station knob");
+            .on_hover_text("Headset gain, set on the Equalizer page or with the station knob");
             ui.add_space(8.0);
         }
     }
@@ -1001,6 +1026,9 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 },
                 Origin::Apply,
             ),
+            WorkerCommand::SetGain(percent) => {
+                (IpcRequest::SetPlaybackVolume { percent }, Origin::Other)
+            }
             WorkerCommand::SetStartup(enabled) => {
                 (IpcRequest::SetStartup { enabled }, Origin::Other)
             }

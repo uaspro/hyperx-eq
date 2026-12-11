@@ -7,7 +7,8 @@
 use crate::config::{Config, RingLightMode, StationLightingConfig};
 use crate::hid::{HidDevice, HidError};
 use crate::protocol::{
-    BatteryInfo, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings, MIN_HW_EQ_MCU_FW,
+    BatteryInfo, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings, MAX_PLAYBACK_VOLUME_RAW,
+    MIN_HW_EQ_MCU_FW,
     OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO, RESP_GENERIC_AUDIO,
     RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY, RESP_RF_CONNECTION,
     STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET, SUB_LED_BRIGHTNESS_GET,
@@ -46,7 +47,7 @@ impl fmt::Display for EngineError {
                 f,
                 "Headset base station MCU firmware {actual} is below minimum {min_required} required for onboard EQ"
             ),
-            Self::VerificationFailed(msg) => write!(f, "EQ verification failed: {msg}"),
+            Self::VerificationFailed(msg) => write!(f, "Verification failed: {msg}"),
         }
     }
 }
@@ -130,6 +131,31 @@ pub fn query_generic_audio(dev: &mut HidDevice) -> Result<GenericAudioSettings, 
         HID_TIMEOUT_MS,
     )?;
     Ok(parse_generic_audio_settings(&raw)?)
+}
+
+/// Set the headset's hardware playback level (raw `0..=20`), the only gain stage besides the EQ
+/// bands that the HID protocol exposes. It is the same level the station knob controls.
+///
+/// The set report also carries mic mute, sidetone and chat mix, so it must start from fresh values.
+pub fn set_playback_level(dev: &mut HidDevice, level: u8) -> Result<(), EngineError> {
+    let level = level.min(MAX_PLAYBACK_VOLUME_RAW);
+    dev.drain_input()?;
+    let mut audio = query_generic_audio(dev)?;
+    if audio.playback_level == level {
+        return Ok(());
+    }
+    audio.playback_level = level;
+    let cmd = build_set_generic_audio_settings(&audio);
+    dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(30));
+        if query_generic_audio(dev)?.playback_level == level {
+            return Ok(());
+        }
+    }
+    Err(EngineError::VerificationFailed(format!(
+        "Expected playback level {level} after the change"
+    )))
 }
 
 pub fn query_onboard_eq(dev: &mut HidDevice, eq_index: u8) -> Result<OnboardEqSlot, EngineError> {

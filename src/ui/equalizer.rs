@@ -1,4 +1,5 @@
-//! Equalizer page: preset list on the left, one directly editable frequency curve on the right.
+//! Equalizer page: preset list on the left, headset gain and one directly editable frequency curve
+//! on the right.
 
 use super::theme::{self, icon, mix};
 use super::widgets::{self, Kind};
@@ -24,6 +25,9 @@ const ZONES: [(&str, &str, usize, usize); 3] = [
 ];
 
 const PRESET_PANEL_W: f32 = 264.0;
+const GAIN_W: f32 = 60.0;
+/// The headset has 21 playback levels, 5% apart.
+const GAIN_STEP: f32 = 5.0;
 const ROW_H: f32 = 56.0;
 const GRID: Color32 = Color32::from_rgb(31, 31, 40);
 /// Wheel travel in points that counts as one step, so touchpads do not race through values.
@@ -359,7 +363,10 @@ impl StudioApp {
             Pos2::new(full.right(), tools.top() - 12.0),
         );
         widgets::area(ui, top, |ui| self.draw_curve_header(ui));
-        widgets::area(ui, graph, |ui| self.draw_curve(ui, graph));
+        let gain = Rect::from_min_size(graph.min, Vec2::new(GAIN_W, graph.height()));
+        let curve = Rect::from_min_max(Pos2::new(gain.right() + 10.0, graph.top()), graph.max);
+        widgets::area(ui, gain, |ui| self.draw_gain(ui, gain));
+        widgets::area(ui, curve, |ui| self.draw_curve(ui, curve));
         widgets::area(ui, tools, |ui| self.draw_curve_tools(ui));
     }
 
@@ -472,11 +479,139 @@ impl StudioApp {
         });
     }
 
-    fn draw_curve(&mut self, ui: &mut Ui, rect: Rect) {
-        let plot = Rect::from_min_max(
-            rect.min + Vec2::new(34.0, 34.0),
-            rect.max - Vec2::new(0.0, 52.0),
+    /// Hardware playback level of the headset, the same one the station knob turns.
+    fn draw_gain(&mut self, ui: &mut Ui, rect: Rect) {
+        let level = self.state.playback_volume.filter(|_| self.connected());
+        let plot = plot_rect(rect, 0.0);
+        let track = plot.shrink2(Vec2::new(0.0, 12.0));
+        let y_of = |percent: f32| egui::remap_clamp(percent, 0.0..=100.0, track.bottom()..=track.top());
+        let sense = if level.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(rect, ui.id().with("gain"), sense);
+        resp.widget_info(|| {
+            WidgetInfo::slider(level.is_some(), level.unwrap_or(0) as f64, "Headset gain")
+        });
+
+        if let Some(old) = level {
+            let mut next = old as f32;
+            if resp.is_pointer_button_down_on()
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    resp.request_focus();
+                    // Grabbing the thumb keeps its offset; pressing elsewhere moves it there.
+                    let offset = y_of(next) - ptr.y;
+                    self.grab_offset = if offset.abs() <= 14.0 { offset } else { 0.0 };
+                }
+                let y = ptr.y + self.grab_offset;
+                next = egui::remap_clamp(y, track.top()..=track.bottom(), 100.0..=0.0);
+            }
+            if resp.hovered() {
+                let travel = ui.input(|i| i.raw_scroll_delta.x + i.raw_scroll_delta.y);
+                self.wheel_travel += travel;
+                if travel != 0.0 && self.wheel_travel.abs() >= WHEEL_STEP {
+                    next += self.wheel_travel.signum() * GAIN_STEP;
+                    self.wheel_travel = 0.0;
+                }
+            }
+            if resp.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            vertical_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                next += GAIN_STEP
+                    * ui.input(|i| {
+                        i.num_presses(Key::ArrowUp) as f32 - i.num_presses(Key::ArrowDown) as f32
+                    });
+            }
+            let next = ((next / GAIN_STEP).round() * GAIN_STEP).clamp(0.0, 100.0) as u8;
+            if next != old {
+                self.state.playback_volume = Some(next);
+                self.gain_dirty_since = Some(self.now);
+                self.last_gain_edit = self.now;
+            }
+        }
+
+        let level = level.and(self.state.playback_volume);
+        let muted = self.state.playback_muted == Some(true);
+        let hot = ui.ctx().animate_bool_responsive(
+            resp.id,
+            level.is_some() && (resp.hovered() || resp.has_focus()),
         );
+        let painter = ui.painter();
+        let x = rect.center().x;
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, plot.max),
+            CornerRadius::same(12),
+            theme::WELL,
+        );
+        painter.text(
+            Pos2::new(x, rect.top() + 9.0),
+            Align2::CENTER_TOP,
+            "Gain",
+            theme::strong(12.5),
+            theme::TEXT_SOFT,
+        );
+        let rail = Rect::from_x_y_ranges(x - 3.0..=x + 3.0, track.y_range());
+        painter.rect_filled(rail, CornerRadius::same(3), theme::RAISED);
+        if let Some(level) = level {
+            let color = if muted {
+                theme::TEXT_MUTED
+            } else {
+                theme::ACCENT
+            };
+            let shown = if resp.is_pointer_button_down_on() {
+                level as f32
+            } else {
+                self.volume.value
+            };
+            let thumb = Pos2::new(x, y_of(shown));
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rail.left(), thumb.y), rail.max),
+                CornerRadius::same(3),
+                color,
+            );
+            painter.circle_filled(thumb, 8.0 + hot * 6.0, theme::alpha(color, 0.22 * hot));
+            painter.circle_filled(thumb, 8.0 + hot, Color32::WHITE);
+        }
+        painter.text(
+            Pos2::new(x, plot.bottom() + 18.0),
+            Align2::CENTER_CENTER,
+            level.map_or("--".to_owned(), |v| format!("{v}%")),
+            theme::strong(14.0),
+            if level.is_some() && !muted {
+                theme::TEXT
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+        painter.text(
+            Pos2::new(x, plot.bottom() + 38.0),
+            Align2::CENTER_CENTER,
+            if muted { "Muted" } else { "Headset" },
+            theme::body(11.5),
+            if muted { theme::AMBER } else { theme::TEXT_MUTED },
+        );
+        widgets::focus_ring(ui, &resp, Rect::from_min_max(rect.min, plot.max).shrink(3.0), 10);
+        if !resp.is_pointer_button_down_on() {
+            resp.on_hover_text(if level.is_some() {
+                "Overall loudness, set inside the headset. Same as the station knob."
+            } else {
+                "Available when the headset is connected"
+            });
+        }
+    }
+
+    fn draw_curve(&mut self, ui: &mut Ui, rect: Rect) {
+        let plot = plot_rect(rect, 34.0);
         let col_w = plot.width() / 10.0;
         let band_x = |i: usize| plot.left() + (i as f32 + 0.5) * col_w;
         let painter = ui.painter().clone();
@@ -750,6 +885,14 @@ fn is_builtin(name: &str) -> bool {
     BUILTIN_PRESETS
         .iter()
         .any(|b| b.name.eq_ignore_ascii_case(name))
+}
+
+/// Space for the sliders: zone titles go above it, values and labels below.
+fn plot_rect(rect: Rect, axis_w: f32) -> Rect {
+    Rect::from_min_max(
+        rect.min + Vec2::new(axis_w, 34.0),
+        rect.max - Vec2::new(0.0, 52.0),
+    )
 }
 
 fn format_gain(gain: f32) -> String {

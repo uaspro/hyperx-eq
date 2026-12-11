@@ -96,7 +96,7 @@ impl StudioApp {
             let x = egui::lerp(bar.x_range(), self.mix.value);
             p.circle_filled(Pos2::new(x, bar.center().y), 8.0, Color32::WHITE);
         }
-        widgets::note(ui, "Volume and balance are set on the base station.");
+        widgets::note(ui, "Balance is set on the base station, volume there or with Gain on the Equalizer page.");
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             info_row(

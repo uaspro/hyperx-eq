@@ -85,6 +85,17 @@ impl Rig {
             .collect()
     }
 
+    /// Gain levels sent to the daemon since the last call.
+    fn gains_sent(&self) -> Vec<u8> {
+        self.cmds
+            .try_iter()
+            .filter_map(|c| match c {
+                WorkerCommand::SetGain(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn reply(&mut self, state: DaemonState, origin: Origin) {
         self.events
             .send(WorkerEvent::State(Box::new(state), origin))
@@ -269,6 +280,62 @@ fn lights_are_edited_by_selecting_them_on_the_station() {
     assert!(!rig.config().lighting.all_lights_enabled);
     rig.click("Turn lights on");
     assert!(rig.config().lighting.all_lights_enabled);
+}
+
+#[test]
+fn gain_moves_in_hardware_steps_without_touching_the_eq() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let before = rig.config().clone();
+    let pos = to_rect(rig.harness.get_by_label("Headset gain").raw_bounds()).center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(2);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, -1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(10);
+    assert_eq!(rig.gains_sent(), [75]);
+
+    // A poll answered before the headset took the change must not move the slider back.
+    rig.reply(daemon_state(), Origin::Poll);
+    assert_eq!(rig.harness.state().state.playback_volume, Some(75));
+    assert_eq!(*rig.config(), before);
+
+    // The station knob still wins once the edit has settled.
+    rig.frames(75);
+    let mut turned = daemon_state();
+    turned.playback_volume = Some(30);
+    rig.reply(turned, Origin::Poll);
+    assert_eq!(rig.harness.state().state.playback_volume, Some(30));
+}
+
+#[test]
+fn gain_is_locked_while_the_headset_sleeps() {
+    let mut state = daemon_state();
+    state.connection = ConnectionState::HeadsetSleeping;
+    state.playback_volume = None;
+    let mut rig = Rig::new(DEFAULT_SIZE, state);
+    let pos = to_rect(rig.harness.get_by_label("Headset gain").raw_bounds()).center();
+    for pressed in [true, false] {
+        let events = &mut rig.harness.input_mut().events;
+        events.push(egui::Event::PointerMoved(pos));
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        rig.frames(5);
+    }
+    assert!(rig.gains_sent().is_empty());
+    assert_eq!(rig.harness.state().state.playback_volume, None);
 }
 
 /// Every control must stay inside the window and clear of its neighbors at the smallest size.

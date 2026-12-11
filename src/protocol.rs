@@ -442,6 +442,11 @@ pub fn playback_volume_raw_to_percent(raw: u8) -> u8 {
     raw.min(MAX_PLAYBACK_VOLUME_RAW) * 5
 }
 
+/// Convert `0..=100%` into the nearest Cloud Alpha 2 Wireless raw playback level (`0..=20`).
+pub fn playback_volume_percent_to_raw(percent: u8) -> u8 {
+    (percent.min(100) + 2) / 5
+}
+
 /// Convert an sRGB UI color into linear PWM RGB for physical RGB LEDs so reds, oranges,
 /// and mid-tones do not wash out into pink/pastel on hardware LEDs.
 pub fn srgb_to_linear_led(rgb: [u8; 3]) -> [u8; 3] {
@@ -1010,6 +1015,13 @@ mod tests {
         assert_eq!(playback_volume_raw_to_percent(18), 90);
         assert_eq!(playback_volume_raw_to_percent(20), 100);
         assert_eq!(playback_volume_raw_to_percent(25), 100);
+        for raw in 0..=MAX_PLAYBACK_VOLUME_RAW {
+            let percent = playback_volume_raw_to_percent(raw);
+            assert_eq!(playback_volume_percent_to_raw(percent), raw);
+        }
+        assert_eq!(playback_volume_percent_to_raw(72), 14);
+        assert_eq!(playback_volume_percent_to_raw(73), 15);
+        assert_eq!(playback_volume_percent_to_raw(255), MAX_PLAYBACK_VOLUME_RAW);
 
         let mute_chg = hex_to_bytes("fb18000000000000");
         assert_eq!(

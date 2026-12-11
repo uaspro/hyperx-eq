@@ -68,6 +68,8 @@ impl From<BatteryInfo> for BatteryInfoDto {
 pub enum IpcRequest {
     GetState,
     UpdateConfig { config: Config, force: bool },
+    /// Hardware playback level in percent. The headset stores it, so it is not part of `Config`.
+    SetPlaybackVolume { percent: u8 },
     SetStartup { enabled: bool },
     ImportNgenuity { preset_name: String },
     ShowUi,
