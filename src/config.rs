@@ -103,8 +103,8 @@ pub struct StationLightingConfig {
     /// Per-button RGB colors for buttons 1..=6.
     #[serde(default = "default_button_colors")]
     pub button_colors: [[u8; 3]; STATION_BUTTON_COUNT],
-    /// Briefly show the volume level on the volume control circle whenever it changes
-    /// (station wheel or headset buttons). Works even when the circle itself is switched off.
+    /// Still show the volume level on the volume control circle while every station light is
+    /// off. With the lights on, volume changes are always shown.
     #[serde(default)]
     pub volume_display: bool,
 }
@@ -196,9 +196,23 @@ impl StationLightingConfig {
         !self.ring_enabled && !any_btn
     }
 
-    /// Whether volume changes should be shown on the volume control circle right now.
+    /// Whether volume changes (station wheel or headset buttons) should be shown on the volume
+    /// control circle right now: always while the lights are on, and by choice while they are off.
     pub fn shows_volume(&self) -> bool {
-        self.volume_display && self.all_lights_enabled && self.brightness > 0
+        if self.all_lights_enabled {
+            self.brightness > 0
+        } else {
+            self.volume_display
+        }
+    }
+
+    /// Station brightness for the volume display, which can light up while the lights are off.
+    pub fn volume_brightness(&self) -> u8 {
+        if self.brightness == 0 {
+            default_brightness()
+        } else {
+            self.brightness.min(100)
+        }
     }
 
     /// Whether station button `i` is lit, taking the group switch into account.
@@ -545,22 +559,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn volume_display_is_off_by_default_and_follows_the_master_switch() {
-        let old: StationLightingConfig = toml::from_str("all_lights_enabled = true").unwrap();
+    fn volume_is_shown_while_lights_are_on_and_by_choice_while_they_are_off() {
+        let old: StationLightingConfig = toml::from_str("all_lights_enabled = false").unwrap();
         assert!(!old.volume_display);
         assert!(!old.shows_volume());
 
         let mut lights = StationLightingConfig {
-            volume_display: true,
             ring_enabled: false,
             ..Default::default()
         };
         assert!(lights.shows_volume());
-        lights.all_lights_enabled = false;
-        assert!(!lights.shows_volume());
-        lights.all_lights_enabled = true;
         lights.brightness = 0;
         assert!(!lights.shows_volume());
+
+        lights.all_lights_enabled = false;
+        assert!(!lights.shows_volume());
+        lights.volume_display = true;
+        assert!(lights.shows_volume());
+        assert_eq!(lights.volume_brightness(), default_brightness());
+        lights.brightness = 80;
+        assert_eq!(lights.volume_brightness(), 80);
     }
 
     #[test]

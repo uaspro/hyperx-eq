@@ -32,7 +32,7 @@ Your EQ is saved to the headset's own DSP chip, and sound goes straight through 
 <td width="50%" valign="top">
 
 ### 💡 Lights fully off, if you want
-One switch turns the whole base station dark: the volume ring and all six buttons (or run `--lights off`). You can also pick a color and effect for each light, or let the volume ring briefly show the level as you turn the volume. Your choice is applied again every time the station reconnects.
+One switch turns the whole base station dark: the volume ring and all six buttons (or run `--lights off`). You can also pick a color and effect for each light. Turning the volume briefly shows the level on the volume ring, and you can keep that even with all lights off. Your choice is applied again every time the station reconnects.
 
 </td>
 </tr>
@@ -137,7 +137,7 @@ gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]   # 32 Hz to 16 kH
 
 [lighting]
 all_lights_enabled = false   # turns off every light on the base station
-volume_display = true        # show the volume on the ring for 2 s after each change
+volume_display = true        # with lights off, still show the volume on the ring for 2 s
 ```
 
 The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were.

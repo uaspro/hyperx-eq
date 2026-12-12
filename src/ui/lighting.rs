@@ -287,6 +287,15 @@ impl StudioApp {
             if widgets::button(ui, Some(icon::LIGHT), "Turn lights on", Kind::Primary).clicked() {
                 self.state.config.lighting.all_lights_enabled = true;
             }
+            ui.add_space(18.0);
+            let lights = &mut self.state.config.lighting;
+            if option_row(ui, "Show volume changes", lights.volume_display) {
+                lights.volume_display = !lights.volume_display;
+            }
+            widgets::note(
+                ui,
+                "The volume ring lights up for 2 seconds when you change the volume.",
+            );
             return;
         }
         match self.zone {
@@ -336,11 +345,6 @@ impl StudioApp {
                 widgets::note(ui, "This effect runs through all colors.");
             }
         });
-        ui.add_space(14.0);
-        if option_row(ui, "Show volume changes", lights.volume_display) {
-            lights.volume_display = !lights.volume_display;
-        }
-        widgets::note(ui, "Turning the wheel or the headset volume fills the ring like a meter.");
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if widgets::button(ui, Some(icon::RESTORE), "Reset knob", Kind::Quiet).clicked() {
                 self.state.config.lighting.restore_knob_defaults();

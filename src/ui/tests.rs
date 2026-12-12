@@ -278,16 +278,19 @@ fn lights_are_edited_by_selecting_them_on_the_station() {
         .click();
     rig.frames(3);
     assert!(!rig.config().lighting.all_lights_enabled);
-    rig.click("Turn lights on");
-    assert!(rig.config().lighting.all_lights_enabled);
-
-    rig.click("Volume knob");
     assert!(!rig.config().lighting.volume_display);
     rig.harness
         .get_by_role_and_label(Role::CheckBox, "Show volume changes")
         .click();
     rig.frames(3);
     assert!(rig.applied().pop().unwrap().lighting.volume_display);
+    rig.click("Turn lights on");
+    assert!(rig.config().lighting.all_lights_enabled);
+    assert!(
+        rig.harness
+            .query_by_label("Show volume changes")
+            .is_none()
+    );
 }
 
 #[test]

@@ -259,7 +259,7 @@ pub fn show_volume_on_ring(
 ) -> Result<(), EngineError> {
     // A station with every light off runs at 0% brightness, which would hide the meter.
     if lighting.is_fully_off() {
-        let br_cmd = build_set_led_brightness(lighting.brightness.min(100));
+        let br_cmd = build_set_led_brightness(lighting.volume_brightness());
         dev.write_and_wait_ack(&br_cmd, HID_TIMEOUT_MS)?;
     }
     let frame = volume_meter_frame(lighting.ring_color, percent);
