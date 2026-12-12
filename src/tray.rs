@@ -22,6 +22,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
 use windows_sys::Win32::Foundation::{
@@ -60,6 +61,12 @@ const WM_QUIT_DAEMON: u32 = WM_APP + 4;
 const TIMER_RETRY_TRAY: usize = 1;
 
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+/// After the PC wakes, the station re-enumerates; querying it right away can leave it unresponsive.
+const RESUME_SETTLE: Duration = Duration::from_secs(4);
+/// Consecutive unanswered queries before the window offers to restart the station.
+const NOT_RESPONDING_AFTER: u32 = 3;
+/// Upper bound on how long the daemon lets go of the station for a restart.
+const PAUSE_LIMIT: Duration = Duration::from_secs(90);
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 
 const IDM_STATUS: usize = 1001;
@@ -103,6 +110,12 @@ struct SharedState {
     force_reapply: AtomicBool,
     /// Latest requested playback level (raw); newer requests replace ones not yet written.
     pending_level: Mutex<Option<u8>>,
+    /// When the system last resumed, until the settle time has passed.
+    resumed_at: Mutex<Option<Instant>>,
+    /// Set while the window restarts the station; the daemon closes its handle until then.
+    paused_until: Mutex<Option<Instant>>,
+    /// True once the monitor has closed its handle for a pause.
+    released: AtomicBool,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
 }
 
@@ -191,6 +204,9 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         stop_flag: Arc::clone(&stop_flag),
         force_reapply: AtomicBool::new(false),
         pending_level: Mutex::new(None),
+        resumed_at: Mutex::new(None),
+        paused_until: Mutex::new(None),
+        released: AtomicBool::new(false),
         wake_event: wake_event as usize,
     });
 
@@ -362,6 +378,18 @@ fn handle_ipc_request(
             shared.wake();
             IpcResponse::State(st)
         }
+        IpcRequest::PauseStation { paused } => {
+            shared.released.store(false, Ordering::Release);
+            *shared.paused_until.lock().unwrap() = paused.then(|| Instant::now() + PAUSE_LIMIT);
+            shared.wake();
+            // Windows cannot restart the station while this process still holds it open.
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while paused && !shared.released.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let st = shared.daemon_state.lock().unwrap().clone();
+            IpcResponse::State(st)
+        }
         IpcRequest::SetStartup { enabled } => {
             let res = if enabled {
                 install_startup().map(|_| "Enabled Windows login startup".to_string())
@@ -439,6 +467,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let mut last_prompt: Option<PromptSoundMode> = None;
     let mut last_brightness: Option<u8> = None;
     let mut last_applied_lighting: Option<StationLightingConfig> = None;
+    let mut failures: u32 = 0;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         let cfg = match Config::load_or_create() {
@@ -450,6 +479,37 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         };
 
         let force = shared.force_reapply.swap(false, Ordering::AcqRel);
+
+        let paused = {
+            let mut until = shared.paused_until.lock().unwrap();
+            if until.is_some_and(|t| Instant::now() >= t) {
+                *until = None;
+            }
+            until.is_some()
+        };
+        if paused {
+            if device.take().is_some() {
+                log_info!("Released the base station so it can be restarted");
+            }
+            last_applied_lighting = None;
+            failures = 0;
+            shared.released.store(true, Ordering::Release);
+            unsafe { WaitForSingleObject(wake_event, 1_000) };
+            continue;
+        }
+
+        let settle_left = {
+            let mut resumed = shared.resumed_at.lock().unwrap();
+            let left = resumed.map_or(Duration::ZERO, |at| RESUME_SETTLE.saturating_sub(at.elapsed()));
+            if left.is_zero() && resumed.take().is_some() {
+                failures = 0;
+            }
+            left
+        };
+        if !settle_left.is_zero() {
+            unsafe { WaitForSingleObject(wake_event, settle_left.as_millis() as u32) };
+            continue;
+        }
 
         if device.is_none() {
             match HidDevice::open_alpha2() {
@@ -559,6 +619,10 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
 
         let wait_ms = match apply_preset(dev, &cfg, force) {
             Ok(outcome) => {
+                if failures > 0 {
+                    log_info!("Base station answered again after {failures} failed attempts");
+                }
+                failures = 0;
                 let info = outcome.snapshot.info;
                 if let Some(br) = outcome.snapshot.led_brightness {
                     last_brightness = Some(br);
@@ -662,21 +726,44 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 continue;
             }
             Err(e) => {
-                log_warn!("Apply attempt failed: {e}");
-                if matches!(e, EngineError::Hid(_)) {
+                failures += 1;
+                let delay = retry_delay(failures);
+                // A query that gets no answer is not a lost device: reopening the handle and
+                // resending the lights does not help, and hammering the station keeps it stuck.
+                if matches!(e, EngineError::Hid(HidError::Io { .. })) {
                     device = None;
                     last_applied_lighting = None;
                 }
-                let msg = format!("Retrying: {e}");
+                if failures <= 5 || failures.is_multiple_of(10) {
+                    log_warn!(
+                        "Headset sync failed ({e}); attempt {failures}, next try in {}s",
+                        delay.as_secs()
+                    );
+                }
+                let stuck = failures >= NOT_RESPONDING_AFTER
+                    && matches!(e, EngineError::Hid(HidError::Timeout { .. }));
+                let (conn, msg, tooltip) = if stuck {
+                    (
+                        ConnectionState::NotResponding,
+                        "Base station not responding • Open HyperX EQ to restart it".to_string(),
+                        "HyperX EQ — Base station not responding".to_string(),
+                    )
+                } else {
+                    (
+                        ConnectionState::Error,
+                        format!("Retrying: {e}"),
+                        "HyperX EQ — Retrying headset sync".to_string(),
+                    )
+                };
                 update_all_state(
                     &shared,
                     hwnd_usize,
                     MonitorStatus {
                         color: TrayColor::Amber,
                         headline: msg.clone(),
-                        tooltip: "HyperX EQ — Retrying headset sync".to_string(),
+                        tooltip,
                     },
-                    ConnectionState::Error,
+                    conn,
                     &cfg,
                     None,
                     None,
@@ -689,7 +776,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_brightness,
                     &msg,
                 );
-                unsafe { WaitForSingleObject(wake_event, 2_000) };
+                unsafe { WaitForSingleObject(wake_event, delay.as_millis() as u32) };
                 continue;
             }
         };
@@ -799,6 +886,13 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             }
         }
     }
+}
+
+/// Wait before the next attempt after `failures` failed ones in a row.
+fn retry_delay(failures: u32) -> Duration {
+    const STEPS: [u64; 5] = [2, 5, 15, 30, 60];
+    let i = (failures.max(1) as usize - 1).min(STEPS.len() - 1);
+    Duration::from_secs(STEPS[i])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1045,7 +1139,8 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_POWERBROADCAST => {
                 if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
-                    log_info!("System resumed from sleep; triggering EQ check");
+                    log_info!("System resumed from sleep; checking the headset shortly");
+                    *ctx.shared.resumed_at.lock().unwrap() = Some(Instant::now());
                     ctx.shared.wake();
                 }
                 return 1;
@@ -1335,4 +1430,15 @@ fn sample_tray_icon(u: f32, v: f32, badge: Option<(f32, f32, f32)>) -> (f32, f32
     }
 
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_to_once_a_minute() {
+        let secs: Vec<u64> = (1..=7).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [2, 5, 15, 30, 60, 60, 60]);
+    }
 }

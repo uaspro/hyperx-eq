@@ -46,7 +46,7 @@ One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window free
 <td valign="top">
 
 ### 🛡️ Built to be reliable
-Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed.
+Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
 
 </td>
 </tr>

@@ -338,6 +338,30 @@ fn gain_is_locked_while_the_headset_sleeps() {
     assert_eq!(rig.harness.state().state.playback_volume, None);
 }
 
+#[test]
+fn a_stuck_base_station_can_be_restarted_from_the_window() {
+    let mut state = daemon_state();
+    state.connection = ConnectionState::NotResponding;
+    let mut rig = Rig::new(DEFAULT_SIZE, state);
+    rig.frames(60);
+    assert!(rig.harness.query_by_label("Restarting…").is_none());
+    rig.click("Restart base station");
+    rig.frames(5);
+    let restarts = rig
+        .cmds
+        .try_iter()
+        .filter(|c| matches!(c, WorkerCommand::RestartStation))
+        .count();
+    assert_eq!(restarts, 1);
+    // One restart at a time: the button waits for the result.
+    assert!(rig.harness.query_by_label("Restarting…").is_some());
+    rig.events
+        .send(WorkerEvent::StationRestarted(Ok("Base station restarted".into())))
+        .unwrap();
+    rig.frames(3);
+    assert!(!rig.harness.state().restarting_station);
+}
+
 /// Every control must stay inside the window and clear of its neighbors at the smallest size.
 #[test]
 fn all_controls_fit_the_smallest_window() {

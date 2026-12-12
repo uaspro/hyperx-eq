@@ -62,6 +62,7 @@ enum WorkerCommand {
     SetGain(u8),
     SetStartup(bool),
     ImportNgenuity(String),
+    RestartStation,
     StartDaemon,
 }
 
@@ -80,6 +81,7 @@ enum WorkerEvent {
     Rejected(String, Origin),
     /// The daemon could not be reached.
     Unreachable(Origin),
+    StationRestarted(Result<String, String>),
 }
 
 /// The undoable part of the equalizer page.
@@ -170,6 +172,7 @@ struct StudioApp {
     new_preset: Option<String>,
     focus_new_preset: bool,
     import_name: String,
+    restarting_station: bool,
     zone: Zone,
 
     toast: Option<Toast>,
@@ -275,6 +278,7 @@ impl StudioApp {
             new_preset: None,
             focus_new_preset: false,
             import_name: String::new(),
+            restarting_station: false,
             zone: Zone::Knob,
             toast: None,
         }
@@ -327,6 +331,14 @@ impl StudioApp {
         self.send(WorkerCommand::ApplyConfig(self.state.config.clone()));
     }
 
+    /// Software replug of the base station; Windows asks for admin rights first.
+    fn restart_station(&mut self) {
+        if !self.restarting_station {
+            self.restarting_station = true;
+            self.send(WorkerCommand::RestartStation);
+        }
+    }
+
     fn import_from_ngenuity(&mut self, name: String) {
         if self.dirty_since.is_some() {
             self.flush();
@@ -340,7 +352,7 @@ impl StudioApp {
                 WorkerEvent::State(_, o)
                 | WorkerEvent::Rejected(_, o)
                 | WorkerEvent::Unreachable(o) => Some(*o),
-                WorkerEvent::Notice(_) => None,
+                WorkerEvent::Notice(_) | WorkerEvent::StationRestarted(_) => None,
             };
             match origin {
                 Some(Origin::Apply) => {
@@ -352,6 +364,13 @@ impl StudioApp {
             match evt {
                 WorkerEvent::State(state, origin) => self.merge_state(*state, origin),
                 WorkerEvent::Notice(text) => self.toast(text),
+                WorkerEvent::StationRestarted(result) => {
+                    self.restarting_station = false;
+                    match result {
+                        Ok(text) => self.toast(text),
+                        Err(text) => self.push_toast(text, true, false),
+                    }
+                }
                 WorkerEvent::Rejected(text, _) => {
                     self.confirm_since = None;
                     self.push_toast(text, true, false);
@@ -761,6 +780,7 @@ impl StudioApp {
             ConnectionState::Active => (theme::GREEN, "Connected"),
             ConnectionState::Bypassed => (theme::GREEN, "Connected, EQ off"),
             ConnectionState::HeadsetSleeping => (theme::AMBER, "Headset is asleep"),
+            ConnectionState::NotResponding => (theme::ACCENT, "Base station not responding"),
             ConnectionState::Disconnected => (theme::TEXT_MUTED, "Base station not found"),
             ConnectionState::Error => (theme::AMBER, "Reconnecting"),
         }
@@ -851,6 +871,10 @@ impl StudioApp {
                         "Reconnecting to the headset.",
                         "Changes apply once the connection is back.",
                     ),
+                    ConnectionState::NotResponding => (
+                        "The base station stopped responding.",
+                        "Restart it here instead of unplugging it.",
+                    ),
                     _ => (
                         "Base station not found.",
                         "Plug it in over USB. Changes apply once it is connected.",
@@ -887,9 +911,31 @@ impl StudioApp {
                         {
                             self.send(WorkerCommand::StartDaemon);
                         }
+                        if !self.service_down
+                            && self.state.connection == ConnectionState::NotResponding
+                        {
+                            self.restart_station_button(ui);
+                        }
                     });
                 });
             });
+    }
+
+    pub(super) fn restart_station_button(&mut self, ui: &mut Ui) {
+        let label = if self.restarting_station {
+            "Restarting…"
+        } else {
+            "Restart base station"
+        };
+        let found = self.state.connection != ConnectionState::Disconnected && !self.service_down;
+        ui.add_enabled_ui(found && !self.restarting_station, |ui| {
+            if widgets::button(ui, Some(icon::RESTORE), label, Kind::Quiet)
+                .on_hover_text("Same as unplugging it and plugging it back in. Windows asks for admin rights.")
+                .clicked()
+            {
+                self.restart_station();
+            }
+        });
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context) {
@@ -1034,6 +1080,17 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             }
             WorkerCommand::ImportNgenuity(preset_name) => {
                 (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
+            }
+            WorkerCommand::RestartStation => {
+                // The daemon lets go of the station first; Windows cannot restart it while open.
+                let _ = send_request(&IpcRequest::PauseStation { paused: true }, 6000);
+                let result = crate::station::restart_elevated();
+                let _ = send_request(&IpcRequest::PauseStation { paused: false }, 2000);
+                if tx.send(WorkerEvent::StationRestarted(result)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                continue;
             }
             WorkerCommand::StartDaemon => {
                 if let Ok(exe) = std::env::current_exe()

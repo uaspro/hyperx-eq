@@ -28,6 +28,8 @@ pub enum ConnectionState {
     Active,
     Bypassed,
     HeadsetSleeping,
+    /// The station is plugged in but has stopped answering; a restart or replug fixes it.
+    NotResponding,
     Disconnected,
     Error,
 }
@@ -71,6 +73,8 @@ pub enum IpcRequest {
     UpdateConfig { config: Config, force: bool },
     /// Hardware playback level in percent. The headset stores it, so it is not part of `Config`.
     SetPlaybackVolume { percent: u8 },
+    /// Close (`true`) or reopen the station so Windows can restart it.
+    PauseStation { paused: bool },
     SetStartup { enabled: bool },
     ImportNgenuity { preset_name: String },
     ShowUi,

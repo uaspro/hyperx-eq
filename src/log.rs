@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_LOG_BYTES: u64 = 512 * 1024;
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 static CONSOLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_FILE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();

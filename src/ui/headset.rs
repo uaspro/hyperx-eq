@@ -191,6 +191,21 @@ impl StudioApp {
                 }
             });
         });
+        ui.add_space(8.0);
+        ui.allocate_ui(Vec2::new(ui.available_width(), 42.0), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.restart_station_button(ui);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        egui::RichText::new("Base station not responding?")
+                            .font(theme::strong(13.5))
+                            .color(theme::TEXT),
+                    );
+                    widgets::note(ui, "Restart it instead of replugging.");
+                });
+            });
+        });
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             widgets::note(ui, "Closing this window keeps your settings active.");
         });

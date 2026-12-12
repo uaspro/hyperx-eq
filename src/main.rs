@@ -7,6 +7,7 @@ mod ipc;
 mod log;
 mod protocol;
 mod startup;
+mod station;
 mod tray;
 mod ui;
 
@@ -77,6 +78,9 @@ fn main() -> ExitCode {
                 }
             };
             cmd_set_lights(on)
+        }
+        Some("--restart-station") | Some("restart-station") => {
+            cmd_restart_station(args.get(1).is_some_and(|a| a == "--dry-run"))
         }
         Some("--install-startup") | Some("install-startup") => cmd_install_startup(),
         Some("--uninstall-startup") | Some("uninstall-startup") => cmd_uninstall_startup(),
@@ -400,6 +404,40 @@ fn cmd_apply(force_write: bool) -> ExitCode {
     }
 }
 
+fn cmd_restart_station(dry_run: bool) -> ExitCode {
+    let targets = match station::find_targets() {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            eprintln!("Base station not found.");
+            return ExitCode::from(station::EXIT_NOT_FOUND);
+        }
+        Err(e) => {
+            log_error!("Base station restart failed: {e}");
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if dry_run {
+        for id in &targets {
+            println!("{id}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    log_info!("Restarting base station USB devices: {}", targets.join(", "));
+    match station::restart(&targets) {
+        Ok(()) => {
+            log_info!("Base station restarted");
+            println!("Base station restarted.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            log_error!("Base station restart failed: {e}");
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_install_startup() -> ExitCode {
     match install_startup() {
         Ok(cmd) => {
@@ -469,6 +507,7 @@ fn print_help() {
            hyperx-eq --enable / --disable  Enable EQ or switch to flat 0.0 dB hardware bypass\n\
            hyperx-eq --prompt-mode <tone|voice>  Switch headset prompt sound mode\n\
            hyperx-eq --lights <on|off>     Enable or fully disable all base station lights\n\
+           hyperx-eq --restart-station     Restart the base station's USB devices, like replugging it (admin)
            hyperx-eq --install-startup     Register hyperx-eq to start silently on Windows login\n\
            hyperx-eq --uninstall-startup   Remove Windows login startup entry\n\
            hyperx-eq --import-ngenuity <name>  Import 10-band preset from NGENUITY preferences.json"

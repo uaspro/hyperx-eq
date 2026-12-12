@@ -3,6 +3,7 @@
 //! Uses overlapped I/O with explicit `CancelIoEx` + completion wait on timeout so stack buffers
 //! are never left referenced by pending IRPs, and supports zero-CPU event-driven notification waits.
 
+use crate::log_warn;
 use crate::protocol::{
     ALPHA2_BASE_PID, HYPERX_VID, Notification, REPORT_ACK, REPORT_LEN, REPORT_NOTIFICATION,
     UNIVERSAL_USAGE, UNIVERSAL_USAGE_PAGE, parse_notification,
@@ -50,7 +51,7 @@ impl fmt::Display for HidError {
         match self {
             Self::NotFound => write!(f, "HyperX Cloud Alpha 2 Wireless base station not found"),
             Self::Io { op, code } => write!(f, "HID {op} failed (Win32 error {code})"),
-            Self::Timeout { op } => write!(f, "HID {op} timed out"),
+            Self::Timeout { op } => write!(f, "no reply to the {op} query"),
             Self::Disconnected => write!(f, "HID device disconnected"),
         }
     }
@@ -336,26 +337,42 @@ impl HidDevice {
         self.drain_input()?;
         self.write_report(request, timeout_ms)?;
 
+        let op = query_name(expected_report);
+        let mut other: Vec<[u8; 2]> = Vec::new();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(HidError::Timeout { op: "transact" });
-            }
-            let remaining_ms = deadline.duration_since(now).as_millis().min(u32::MAX as u128) as u32;
-            let pkt = self.read_report(remaining_ms.max(1))?;
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            let pkt = match self.read_report(remaining_ms.max(1)) {
+                Ok(pkt) => pkt,
+                Err(HidError::Timeout { .. }) => {
+                    // Says what the station did send instead, for the next "not responding" report.
+                    let seen: Vec<String> =
+                        other.iter().map(|h| format!("{:02X} {:02X}", h[0], h[1])).collect();
+                    log_warn!(
+                        "No reply to the {op} query within {timeout_ms} ms; other packets: [{}]",
+                        seen.join(", ")
+                    );
+                    return Err(HidError::Timeout { op });
+                }
+                Err(e) => return Err(e),
+            };
 
             if pkt[0] == expected_report && pkt[1] == expected_sub {
                 return Ok(pkt);
             }
-            if pkt[0] == REPORT_ACK {
-                continue;
+            if pkt[0] == REPORT_NOTIFICATION
+                && let Some(notif) = parse_notification(&pkt)
+            {
+                self.pending_notifications.push_back(notif);
             }
-            if pkt[0] == REPORT_NOTIFICATION {
-                if let Some(notif) = parse_notification(&pkt) {
-                    self.pending_notifications.push_back(notif);
-                }
-                continue;
+            if other.len() < 8 {
+                other.push([pkt[0], pkt[1]]);
+            }
+            if Instant::now() >= deadline {
+                return Err(HidError::Timeout { op });
             }
         }
     }
@@ -483,6 +500,24 @@ impl HidDevice {
         out[..src.len()].copy_from_slice(src);
 
         Ok(parse_notification(&out).map(WaitEvent::Notification))
+    }
+}
+
+/// Readable name of the query whose reply has this report ID, for logs and errors.
+fn query_name(reply_report: u8) -> &'static str {
+    use crate::protocol::{
+        RESP_DEVICE_INFO, RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ,
+        RESP_PROMPT_SOUND, RESP_RF_BATTERY, RESP_RF_CONNECTION,
+    };
+    match reply_report {
+        RESP_DEVICE_INFO => "device info",
+        RESP_LED_BRIGHTNESS => "light brightness",
+        RESP_RF_BATTERY => "battery",
+        RESP_RF_CONNECTION => "wireless link",
+        RESP_GENERIC_AUDIO => "audio settings",
+        RESP_PROMPT_SOUND => "notification sound",
+        RESP_ONBOARD_EQ => "onboard EQ",
+        _ => "headset",
     }
 }
 
