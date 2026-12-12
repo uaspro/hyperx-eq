@@ -238,6 +238,38 @@ fn build_rotary_knob_frames(
     }
 }
 
+/// One Profile 1 frame that lights the first `percent` of the 21 ring LEDs in `color` (sRGB),
+/// like a level meter, and leaves the rest dark.
+pub fn volume_meter_frame(color: [u8; 3], percent: u8) -> [[u8; 3]; STATION_RING_LED_COUNT] {
+    let lit = (percent.min(100) as usize * STATION_RING_LED_COUNT + 50) / 100;
+    let rgb = srgb_to_linear_led(color);
+    let mut frame = [[0u8; 3]; STATION_RING_LED_COUNT];
+    for slot in frame.iter_mut().take(lit) {
+        *slot = rgb;
+    }
+    frame
+}
+
+/// Show `percent` volume on the volume control circle in the knob color. Leaves the buttons as
+/// they are; `apply_station_lighting` puts the configured circle effect back afterwards.
+pub fn show_volume_on_ring(
+    dev: &mut HidDevice,
+    lighting: &StationLightingConfig,
+    percent: u8,
+) -> Result<(), EngineError> {
+    // A station with every light off runs at 0% brightness, which would hide the meter.
+    if lighting.is_fully_off() {
+        let br_cmd = build_set_led_brightness(lighting.brightness.min(100));
+        dev.write_and_wait_ack(&br_cmd, HID_TIMEOUT_MS)?;
+    }
+    let frame = volume_meter_frame(lighting.ring_color, percent);
+    for pkt in &build_ring_frame_light_sequence(&[frame], 0) {
+        dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
+        thread::sleep(Duration::from_millis(4));
+    }
+    Ok(())
+}
+
 /// Apply base station lighting settings directly to the USB base station MCU:
 /// - Profile 1 (`0x44 0x03` + `0x44 0x04` + `0x42 0x02 mode=6`): 21-LED Volume Control Rotary Knob
 ///   (Off, Solid, Breathing, Wave, Color Cycle — played natively on the base station MCU).
@@ -436,4 +468,31 @@ pub fn apply_preset(
         slot_switched,
         prompt_updated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_meter_lights_the_ring_in_proportion_to_the_volume() {
+        let lit = |percent| {
+            volume_meter_frame([255, 0, 0], percent)
+                .iter()
+                .filter(|rgb| **rgb != [0, 0, 0])
+                .count()
+        };
+        assert_eq!(lit(0), 0);
+        assert_eq!(lit(5), 1);
+        assert_eq!(lit(50), 11);
+        assert_eq!(lit(95), 20);
+        assert_eq!(lit(100), STATION_RING_LED_COUNT);
+        assert_eq!(lit(255), STATION_RING_LED_COUNT);
+
+        // Lit LEDs start at index 0 and use the gamma-corrected knob color.
+        let frame = volume_meter_frame([239, 35, 60], 50);
+        assert_eq!(frame[0], srgb_to_linear_led([239, 35, 60]));
+        assert_eq!(frame[10], frame[0]);
+        assert_eq!(frame[11], [0, 0, 0]);
+    }
 }

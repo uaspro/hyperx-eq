@@ -336,6 +336,11 @@ impl StudioApp {
                 widgets::note(ui, "This effect runs through all colors.");
             }
         });
+        ui.add_space(14.0);
+        if option_row(ui, "Show volume changes", lights.volume_display) {
+            lights.volume_display = !lights.volume_display;
+        }
+        widgets::note(ui, "Turning the wheel or the headset volume fills the ring like a meter.");
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if widgets::button(ui, Some(icon::RESTORE), "Reset knob", Kind::Quiet).clicked() {
                 self.state.config.lighting.restore_knob_defaults();
@@ -401,6 +406,21 @@ fn title_row(ui: &mut Ui, title: &str, on: bool) -> bool {
             let flipped = widgets::toggle(ui, on, title);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 widgets::heading(ui, title);
+            });
+            flipped
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A labelled on/off switch inside an inspector section.
+fn option_row(ui: &mut Ui, label: &str, on: bool) -> bool {
+    ui.allocate_ui(Vec2::new(ui.available_width(), 28.0), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let flipped = widgets::toggle(ui, on, label);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                widgets::section(ui, label);
             });
             flipped
         })

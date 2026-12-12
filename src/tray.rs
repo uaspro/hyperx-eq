@@ -4,7 +4,9 @@
 use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
-use crate::engine::{EngineError, apply_preset, apply_station_lighting, set_playback_level};
+use crate::engine::{
+    EngineError, apply_preset, apply_station_lighting, set_playback_level, show_volume_on_ring,
+};
 use crate::hid::{HidDevice, HidError, WaitEvent};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, serve_pipe,
@@ -457,6 +459,9 @@ pub fn spawn_or_focus_ui() {
     }
 }
 
+/// How long the volume level stays on the station's volume circle after the last change.
+const VOLUME_DISPLAY_HOLD: Duration = Duration::from_secs(2);
+
 fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let wake_event = shared.wake_event as HANDLE;
     let mut device: Option<HidDevice> = None;
@@ -467,6 +472,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let mut last_prompt: Option<PromptSoundMode> = None;
     let mut last_brightness: Option<u8> = None;
     let mut last_applied_lighting: Option<StationLightingConfig> = None;
+    // Set while the volume circle shows the volume level instead of its lighting effect.
+    let mut volume_shown_until: Option<Instant> = None;
     let mut failures: u32 = 0;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
@@ -479,6 +486,10 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         };
 
         let force = shared.force_reapply.swap(false, Ordering::AcqRel);
+        if volume_shown_until.take().is_some() {
+            // Put the configured circle effect back below.
+            last_applied_lighting = None;
+        }
 
         let paused = {
             let mut until = shared.paused_until.lock().unwrap();
@@ -789,7 +800,10 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             let Some(dev) = device.as_mut() else {
                 break;
             };
-            match dev.wait_notification_or_signal(wake_event, wait_ms) {
+            let timeout_ms = volume_shown_until.map_or(wait_ms, |until| {
+                (until.saturating_duration_since(Instant::now()).as_millis() as u32).min(wait_ms)
+            });
+            match dev.wait_notification_or_signal(wake_event, timeout_ms) {
                 Ok(WaitEvent::Notification(Notification::BatteryChanged(b))) => {
                     if last_battery != Some(b) {
                         last_battery = Some(b);
@@ -822,6 +836,25 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_volume = Some(level);
                     if let Ok(mut st) = shared.daemon_state.lock() {
                         st.playback_volume = Some(level);
+                    }
+                    if cfg.lighting.shows_volume() {
+                        match show_volume_on_ring(dev, &cfg.lighting, level) {
+                            Ok(()) => {
+                                volume_shown_until = Some(Instant::now() + VOLUME_DISPLAY_HOLD);
+                            }
+                            Err(EngineError::Hid(HidError::Disconnected)) => {
+                                log_info!("Base station disconnected while showing the volume");
+                                device = None;
+                                last_battery = None;
+                                last_applied_lighting = None;
+                                break;
+                            }
+                            Err(e) => {
+                                log_warn!("Showing the volume on the station failed: {e}");
+                                // The circle may be half drawn; repaint it with the lighting effect.
+                                volume_shown_until = Some(Instant::now());
+                            }
+                        }
                     }
                     continue;
                 }
@@ -869,7 +902,19 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     unsafe { ResetEvent(wake_event) };
                     break;
                 }
-                Ok(WaitEvent::Timeout) => break,
+                Ok(WaitEvent::Timeout) => {
+                    if volume_shown_until.is_some_and(|until| Instant::now() >= until) {
+                        volume_shown_until = None;
+                        match apply_station_lighting(dev, &cfg.lighting) {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                log_warn!("Restoring station lighting after the volume display failed: {e}");
+                                last_applied_lighting = None;
+                            }
+                        }
+                    }
+                    break;
+                }
                 Err(HidError::Disconnected) => {
                     log_info!("HID read reported disconnect");
                     device = None;

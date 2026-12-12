@@ -103,6 +103,10 @@ pub struct StationLightingConfig {
     /// Per-button RGB colors for buttons 1..=6.
     #[serde(default = "default_button_colors")]
     pub button_colors: [[u8; 3]; STATION_BUTTON_COUNT],
+    /// Briefly show the volume level on the volume control circle whenever it changes
+    /// (station wheel or headset buttons). Works even when the circle itself is switched off.
+    #[serde(default)]
+    pub volume_display: bool,
 }
 
 /// Factory default colors for the 6 Cloud Alpha 2 Wireless base station buttons
@@ -148,6 +152,7 @@ impl Default for StationLightingConfig {
             buttons_enabled: true,
             button_enabled: default_button_enabled(),
             button_colors: default_button_colors(),
+            volume_display: false,
         }
     }
 }
@@ -189,6 +194,11 @@ impl StationLightingConfig {
             && (0..STATION_BUTTON_COUNT)
                 .any(|i| self.button_enabled[i] && self.button_colors[i] != [0, 0, 0]);
         !self.ring_enabled && !any_btn
+    }
+
+    /// Whether volume changes should be shown on the volume control circle right now.
+    pub fn shows_volume(&self) -> bool {
+        self.volume_display && self.all_lights_enabled && self.brightness > 0
     }
 
     /// Whether station button `i` is lit, taking the group switch into account.
@@ -533,6 +543,25 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_display_is_off_by_default_and_follows_the_master_switch() {
+        let old: StationLightingConfig = toml::from_str("all_lights_enabled = true").unwrap();
+        assert!(!old.volume_display);
+        assert!(!old.shows_volume());
+
+        let mut lights = StationLightingConfig {
+            volume_display: true,
+            ring_enabled: false,
+            ..Default::default()
+        };
+        assert!(lights.shows_volume());
+        lights.all_lights_enabled = false;
+        assert!(!lights.shows_volume());
+        lights.all_lights_enabled = true;
+        lights.brightness = 0;
+        assert!(!lights.shows_volume());
+    }
 
     #[test]
     fn base64_and_ngenuity_json_extraction() {
