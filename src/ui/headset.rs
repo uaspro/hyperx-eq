@@ -99,6 +99,7 @@ impl StudioApp {
         widgets::note(ui, "Balance is set on the base station, volume there or with Gain on the Equalizer page.");
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            info_row(ui, "App version", env!("CARGO_PKG_VERSION"));
             info_row(
                 ui,
                 "Headset firmware",
@@ -213,7 +214,10 @@ impl StudioApp {
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label}: {value}"))
+    });
     let p = ui.painter();
     p.text(
         r.left_center(),

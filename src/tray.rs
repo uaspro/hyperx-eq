@@ -1051,7 +1051,10 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
         MF_STRING | MF_UNCHECKED
     };
 
+    let version = format!("HyperX EQ {}", env!("CARGO_PKG_VERSION"));
+
     unsafe {
+        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_STATUS, to_wide(&version).as_ptr());
         AppendMenuW(
             hmenu,
             MF_STRING | MF_GRAYED,

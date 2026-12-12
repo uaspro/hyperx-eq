@@ -48,6 +48,10 @@ fn main() -> ExitCode {
         Some("--console") => run_daemon_mode(false),
         // On-demand GPU Studio UI window
         Some("--ui") => run_ui_mode(),
+        Some("--version") | Some("-V") | Some("version") => {
+            println!("hyperx-eq {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("--help") | Some("-h") | Some("help") => {
             print_help();
             ExitCode::SUCCESS
@@ -495,7 +499,7 @@ fn cmd_import_ngenuity(preset_name: &str) -> ExitCode {
 
 fn print_help() {
     println!(
-        "hyperx-eq — Lightweight Rust HyperX Cloud Alpha 2 Wireless onboard DSP EQ & Studio UI\n\
+        "hyperx-eq {} — Lightweight Rust HyperX Cloud Alpha 2 Wireless onboard DSP EQ & Studio UI\n\
          \n\
          USAGE:\n\
            hyperx-eq                       Start tray daemon and open Equalizer Studio UI\n\
@@ -507,9 +511,11 @@ fn print_help() {
            hyperx-eq --enable / --disable  Enable EQ or switch to flat 0.0 dB hardware bypass\n\
            hyperx-eq --prompt-mode <tone|voice>  Switch headset prompt sound mode\n\
            hyperx-eq --lights <on|off>     Enable or fully disable all base station lights\n\
-           hyperx-eq --restart-station     Restart the base station's USB devices, like replugging it (admin)
+           hyperx-eq --restart-station     Restart the base station's USB devices, like replugging it (admin)\n\
            hyperx-eq --install-startup     Register hyperx-eq to start silently on Windows login\n\
            hyperx-eq --uninstall-startup   Remove Windows login startup entry\n\
-           hyperx-eq --import-ngenuity <name>  Import 10-band preset from NGENUITY preferences.json"
+           hyperx-eq --import-ngenuity <name>  Import 10-band preset from NGENUITY preferences.json\n\
+           hyperx-eq --version             Show the app version",
+        env!("CARGO_PKG_VERSION")
     );
 }

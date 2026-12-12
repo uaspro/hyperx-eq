@@ -362,6 +362,15 @@ fn a_stuck_base_station_can_be_restarted_from_the_window() {
     assert!(!rig.harness.state().restarting_station);
 }
 
+#[test]
+fn the_headset_page_shows_the_app_version() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Headset");
+    rig.frames(20);
+    let label = format!("App version: {}", env!("CARGO_PKG_VERSION"));
+    assert!(rig.harness.query_by_label(&label).is_some());
+}
+
 /// Every control must stay inside the window and clear of its neighbors at the smallest size.
 #[test]
 fn all_controls_fit_the_smallest_window() {
