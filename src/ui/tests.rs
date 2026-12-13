@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::config::{BUILTIN_PRESETS, DEFAULT_PRESET_NAME};
-use crate::ipc::BatteryInfoDto;
-use crate::protocol::PromptSoundMode;
+use crate::ipc::{BatteryInfoDto, MicrophoneState};
+use crate::protocol::{MicrophoneSettings, PromptSoundMode};
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -32,6 +32,15 @@ fn daemon_state() -> DaemonState {
         playback_volume: Some(80),
         playback_muted: Some(false),
         chat_mix_level: Some(128),
+        microphone: Some(MicrophoneState {
+            session: 101,
+            muted: true,
+            settings: MicrophoneSettings {
+                gain: 10,
+                monitoring: true,
+                sidetone: 8,
+            },
+        }),
         prompt_mode: Some(PromptSoundMode::Tone),
         led_brightness: Some(50),
         startup_enabled: true,
@@ -104,6 +113,16 @@ impl Rig {
             .try_iter()
             .filter_map(|c| match c {
                 WorkerCommand::SetAudio(change) => Some(change),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn microphone_sent(&self) -> Vec<(MicrophoneChange, u64)> {
+        self.cmds
+            .try_iter()
+            .filter_map(|c| match c {
+                WorkerCommand::SetMicrophone { change, session } => Some((change, session)),
                 _ => None,
             })
             .collect()
@@ -401,9 +420,9 @@ fn all_controls_fit_the_smallest_window() {
     let mut edited = daemon_state();
     edited.config.gains_db[4] = -3.0;
     edited.connection = ConnectionState::HeadsetSleeping;
-    let mut rig = Rig::new(MIN_SIZE, edited);
+    let mut rig = Rig::new(MIN_SIZE, edited.clone());
     rig.frames(60);
-    for page in ["Equalizer", "Lights", "Headset"] {
+    for page in ["Equalizer", "Microphone", "Lights", "Headset"] {
         if page != "Equalizer" {
             rig.click(page);
             rig.frames(15);
@@ -422,7 +441,7 @@ fn all_controls_fit_the_smallest_window() {
                     let preset = |n: &str| {
                         BUILTIN_PRESETS.iter().any(|p| p.name == n) || n == "Late night"
                     };
-                    if preset(&name)
+                    if (page == "Equalizer" && preset(&name))
                         || name.starts_with("Delete ")
                         || name.starts_with("Restore original")
                     {
@@ -448,6 +467,12 @@ fn all_controls_fit_the_smallest_window() {
             }
         };
         check_layout(&rig, page);
+        if page == "Microphone" {
+            rig.reply(daemon_state(), Origin::Poll);
+            rig.frames(30);
+            check_layout(&rig, "Microphone (live)");
+            rig.reply(edited.clone(), Origin::Poll);
+        }
         if page == "Headset" {
             rig.click("Customize");
             rig.frames(5);
@@ -752,4 +777,197 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
         .collect();
     assert_eq!(sent, [AudioChange::ChatMix { level: 125 }]);
     assert_eq!(harness.state().mix.value, 0.2);
+
+    harness.get_by_label("Microphone").click();
+    harness.step();
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+        .click();
+    harness.step();
+    assert!(cmds.try_iter().any(|cmd| matches!(
+        cmd,
+        WorkerCommand::SetMicrophone {
+            change: MicrophoneChange::Mute(false),
+            session: 101,
+        }
+    )));
+}
+
+#[test]
+fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
+    let mut state = daemon_state();
+    let mut rig = Rig::new(MIN_SIZE, state.clone());
+    rig.click("Microphone");
+    rig.frames(15);
+    rig.harness
+        .get_by_role_and_label(Role::Slider, "Microphone gain")
+        .focus();
+    rig.frames(2);
+    for _ in 0..3 {
+        rig.harness.press_key(Key::ArrowRight);
+        rig.frames(1);
+    }
+    assert!(rig.microphone_sent().is_empty());
+    rig.frames(5);
+    assert_eq!(rig.microphone_sent(), [(MicrophoneChange::Gain(13), 101)]);
+
+    // Keep only the latest local value while waiting for the first readback.
+    for _ in 0..2 {
+        rig.harness.press_key(Key::ArrowRight);
+        rig.frames(1);
+    }
+    rig.frames(5);
+    assert!(rig.microphone_sent().is_empty());
+    state.microphone.as_mut().unwrap().settings.gain = 13;
+    rig.reply(state.clone(), Origin::Audio(AudioField::Microphone));
+    assert_eq!(rig.microphone_sent(), [(MicrophoneChange::Gain(15), 101)]);
+
+    // A queued local edit must not be sent after sleep, even if a newer session has values again.
+    rig.harness.press_key(Key::ArrowRight);
+    rig.frames(1);
+    let mut sleeping = state.clone();
+    sleeping.connection = ConnectionState::HeadsetSleeping;
+    rig.reply(sleeping, Origin::Poll);
+    assert!(
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+            .is_disabled()
+    );
+    state.microphone.as_mut().unwrap().session = 102;
+    rig.reply(state, Origin::Audio(AudioField::Microphone));
+    rig.frames(8);
+    assert!(rig.microphone_sent().is_empty());
+}
+
+#[test]
+fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_level() {
+    use crate::tray::tray_microphone_action;
+
+    let mut state = daemon_state();
+    let mut rig = Rig::new(DEFAULT_SIZE, state.clone());
+    rig.click("Microphone");
+    rig.frames(15);
+    assert!(rig.harness.query_by_label("Microphone muted").is_some());
+    assert_eq!(
+        tray_microphone_action(state.live_microphone()).0,
+        "Unmute microphone (muted)"
+    );
+    rig.click("Mute microphone");
+    assert_eq!(
+        rig.microphone_sent(),
+        [(MicrophoneChange::Mute(false), 101)]
+    );
+    assert!(
+        rig.harness.query_by_label("Microphone muted").is_some(),
+        "wait for readback"
+    );
+
+    rig.events
+        .send(WorkerEvent::Rejected(
+            "The headset did not confirm the microphone change".to_owned(),
+            Origin::Audio(AudioField::Microphone),
+        ))
+        .unwrap();
+    rig.frames(1);
+    assert!(
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+            .is_disabled()
+    );
+
+    // A read after a physical button action updates both surfaces without another write.
+    state.microphone.as_mut().unwrap().muted = false;
+    rig.reply(state.clone(), Origin::Poll);
+    assert!(rig.harness.query_by_label("Microphone live").is_some());
+    assert_eq!(
+        tray_microphone_action(state.live_microphone()).0,
+        "Mute microphone (live)"
+    );
+    assert!(rig.microphone_sent().is_empty());
+
+    for enabled in [false, true] {
+        rig.click("Enable microphone monitoring");
+        assert_eq!(
+            rig.microphone_sent(),
+            [(MicrophoneChange::Monitoring(enabled), 101)]
+        );
+        state.microphone.as_mut().unwrap().settings.monitoring = enabled;
+        rig.reply(state.clone(), Origin::Audio(AudioField::Microphone));
+        let slider = rig
+            .harness
+            .get_by_role_and_label(Role::Slider, "Sidetone level");
+        assert_eq!(slider.is_disabled(), !enabled);
+        assert_eq!(slider.numeric_value(), Some(8.0));
+    }
+}
+
+#[test]
+fn microphone_presets_save_confirmed_settings_and_apply_by_fixed_name_while_muted() {
+    let mut state = daemon_state();
+    let mut rig = Rig::new(MIN_SIZE, state.clone());
+    rig.click("Microphone");
+    rig.frames(15);
+    for (name, gain, monitoring, sidetone) in [
+        ("Gaming", 12, true, 6),
+        ("Meeting", 9, false, 4),
+        ("Late night", 3, true, 1),
+    ] {
+        assert!(rig.harness.get_by_label(name).is_disabled());
+        let settings = MicrophoneSettings {
+            gain,
+            monitoring,
+            sidetone,
+        };
+        state.microphone.as_mut().unwrap().settings = settings;
+        rig.reply(state.clone(), Origin::Poll);
+        rig.click(&format!("Save {name}"));
+        rig.frames(6);
+        state.config = rig.applied().pop().unwrap();
+        let presets = &state.config.microphone_presets;
+        let saved = match name {
+            "Gaming" => presets.gaming,
+            "Meeting" => presets.meeting,
+            _ => presets.late_night,
+        };
+        assert_eq!(saved, Some(settings));
+        assert_eq!(state.config.gains_db, daemon_state().config.gains_db);
+        assert!(rig.microphone_sent().is_empty());
+
+        state.microphone.as_mut().unwrap().settings.gain = 1;
+        rig.reply(state.clone(), Origin::Apply);
+        rig.click(name);
+        assert_eq!(
+            rig.microphone_sent(),
+            [(MicrophoneChange::Preset(settings), 101)]
+        );
+        state.microphone.as_mut().unwrap().settings = settings;
+        rig.reply(state.clone(), Origin::Audio(AudioField::Microphone));
+        assert!(rig.harness.query_by_label("Microphone muted").is_some());
+    }
+}
+
+#[test]
+fn a_daemon_without_microphone_state_leaves_controls_disabled() {
+    let mut json = serde_json::to_value(daemon_state()).unwrap();
+    json.as_object_mut().unwrap().remove("microphone");
+    let legacy: DaemonState = serde_json::from_value(json).unwrap();
+    let mut rig = Rig::new(MIN_SIZE, legacy);
+    rig.click("Microphone");
+    rig.frames(15);
+    for label in [
+        "Mute microphone",
+        "Microphone gain",
+        "Enable microphone monitoring",
+        "Sidetone level",
+        "Save Gaming",
+    ] {
+        let disabled = rig
+            .harness
+            .query_all_by_label(label)
+            .filter(|node| [Role::CheckBox, Role::Slider, Role::Button].contains(&node.role()))
+            .collect::<Vec<_>>();
+        assert_eq!(disabled.len(), 1, "{label}");
+        assert!(disabled[0].is_disabled(), "{label}");
+    }
+    assert!(rig.microphone_sent().is_empty());
 }

@@ -82,6 +82,7 @@ pub const STATION_RING_LED_COUNT: usize = 21;
 
 /// Maximum raw playback volume step reported by Cloud Alpha 2 Wireless (`0..=20` -> `0..=100%`).
 pub const MAX_PLAYBACK_VOLUME_RAW: u8 = 20;
+pub const MAX_MICROPHONE_LEVEL: u8 = 20;
 pub const CHAT_MIX_MIN: u8 = 123;
 pub const CHAT_MIX_CENTER: u8 = 128;
 pub const CHAT_MIX_MAX: u8 = 133;
@@ -223,6 +224,30 @@ pub struct GenericAudioSettings {
     pub reverse_mute_lighting: bool,
 }
 
+/// Presettable microphone settings in raw headset steps. Mute is a separate live control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicrophoneSettings {
+    pub gain: u8,
+    pub monitoring: bool,
+    pub sidetone: u8,
+}
+
+impl MicrophoneSettings {
+    pub fn levels_valid(self) -> bool {
+        self.gain <= MAX_MICROPHONE_LEVEL && self.sidetone <= MAX_MICROPHONE_LEVEL
+    }
+}
+
+impl From<&GenericAudioSettings> for MicrophoneSettings {
+    fn from(audio: &GenericAudioSettings) -> Self {
+        Self {
+            gain: audio.microphone_level,
+            monitoring: audio.sidetone_enabled,
+            sidetone: audio.sidetone_level,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardEqSlot {
     pub profile_mask: u16,
@@ -294,6 +319,7 @@ pub enum Notification {
     PlaybackMuteChanged { unmuted: bool },
     PlaybackLevelChanged { level: u8 },
     PlaybackEqChanged { eq_index: u8 },
+    MicrophoneChanged,
     Other { sub_id: u8 },
 }
 
@@ -888,6 +914,10 @@ pub fn parse_notification(raw: &[u8]) -> Option<Notification> {
         }),
         // Active playback EQ slot changed (0x1A)
         0x1A => Some(Notification::PlaybackEqChanged { eq_index: raw[2] }),
+        // Vendor event IDs are refresh hints only. Get mute, monitoring and levels from 61 02.
+        sub_id if matches!(sub_id & 0x3F, 0x0D | 0x0E | 0x10 | 0x1D) => {
+            Some(Notification::MicrophoneChanged)
+        }
         sub_id => Some(Notification::Other { sub_id }),
     }
 }
@@ -1090,6 +1120,25 @@ mod tests {
             parse_generic_audio_settings(&[0x00; 64]),
             Err(ProtocolError::UnexpectedHeader { .. })
         ));
+    }
+
+    #[test]
+    fn microphone_event_ids_only_request_a_refresh() {
+        // Vendor-definition fixtures. Deliberately use contradictory payloads for each hint.
+        for sub in [0x0D, 0x0E, 0x10, 0x1D] {
+            for flags in [0, 0x40, 0x80, 0xC0] {
+                for payload in [0, 1, 0xFF] {
+                    assert_eq!(
+                        parse_notification(&[REPORT_NOTIFICATION, sub | flags, payload, 0]),
+                        Some(Notification::MicrophoneChanged)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            parse_notification(&[REPORT_NOTIFICATION, 0x11, 0, 0]),
+            Some(Notification::Other { sub_id: 0x11 })
+        );
     }
 
     #[test]

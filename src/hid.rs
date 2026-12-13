@@ -90,6 +90,8 @@ pub trait HidTransport {
     fn take_battery_notification(&mut self) -> Option<BatteryInfo>;
 
     fn discard_audio_notifications(&mut self);
+
+    fn take_rf_disconnect(&mut self) -> bool;
 }
 
 impl std::error::Error for HidError {}
@@ -230,7 +232,11 @@ impl HidDevice {
 
     /// The latest generic audio read supersedes audio notifications received before it.
     pub fn discard_audio_notifications(&mut self) {
-        discard_audio_notifications_from(&mut self.pending_notifications);
+        discard_audio_notifications_from(&mut self.pending_notifications, true);
+    }
+
+    pub fn discard_microphone_notifications(&mut self) {
+        discard_audio_notifications_from(&mut self.pending_notifications, false);
     }
 
     /// Write a 64-byte Universal command payload (automatically prepending report ID 0x00
@@ -505,6 +511,13 @@ impl HidTransport for HidDevice {
     fn discard_audio_notifications(&mut self) {
         HidDevice::discard_audio_notifications(self)
     }
+
+    fn take_rf_disconnect(&mut self) -> bool {
+        let before = self.pending_notifications.len();
+        self.pending_notifications
+            .retain(|n| !matches!(n, Notification::RfConnectionChanged { connected: false }));
+        self.pending_notifications.len() != before
+    }
 }
 
 fn take_battery_notification_from(pending: &mut VecDeque<Notification>) -> Option<BatteryInfo> {
@@ -520,14 +533,15 @@ fn take_battery_notification_from(pending: &mut VecDeque<Notification>) -> Optio
     battery
 }
 
-fn discard_audio_notifications_from(pending: &mut VecDeque<Notification>) {
+fn discard_audio_notifications_from(pending: &mut VecDeque<Notification>, include_playback: bool) {
     pending.retain(|notification| {
-        !matches!(
+        let playback = matches!(
             notification,
             Notification::PlaybackLevelChanged { .. }
                 | Notification::PlaybackMuteChanged { .. }
                 | Notification::ChatMixChanged { .. }
-        )
+        );
+        !(matches!(notification, Notification::MicrophoneChanged) || include_playback && playback)
     });
 }
 
@@ -820,12 +834,13 @@ mod tests {
         let mut pending = VecDeque::new();
         let stale_reply = pkt(&[RESP_DEVICE_INFO, SUB_DEVICE_INFO_GET, 0xAA]);
         let drained_mix = pkt(&[REPORT_NOTIFICATION, 0x17, 125, 0]);
+        let drained_mic = pkt(&[REPORT_NOTIFICATION, 0x0D, 0xFF, 0]);
         let during_query_mute = pkt(&[REPORT_NOTIFICATION, 0x18, 0, 0]);
         let during_query_battery = pkt(&[REPORT_NOTIFICATION, 0x13, 1, 72]);
         let expected_reply = pkt(&[RESP_GENERIC_AUDIO, SUB_GENERIC_AUDIO_GET, 0x5A]);
 
         let mut io = FakeReportIo::new(
-            vec![Ok(stale_reply), Ok(drained_mix)],
+            vec![Ok(stale_reply), Ok(drained_mix), Ok(drained_mic)],
             vec![
                 Ok(pkt(&[REPORT_ACK, 0x01])),
                 Ok(during_query_mute),
@@ -850,6 +865,7 @@ mod tests {
             pending.into_iter().collect::<Vec<_>>(),
             vec![
                 Notification::ChatMixChanged { level: 125 },
+                Notification::MicrophoneChanged,
                 Notification::PlaybackMuteChanged { unmuted: false },
                 Notification::BatteryChanged(BatteryInfo {
                     charging: true,
@@ -870,6 +886,8 @@ mod tests {
             Notification::RfConnectionChanged { connected: true },
             Notification::PlaybackMuteChanged { unmuted: false },
             Notification::PlaybackLevelChanged { level: 60 },
+            Notification::MicrophoneChanged,
+            Notification::MicrophoneChanged,
             Notification::PlaybackEqChanged { eq_index: 2 },
         ]);
 
@@ -882,9 +900,14 @@ mod tests {
             })
         );
         // Taking battery must not drop chat mix, mute, volume, RF or EQ events.
-        assert_eq!(pending.len(), 5);
+        assert_eq!(pending.len(), 7);
 
-        discard_audio_notifications_from(&mut pending);
+        discard_audio_notifications_from(&mut pending, false);
+        assert_eq!(pending.len(), 5);
+        assert!(pending.contains(&Notification::PlaybackLevelChanged { level: 60 }));
+        assert!(!pending.contains(&Notification::MicrophoneChanged));
+
+        discard_audio_notifications_from(&mut pending, true);
         assert_eq!(
             pending.into_iter().collect::<Vec<_>>(),
             vec![

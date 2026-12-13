@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::engine::AudioChange;
-use crate::protocol::{BatteryInfo, PromptSoundMode};
+use crate::protocol::{BatteryInfo, MicrophoneSettings, PromptSoundMode};
 use crate::startup::to_wide;
 use serde::{Deserialize, Serialize};
 use std::ptr::{null, null_mut};
@@ -52,6 +52,9 @@ pub struct DaemonState {
     pub playback_volume: Option<u8>,
     pub playback_muted: Option<bool>,
     pub chat_mix_level: Option<u8>,
+    /// Absent with an older daemon, a sleeping headset or an unconfirmed audio report.
+    #[serde(default)]
+    pub microphone: Option<MicrophoneState>,
     pub prompt_mode: Option<PromptSoundMode>,
     pub led_brightness: Option<u8>,
     pub startup_enabled: bool,
@@ -63,6 +66,20 @@ pub struct DaemonState {
     /// Advances only when a device-info query receives its matching response.
     #[serde(default)]
     pub station_reads: u64,
+}
+
+impl DaemonState {
+    pub fn live_microphone(&self) -> Option<MicrophoneState> {
+        self.microphone.filter(|_| self.connection.audio_is_live())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicrophoneState {
+    /// Changes when the daemon loses the live microphone state.
+    pub session: u64,
+    pub muted: bool,
+    pub settings: MicrophoneSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +103,11 @@ pub enum IpcRequest {
     UpdateConfig { config: Config, force: bool },
     /// Hardware playback level in percent. The headset stores it, so it is not part of `Config`.
     SetPlaybackVolume { percent: u8 },
-    SetAudio { change: AudioChange },
+    SetAudio {
+        change: AudioChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        microphone_session: Option<u64>,
+    },
     /// Close (`true`) or reopen the station so Windows can restart it.
     PauseStation { paused: bool },
     SetStartup { enabled: bool },
@@ -97,7 +118,7 @@ pub enum IpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcResponse {
-    State(DaemonState),
+    State(Box<DaemonState>),
     Ok(String),
     Error(String),
 }
@@ -309,6 +330,20 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn existing_set_audio_requests_still_use_the_legacy_shape() {
+        let json = r#"{"SetAudio":{"change":{"PlaybackMute":{"muted":true}}}}"#;
+        let request = serde_json::from_str::<IpcRequest>(json).unwrap();
+        assert!(matches!(
+            request,
+            IpcRequest::SetAudio {
+                change: AudioChange::PlaybackMute { muted: true },
+                microphone_session: None,
+            }
+        ));
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+    }
 
     #[test]
     fn back_to_back_and_parallel_requests_always_reach_the_daemon() {

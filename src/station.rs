@@ -427,6 +427,7 @@ mod tests {
             playback_volume: None,
             playback_muted: None,
             chat_mix_level: None,
+            microphone: None,
             prompt_mode: None,
             led_brightness: None,
             startup_enabled: false,

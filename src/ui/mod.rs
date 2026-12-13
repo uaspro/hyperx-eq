@@ -11,6 +11,7 @@ mod equalizer;
 mod headset;
 mod history;
 mod lighting;
+mod microphone;
 mod motion;
 #[cfg(test)]
 mod tests;
@@ -18,7 +19,7 @@ mod theme;
 mod widgets;
 
 use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
-use crate::engine::AudioChange;
+use crate::engine::{AudioChange, MicrophoneChange};
 use crate::ipc::{ConnectionState, DaemonState, IpcRequest, IpcResponse, send_request};
 use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN};
 use crate::startup::{is_startup_enabled, to_wide};
@@ -52,16 +53,26 @@ const PAGE_TRANSITION: f64 = 0.24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Equalizer,
+    Microphone,
     Lights,
     Headset,
 }
 
-const PAGES: [Page; 3] = [Page::Equalizer, Page::Lights, Page::Headset];
+const PAGES: [Page; 4] = [
+    Page::Equalizer,
+    Page::Microphone,
+    Page::Lights,
+    Page::Headset,
+];
 
 enum WorkerCommand {
     PollState,
     ApplyConfig(Config),
     SetAudio(AudioChange),
+    SetMicrophone {
+        change: MicrophoneChange,
+        session: u64,
+    },
     SetStartup(bool),
     ImportNgenuity(String),
     RestartStation,
@@ -73,6 +84,7 @@ enum AudioField {
     Volume,
     Mute,
     ChatMix,
+    Microphone,
 }
 
 impl AudioField {
@@ -81,6 +93,7 @@ impl AudioField {
             AudioChange::PlaybackVolume { .. } => Self::Volume,
             AudioChange::PlaybackMute { .. } => Self::Mute,
             AudioChange::ChatMix { .. } => Self::ChatMix,
+            AudioChange::Microphone(_) => Self::Microphone,
         }
     }
 }
@@ -181,6 +194,9 @@ struct StudioApp {
     mix_in_flight: usize,
     last_mute_edit: f64,
     mute_in_flight: usize,
+    microphone_gain_edit: Option<(u8, f64)>,
+    sidetone_edit: Option<(u8, f64)>,
+    microphone_in_flight: Option<MicrophoneChange>,
     poll_in_flight: bool,
     last_poll: f64,
     service_down: bool,
@@ -243,7 +259,7 @@ pub fn run_ui_window() -> Result<(), String> {
 
 fn initial_state() -> DaemonState {
     if let Ok(IpcResponse::State(s)) = send_request(&IpcRequest::GetState, 500) {
-        return s;
+        return *s;
     }
     DaemonState {
         connection: ConnectionState::Disconnected,
@@ -254,6 +270,7 @@ fn initial_state() -> DaemonState {
         playback_volume: None,
         playback_muted: None,
         chat_mix_level: None,
+        microphone: None,
         prompt_mode: None,
         led_brightness: None,
         startup_enabled: is_startup_enabled(),
@@ -302,6 +319,9 @@ impl StudioApp {
             mix_in_flight: 0,
             last_mute_edit: f64::NEG_INFINITY,
             mute_in_flight: 0,
+            microphone_gain_edit: None,
+            sidetone_edit: None,
+            microphone_in_flight: None,
             poll_in_flight: false,
             last_poll: f64::NEG_INFINITY,
             service_down: false,
@@ -437,6 +457,10 @@ impl StudioApp {
                 self.mix_dirty_since = None;
                 self.last_mix_edit = f64::NEG_INFINITY;
             }
+            AudioField::Microphone => {
+                self.cancel_microphone_edits();
+                self.state.microphone = None;
+            }
         }
     }
 
@@ -446,6 +470,7 @@ impl StudioApp {
         self.mix_dirty_since = None;
         self.last_mix_edit = f64::NEG_INFINITY;
         self.last_mute_edit = f64::NEG_INFINITY;
+        self.cancel_microphone_edits();
     }
 
     fn flush(&mut self) {
@@ -492,6 +517,7 @@ impl StudioApp {
                 Some(Origin::Audio(AudioField::ChatMix)) => {
                     self.mix_in_flight = self.mix_in_flight.saturating_sub(1);
                 }
+                Some(Origin::Audio(AudioField::Microphone)) => self.microphone_in_flight = None,
                 Some(Origin::Poll) => self.poll_in_flight = false,
                 _ => {}
             }
@@ -561,6 +587,10 @@ impl StudioApp {
             // Never replay pending live audio edits or mask stale state after sleep/disconnect.
             self.cancel_pending_live_audio();
         } else {
+            if self.state.microphone.map(|mic| mic.session) != new.microphone.map(|mic| mic.session)
+            {
+                self.cancel_microphone_edits();
+            }
             if let Origin::Audio(field) = origin {
                 match field {
                     AudioField::Volume if self.gain_in_flight == 0 && self.gain_dirty_since.is_none() => {
@@ -670,6 +700,7 @@ impl StudioApp {
                 self.send(WorkerCommand::SetAudio(AudioChange::ChatMix { level }));
             }
         }
+        self.flush_microphone_edits(released);
         if self
             .confirm_since
             .is_some_and(|at| now - at > CONFIRM_TIMEOUT)
@@ -741,6 +772,8 @@ impl StudioApp {
                 if self.dirty_since.is_some()
                     || self.gain_dirty_since.is_some()
                     || self.mix_dirty_since.is_some()
+                    || self.microphone_gain_edit.is_some()
+                    || self.sidetone_edit.is_some()
                     || self.confirm_since.is_some()
                 {
                     0.06
@@ -841,7 +874,7 @@ impl StudioApp {
                 };
                 target.map(|t| cfg.lighting = t).is_some()
             }
-            Page::Headset => false,
+            Page::Headset | Page::Microphone => false,
         };
         if changed {
             if self.toast.as_ref().is_some_and(|t| t.undo) {
@@ -917,6 +950,7 @@ impl eframe::App for StudioApp {
                 let rect = ui.max_rect().translate(shift);
                 match self.page {
                     Page::Equalizer => self.draw_equalizer(ui, rect),
+                    Page::Microphone => self.draw_microphone(ui, rect),
                     Page::Lights => self.draw_lighting(ui, rect),
                     Page::Headset => self.draw_headset(ui, rect),
                 }
@@ -957,9 +991,10 @@ impl StudioApp {
             theme::TEXT_MUTED,
         );
 
-        let tabs = Rect::from_center_size(full.center(), Vec2::new(354.0, 42.0));
+        let tabs = Rect::from_center_size(full.center(), Vec2::new(442.0, 42.0));
         let items = [
             (icon::EQUALIZER, "Equalizer"),
+            (icon::VOICE, "Microphone"),
             (icon::LIGHT, "Lights"),
             (icon::HEADSET, "Headset"),
         ];
@@ -1331,9 +1366,20 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 },
                 Origin::Apply,
             ),
-            WorkerCommand::SetAudio(change) => {
-                (IpcRequest::SetAudio { change }, Origin::Audio(AudioField::of(change)))
-            }
+            WorkerCommand::SetAudio(change) => (
+                IpcRequest::SetAudio {
+                    change,
+                    microphone_session: None,
+                },
+                Origin::Audio(AudioField::of(change)),
+            ),
+            WorkerCommand::SetMicrophone { change, session } => (
+                IpcRequest::SetAudio {
+                    change: AudioChange::Microphone(change),
+                    microphone_session: Some(session),
+                },
+                Origin::Audio(AudioField::Microphone),
+            ),
             WorkerCommand::SetStartup(enabled) => {
                 (IpcRequest::SetStartup { enabled }, Origin::Other)
             }
@@ -1344,14 +1390,14 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 let deadline = std::time::Instant::now() + crate::station::RECOVERY_WAIT_LIMIT;
                 let outcome = crate::station::run_recovery(
                     |paused| match send_request(&IpcRequest::PauseStation { paused }, 6000) {
-                        Ok(IpcResponse::State(st)) => Ok(st),
+                        Ok(IpcResponse::State(st)) => Ok(*st),
                         Ok(IpcResponse::Error(e)) => Err(e),
                         Ok(IpcResponse::Ok(m)) => Err(m),
                         Err(e) => Err(e),
                     },
                     crate::station::restart_elevated,
                     || match send_request(&IpcRequest::GetState, 2000) {
-                        Ok(IpcResponse::State(st)) => Ok(st),
+                        Ok(IpcResponse::State(st)) => Ok(*st),
                         Ok(IpcResponse::Error(e)) => Err(e),
                         Ok(IpcResponse::Ok(m)) => Err(m),
                         Err(e) => Err(e),
@@ -1361,7 +1407,7 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     crate::station::RECOVERY_POLL_STEP,
                 );
                 if let Ok(IpcResponse::State(st)) = send_request(&IpcRequest::GetState, 1500) {
-                    let _ = tx.send(WorkerEvent::State(Box::new(st), Origin::Poll));
+                    let _ = tx.send(WorkerEvent::State(st, Origin::Poll));
                 }
                 let result = outcome.map(|o| o.message().to_owned());
                 if tx.send(WorkerEvent::StationRestarted(result)).is_err() {
@@ -1382,11 +1428,11 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             }
         };
         let evt = match send_request(&req, 2000) {
-            Ok(IpcResponse::State(s)) => WorkerEvent::State(Box::new(s), origin),
+            Ok(IpcResponse::State(s)) => WorkerEvent::State(s, origin),
             Ok(IpcResponse::Ok(text)) => {
                 let _ = tx.send(WorkerEvent::Notice(text));
                 match send_request(&IpcRequest::GetState, 1000) {
-                    Ok(IpcResponse::State(s)) => WorkerEvent::State(Box::new(s), origin),
+                    Ok(IpcResponse::State(s)) => WorkerEvent::State(s, origin),
                     // The request itself succeeded; the next poll reports a lost daemon.
                     _ => continue,
                 }
