@@ -576,12 +576,8 @@ fn new_microphone_session() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
-    let last = LAST_SESSION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-            Some(now.max(last + 1))
-        })
-        .unwrap();
-    now.max(last + 1)
+    LAST_SESSION.fetch_max(now, Ordering::Relaxed);
+    LAST_SESSION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub fn spawn_or_focus_ui() {
