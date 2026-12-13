@@ -425,7 +425,14 @@ impl StudioApp {
                     p.vline(
                         x,
                         (track_y - half_h)..=(track_y + half_h),
-                        Stroke::new(if is_center || is_focus { 1.6 } else { 1.0 }, tick_color),
+                        Stroke::new(
+                            if is_center || is_focus {
+                                1.6_f32
+                            } else {
+                                1.0_f32
+                            },
+                            tick_color,
+                        ),
                     );
                 }
 
@@ -742,7 +749,7 @@ fn compact_button(ui: &mut Ui, label: &str, tip: &str, active: bool) -> bool {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(8),
-            Stroke::new(1.2, theme::ACCENT),
+            Stroke::new(1.2_f32, theme::ACCENT),
             StrokeKind::Inside,
         );
     }
@@ -778,7 +785,7 @@ fn mix_preset_button(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.5, theme::alpha(theme::ACCENT, sel)),
+            Stroke::new(1.5_f32, theme::alpha(theme::ACCENT, sel)),
             StrokeKind::Inside,
         );
     }
@@ -832,7 +839,7 @@ fn focus_step_pill(ui: &mut Ui, width: f32, text: &str, aria_label: &str, select
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(7),
-            Stroke::new(1.3, theme::alpha(theme::ACCENT, sel)),
+            Stroke::new(1.3_f32, theme::alpha(theme::ACCENT, sel)),
             StrokeKind::Inside,
         );
     }
