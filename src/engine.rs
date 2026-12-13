@@ -5,22 +5,23 @@
 //! chat mix) when switching the active onboard EQ slot.
 
 use crate::config::{Config, RingLightMode, StationLightingConfig};
-use crate::hid::{HidDevice, HidError};
+use crate::hid::{HidDevice, HidError, HidTransport};
 use crate::protocol::{
-    BatteryInfo, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings, MAX_PLAYBACK_VOLUME_RAW,
-    MIN_HW_EQ_MCU_FW,
-    OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO, RESP_GENERIC_AUDIO,
-    RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY, RESP_RF_CONNECTION,
-    STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET, SUB_LED_BRIGHTNESS_GET,
-    SUB_ONBOARD_EQ_GET, SUB_PROMPT_SOUND_GET, SUB_RF_BATTERY_GET, SUB_RF_CONNECTION_GET,
-    build_button_frame_light_sequence, build_get_device_info, build_get_generic_audio_settings,
-    build_get_led_brightness, build_get_onboard_eq, build_get_prompt_sound, build_get_rf_battery,
-    build_get_rf_connection_status, build_ring_frame_light_sequence,
-    build_set_generic_audio_settings, build_set_led_brightness, build_set_onboard_eq,
-    build_set_prompt_sound, gains_to_wire_bands, hsv_to_srgb, parse_battery_response,
-    parse_device_info, parse_generic_audio_settings, parse_led_brightness, parse_onboard_eq,
-    parse_prompt_sound, parse_rf_connection_status, srgb_to_linear_led,
+    BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings,
+    MIN_HW_EQ_MCU_FW, OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO,
+    RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY,
+    RESP_RF_CONNECTION, STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET,
+    SUB_LED_BRIGHTNESS_GET, SUB_ONBOARD_EQ_GET, SUB_PROMPT_SOUND_GET, SUB_RF_BATTERY_GET,
+    SUB_RF_CONNECTION_GET, build_button_frame_light_sequence, build_get_device_info,
+    build_get_generic_audio_settings, build_get_led_brightness, build_get_onboard_eq,
+    build_get_prompt_sound, build_get_rf_battery, build_get_rf_connection_status,
+    build_ring_frame_light_sequence, build_set_generic_audio_settings, build_set_led_brightness,
+    build_set_onboard_eq, build_set_prompt_sound, chat_mix_raw_to_step, gains_to_wire_bands,
+    hsv_to_srgb, parse_battery_response, parse_device_info, parse_generic_audio_settings,
+    parse_led_brightness, parse_onboard_eq, parse_prompt_sound, parse_rf_connection_status,
+    playback_volume_percent_to_raw, srgb_to_linear_led,
 };
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::thread;
 use std::time::Duration;
@@ -32,6 +33,8 @@ pub enum EngineError {
     Hid(HidError),
     Protocol(ProtocolError),
     UnsupportedFirmware { actual: u16, min_required: u16 },
+    InvalidAudioChange(String),
+    HeadsetUnavailable,
     VerificationFailed(String),
 }
 
@@ -48,6 +51,8 @@ impl fmt::Display for EngineError {
                 "Headset base station MCU firmware {actual} is below minimum {min_required} required for onboard EQ"
             ),
             Self::VerificationFailed(msg) => write!(f, "Verification failed: {msg}"),
+            Self::InvalidAudioChange(msg) => write!(f, "{msg}"),
+            Self::HeadsetUnavailable => write!(f, "The headset is not connected"),
         }
     }
 }
@@ -85,13 +90,13 @@ pub struct ApplyOutcome {
     pub prompt_updated: bool,
 }
 
-pub fn query_device_info(dev: &mut HidDevice) -> Result<DeviceInfo, EngineError> {
+pub fn query_device_info<T: HidTransport>(dev: &mut T) -> Result<DeviceInfo, EngineError> {
     let req = build_get_device_info();
     let raw = dev.transact(&req, RESP_DEVICE_INFO, SUB_DEVICE_INFO_GET, HID_TIMEOUT_MS)?;
     Ok(parse_device_info(&raw)?)
 }
 
-pub fn query_rf_connected(dev: &mut HidDevice) -> Result<bool, EngineError> {
+pub fn query_rf_connected<T: HidTransport>(dev: &mut T) -> Result<bool, EngineError> {
     let req = build_get_rf_connection_status();
     let raw = dev.transact(
         &req,
@@ -102,7 +107,7 @@ pub fn query_rf_connected(dev: &mut HidDevice) -> Result<bool, EngineError> {
     Ok(parse_rf_connection_status(&raw)?)
 }
 
-pub fn query_battery(dev: &mut HidDevice) -> Option<BatteryInfo> {
+pub fn query_battery<T: HidTransport>(dev: &mut T) -> Option<BatteryInfo> {
     let req = build_get_rf_battery();
     let mut result = None;
     if let Ok(raw) = dev.transact(&req, RESP_RF_BATTERY, SUB_RF_BATTERY_GET, 400)
@@ -112,17 +117,12 @@ pub fn query_battery(dev: &mut HidDevice) -> Option<BatteryInfo> {
     }
     // The 0x50 0x02 query also emits an unsolicited 0xFB 0x13 battery notification right before
     // 0x51 0x02; drain it so the monitor loop does not treat our own query as a new event.
-    while let Some(notif) = dev.pop_notification() {
-        if let crate::protocol::Notification::BatteryChanged(b) = notif
-            && result.is_none()
-        {
-            result = Some(b);
-        }
-    }
-    result
+    result.or(dev.take_battery_notification())
 }
 
-pub fn query_generic_audio(dev: &mut HidDevice) -> Result<GenericAudioSettings, EngineError> {
+pub fn query_generic_audio<T: HidTransport>(
+    dev: &mut T,
+) -> Result<GenericAudioSettings, EngineError> {
     let req = build_get_generic_audio_settings();
     let raw = dev.transact(
         &req,
@@ -130,30 +130,105 @@ pub fn query_generic_audio(dev: &mut HidDevice) -> Result<GenericAudioSettings, 
         SUB_GENERIC_AUDIO_GET,
         HID_TIMEOUT_MS,
     )?;
-    Ok(parse_generic_audio_settings(&raw)?)
+    let audio = parse_generic_audio_settings(&raw)?;
+    dev.discard_audio_notifications();
+    Ok(audio)
 }
 
-/// Set the headset's hardware playback level (raw `0..=20`), the only gain stage besides the EQ
-/// bands that the HID protocol exposes. It is the same level the station knob controls.
-///
-/// The set report also carries mic mute, sidetone and chat mix, so it starts from a fresh read.
-pub fn set_playback_level(dev: &mut HidDevice, level: u8) -> Result<(), EngineError> {
-    let level = level.min(MAX_PLAYBACK_VOLUME_RAW);
-    let mut audio = query_generic_audio(dev)?;
-    if audio.playback_level == level {
-        return Ok(());
+/// One live edit to the generic audio report. The other fields come from the headset.
+/// Reusable across playback controls (HX-01) and microphone/sidetone controls (HX-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioChange {
+    PlaybackVolume { percent: u8 },
+    PlaybackMute { muted: bool },
+    ChatMix { level: u8 },
+}
+
+impl AudioChange {
+    pub fn validate(self) -> Result<(), EngineError> {
+        match self {
+            Self::PlaybackVolume { percent } => {
+                if percent > 100 {
+                    return Err(EngineError::InvalidAudioChange(
+                        "Playback volume must be between 0% and 100%".to_owned(),
+                    ));
+                }
+            }
+            Self::PlaybackMute { .. } => {}
+            Self::ChatMix { level } => {
+                if chat_mix_raw_to_step(level).is_err() {
+                    return Err(EngineError::InvalidAudioChange(format!(
+                        "Game and chat balance must be between {CHAT_MIX_MIN} and {CHAT_MIX_MAX}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
-    audio.playback_level = level;
+
+    pub fn matches(self, audio: &GenericAudioSettings) -> bool {
+        match self {
+            Self::PlaybackVolume { percent } => {
+                percent <= 100 && audio.playback_level == playback_volume_percent_to_raw(percent)
+            }
+            Self::PlaybackMute { muted } => audio.playback_unmuted != muted,
+            Self::ChatMix { level } => {
+                (CHAT_MIX_MIN..=CHAT_MIX_MAX).contains(&level) && audio.chat_mix_level == level
+            }
+        }
+    }
+
+    fn apply(self, audio: &mut GenericAudioSettings) -> Result<bool, EngineError> {
+        self.validate()?;
+        let changed = match self {
+            Self::PlaybackVolume { percent } => {
+                let raw = playback_volume_percent_to_raw(percent);
+                std::mem::replace(&mut audio.playback_level, raw) != raw
+            }
+            Self::PlaybackMute { muted } => {
+                std::mem::replace(&mut audio.playback_unmuted, !muted) == muted
+            }
+            Self::ChatMix { level } => {
+                std::mem::replace(&mut audio.chat_mix_level, level) != level
+            }
+        };
+        Ok(changed)
+    }
+}
+
+pub fn set_audio<T: HidTransport>(
+    dev: &mut T,
+    change: AudioChange,
+) -> Result<GenericAudioSettings, EngineError> {
+    set_audio_with_delay(dev, change, Duration::from_millis(30))
+}
+
+fn set_audio_with_delay<T: HidTransport>(
+    dev: &mut T,
+    change: AudioChange,
+    poll_delay: Duration,
+) -> Result<GenericAudioSettings, EngineError> {
+    change.validate()?;
+    if !query_rf_connected(dev)? {
+        return Err(EngineError::HeadsetUnavailable);
+    }
+    let mut audio = query_generic_audio(dev)?;
+    if !change.apply(&mut audio)? {
+        return Ok(audio);
+    }
     let cmd = build_set_generic_audio_settings(&audio);
     dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
     for _ in 0..8 {
-        thread::sleep(Duration::from_millis(30));
-        if query_generic_audio(dev)?.playback_level == level {
-            return Ok(());
+        if !poll_delay.is_zero() {
+            thread::sleep(poll_delay);
+        }
+        let readback = query_generic_audio(dev)?;
+        if change.matches(&readback) {
+            return Ok(readback);
         }
     }
     Err(EngineError::VerificationFailed(format!(
-        "Expected playback level {level} after the change"
+        "The headset did not confirm {change:?}"
     )))
 }
 
@@ -354,6 +429,15 @@ pub fn apply_preset(
     force_write: bool,
 ) -> Result<ApplyOutcome, EngineError> {
     let info = query_device_info(dev)?;
+    apply_preset_with_device_info(dev, cfg, force_write, info)
+}
+
+pub fn apply_preset_with_device_info(
+    dev: &mut HidDevice,
+    cfg: &Config,
+    force_write: bool,
+    info: DeviceInfo,
+) -> Result<ApplyOutcome, EngineError> {
     if info.mcu_fw < MIN_HW_EQ_MCU_FW {
         return Err(EngineError::UnsupportedFirmware {
             actual: info.mcu_fw,
@@ -494,5 +578,282 @@ mod tests {
         assert_eq!(frame[0], srgb_to_linear_led([239, 35, 60]));
         assert_eq!(frame[10], frame[0]);
         assert_eq!(frame[11], [0, 0, 0]);
+    }
+
+    struct FakeAudioTransport {
+        rf_connected: bool,
+        audio: GenericAudioSettings,
+        apply_writes: bool,
+        disconnect_on_write: bool,
+        disconnect_on_readback: bool,
+        writes: Vec<[u8; crate::protocol::REPORT_LEN]>,
+        queries: usize,
+        audio_notifications_discarded: usize,
+    }
+
+    impl FakeAudioTransport {
+        fn new(audio: GenericAudioSettings) -> Self {
+            Self {
+                rf_connected: true,
+                audio,
+                apply_writes: true,
+                disconnect_on_write: false,
+                disconnect_on_readback: false,
+                writes: Vec::new(),
+                queries: 0,
+                audio_notifications_discarded: 0,
+            }
+        }
+
+        fn encode_audio_reply(&self) -> [u8; crate::protocol::REPORT_LEN] {
+            let s = &self.audio;
+            let mut raw = [0u8; crate::protocol::REPORT_LEN];
+            raw[0] = RESP_GENERIC_AUDIO;
+            raw[1] = SUB_GENERIC_AUDIO_GET;
+            raw[2] = s.features_l;
+            raw[3] = s.features_h;
+            raw[4] = u8::from(s.microphone_muted);
+            raw[5] = s.microphone_level;
+            raw[6] = s.microphone_polar_pattern;
+            raw[7] = u8::from(s.global_filter_high_pass) | (u8::from(s.global_filter_low_pass) << 1);
+            raw[8] = u8::from(s.sidetone_enabled);
+            raw[9] = s.sidetone_level;
+            raw[10] = u8::from(s.balance_enabled);
+            raw[11] = s.balance_level;
+            raw[12] = s.chat_mix_level;
+            raw[13] = u8::from(s.playback_unmuted);
+            raw[14] = s.playback_level;
+            raw[15] = s.playback_eq_index;
+            raw[16] = s.microphone_eq_index;
+            raw[17] = s.playback_eq_step;
+            raw[18] = s.microphone_eq_step;
+            raw[23] = s.playback_total_onboard_eq;
+            raw[24] = s.microphone_total_onboard_eq;
+            raw[25] = s.playback_total_bands;
+            raw[26] = s.microphone_total_bands;
+            raw[27] = u8::from(s.reverse_mute_lighting);
+            raw
+        }
+    }
+
+    impl HidTransport for FakeAudioTransport {
+        fn transact(
+            &mut self,
+            _request: &[u8; crate::protocol::REPORT_LEN],
+            expected_report: u8,
+            expected_sub: u8,
+            _timeout_ms: u32,
+        ) -> Result<[u8; crate::protocol::REPORT_LEN], HidError> {
+            self.queries += 1;
+            if self.disconnect_on_readback && !self.writes.is_empty() {
+                return Err(HidError::Disconnected);
+            }
+            match (expected_report, expected_sub) {
+                (RESP_RF_CONNECTION, SUB_RF_CONNECTION_GET) => {
+                    let mut raw = [0u8; crate::protocol::REPORT_LEN];
+                    raw[0] = RESP_RF_CONNECTION;
+                    raw[1] = SUB_RF_CONNECTION_GET;
+                    raw[2] = u8::from(self.rf_connected);
+                    Ok(raw)
+                }
+                (RESP_GENERIC_AUDIO, SUB_GENERIC_AUDIO_GET) => Ok(self.encode_audio_reply()),
+                _ => Err(HidError::Timeout { op: "unexpected" }),
+            }
+        }
+
+        fn write_and_wait_ack(
+            &mut self,
+            request: &[u8; crate::protocol::REPORT_LEN],
+            _timeout_ms: u32,
+        ) -> Result<(), HidError> {
+            self.writes.push(*request);
+            if self.disconnect_on_write {
+                return Err(HidError::Disconnected);
+            }
+            if self.apply_writes
+                && request[0] == crate::protocol::CMD_GENERIC_AUDIO
+                && request[1] == crate::protocol::SUB_GENERIC_AUDIO_SET
+            {
+                self.audio.microphone_muted = request[2] != 0;
+                self.audio.microphone_level = request[3];
+                self.audio.microphone_polar_pattern = request[4];
+                self.audio.global_filter_high_pass = (request[5] & 0x01) != 0;
+                self.audio.global_filter_low_pass = (request[5] & 0x02) != 0;
+                self.audio.sidetone_enabled = request[6] != 0;
+                self.audio.sidetone_level = request[7];
+                self.audio.balance_enabled = request[8] != 0;
+                self.audio.balance_level = request[9];
+                self.audio.chat_mix_level = request[10];
+                self.audio.playback_unmuted = request[11] != 0;
+                self.audio.playback_level = request[12];
+                self.audio.playback_eq_index = request[13];
+                self.audio.microphone_eq_index = request[14];
+                self.audio.reverse_mute_lighting = request[15] != 0;
+            }
+            Ok(())
+        }
+
+        fn take_battery_notification(&mut self) -> Option<BatteryInfo> {
+            None
+        }
+
+        fn discard_audio_notifications(&mut self) {
+            self.audio_notifications_discarded += 1;
+        }
+    }
+
+    fn non_default_audio_with_muted_mic() -> GenericAudioSettings {
+        GenericAudioSettings {
+            features_l: 0x5A,
+            features_h: 0x01,
+            microphone_muted: true,
+            microphone_level: 14,
+            microphone_polar_pattern: 2,
+            global_filter_high_pass: true,
+            global_filter_low_pass: true,
+            sidetone_enabled: true,
+            sidetone_level: 11,
+            balance_enabled: true,
+            balance_level: 55,
+            chat_mix_level: 128,
+            playback_unmuted: true,
+            playback_level: 16,
+            playback_eq_index: 2,
+            microphone_eq_index: 1,
+            playback_eq_step: 1,
+            microphone_eq_step: 1,
+            playback_total_onboard_eq: 3,
+            microphone_total_onboard_eq: 0,
+            playback_total_bands: 10,
+            microphone_total_bands: 0,
+            reverse_mute_lighting: true,
+        }
+    }
+
+    #[test]
+    fn set_audio_changes_only_target_field_and_preserves_non_default_fixture() {
+        let initial = non_default_audio_with_muted_mic();
+        let baseline_set = build_set_generic_audio_settings(&initial);
+        let mut dev = FakeAudioTransport::new(initial.clone());
+
+        // 1. Change Game/Chat mix independently: ONLY byte 10 changes.
+        let after_mix =
+            set_audio_with_delay(&mut dev, AudioChange::ChatMix { level: 125 }, Duration::ZERO)
+                .unwrap();
+        assert_eq!(dev.writes.len(), 1);
+        let mix_cmd = dev.writes[0];
+        for i in 0..crate::protocol::REPORT_LEN {
+            if i == 10 {
+                assert_eq!(mix_cmd[i], 125);
+            } else {
+                assert_eq!(mix_cmd[i], baseline_set[i], "unexpected byte change at offset {i}");
+            }
+        }
+        assert!(after_mix.microphone_muted);
+        assert_eq!(after_mix.chat_mix_level, 125);
+        assert!(after_mix.playback_unmuted);
+        assert_eq!(after_mix.playback_eq_index, 2);
+
+        // 2. Redundant identical write is skipped completely.
+        let same =
+            set_audio_with_delay(&mut dev, AudioChange::ChatMix { level: 125 }, Duration::ZERO)
+                .unwrap();
+        assert_eq!(dev.writes.len(), 1);
+        assert_eq!(same.chat_mix_level, 125);
+
+        // 3. Mute playback independently: ONLY byte 11 flips 1 -> 0 (opposite polarity).
+        let after_mute =
+            set_audio_with_delay(&mut dev, AudioChange::PlaybackMute { muted: true }, Duration::ZERO)
+                .unwrap();
+        assert_eq!(dev.writes.len(), 2);
+        let mute_cmd = dev.writes[1];
+        for i in 0..crate::protocol::REPORT_LEN {
+            if i == 11 {
+                assert_eq!(mute_cmd[i], 0);
+            } else {
+                assert_eq!(mute_cmd[i], mix_cmd[i], "unexpected byte change at offset {i}");
+            }
+        }
+        assert!(!after_mute.playback_unmuted);
+        assert!(after_mute.microphone_muted);
+        assert_eq!(after_mute.chat_mix_level, 125);
+        assert_eq!(after_mute.sidetone_level, 11);
+        assert_eq!(after_mute.playback_level, 16);
+
+        // 4. Unmute playback: ONLY byte 11 flips 0 -> 1.
+        let after_unmute = set_audio_with_delay(
+            &mut dev,
+            AudioChange::PlaybackMute { muted: false },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(dev.writes.len(), 3);
+        assert_eq!(dev.writes[2][11], 1);
+        assert!(after_unmute.playback_unmuted);
+        assert!(after_unmute.microphone_muted);
+    }
+
+    #[test]
+    fn set_audio_rejects_invalid_bounds_before_touching_transport() {
+        let mut dev = FakeAudioTransport::new(non_default_audio_with_muted_mic());
+        for bad in [
+            AudioChange::ChatMix { level: 122 },
+            AudioChange::ChatMix { level: 134 },
+            AudioChange::PlaybackVolume { percent: 101 },
+        ] {
+            let err = set_audio_with_delay(&mut dev, bad, Duration::ZERO).unwrap_err();
+            assert!(matches!(err, EngineError::InvalidAudioChange(_)));
+        }
+        assert_eq!(dev.queries, 0);
+        assert!(dev.writes.is_empty());
+    }
+
+    #[test]
+    fn set_audio_reports_readback_mismatch_headset_unavailable_and_disconnect() {
+        // Readback mismatch: device ignores write and keeps old value.
+        let mut stuck = FakeAudioTransport::new(non_default_audio_with_muted_mic());
+        stuck.apply_writes = false;
+        let err = set_audio_with_delay(
+            &mut stuck,
+            AudioChange::ChatMix { level: 131 },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::VerificationFailed(_)));
+        assert_eq!(stuck.writes.len(), 1);
+
+        // Headset sleeping / RF disconnected: never writes.
+        let mut sleeping = FakeAudioTransport::new(non_default_audio_with_muted_mic());
+        sleeping.rf_connected = false;
+        let err = set_audio_with_delay(
+            &mut sleeping,
+            AudioChange::PlaybackMute { muted: true },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::HeadsetUnavailable));
+        assert!(sleeping.writes.is_empty());
+
+        // Disconnect during pending write.
+        let mut drop_write = FakeAudioTransport::new(non_default_audio_with_muted_mic());
+        drop_write.disconnect_on_write = true;
+        let err = set_audio_with_delay(
+            &mut drop_write,
+            AudioChange::ChatMix { level: 124 },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Hid(HidError::Disconnected)));
+
+        // Disconnect during readback confirmation.
+        let mut drop_read = FakeAudioTransport::new(non_default_audio_with_muted_mic());
+        drop_read.disconnect_on_readback = true;
+        let err = set_audio_with_delay(
+            &mut drop_read,
+            AudioChange::PlaybackMute { muted: true },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Hid(HidError::Disconnected)));
     }
 }

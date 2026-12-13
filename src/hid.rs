@@ -5,7 +5,7 @@
 
 use crate::log_warn;
 use crate::protocol::{
-    ALPHA2_BASE_PID, HYPERX_VID, Notification, REPORT_ACK, REPORT_LEN, REPORT_NOTIFICATION,
+    ALPHA2_BASE_PID, BatteryInfo, HYPERX_VID, Notification, REPORT_ACK, REPORT_LEN, REPORT_NOTIFICATION,
     UNIVERSAL_USAGE, UNIVERSAL_USAGE_PAGE, parse_notification,
 };
 use std::collections::VecDeque;
@@ -38,12 +38,21 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::GUID;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum HidError {
     NotFound,
     Io { op: &'static str, code: u32 },
     Timeout { op: &'static str },
+    /// Transport wrote the query and read packets back, but none matched the expected reply.
+    NoMatchingReply { op: &'static str },
     Disconnected,
+}
+
+impl HidError {
+    /// True when the query got no matching reply (either silence or only unrelated packets).
+    pub fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Timeout { .. } | Self::NoMatchingReply { .. })
+    }
 }
 
 impl fmt::Display for HidError {
@@ -52,9 +61,35 @@ impl fmt::Display for HidError {
             Self::NotFound => write!(f, "HyperX Cloud Alpha 2 Wireless base station not found"),
             Self::Io { op, code } => write!(f, "HID {op} failed (Win32 error {code})"),
             Self::Timeout { op } => write!(f, "no reply to the {op} query"),
+            Self::NoMatchingReply { op } => write!(
+                f,
+                "no matching reply to the {op} query; restart or replug the base station"
+            ),
             Self::Disconnected => write!(f, "HID device disconnected"),
         }
     }
+}
+
+/// Transport contract used by the engine, allowing unit tests to drive real protocol codecs
+/// without opening a physical HID device.
+pub trait HidTransport {
+    fn transact(
+        &mut self,
+        request: &[u8; REPORT_LEN],
+        expected_report: u8,
+        expected_sub: u8,
+        timeout_ms: u32,
+    ) -> Result<[u8; REPORT_LEN], HidError>;
+
+    fn write_and_wait_ack(
+        &mut self,
+        request: &[u8; REPORT_LEN],
+        timeout_ms: u32,
+    ) -> Result<(), HidError>;
+
+    fn take_battery_notification(&mut self) -> Option<BatteryInfo>;
+
+    fn discard_audio_notifications(&mut self);
 }
 
 impl std::error::Error for HidError {}
@@ -189,25 +224,13 @@ impl HidDevice {
         &self.path
     }
 
-    pub fn pop_notification(&mut self) -> Option<Notification> {
-        self.pending_notifications.pop_front()
+    pub fn take_battery_notification(&mut self) -> Option<BatteryInfo> {
+        take_battery_notification_from(&mut self.pending_notifications)
     }
 
-    /// Discard replies still queued on this handle, keeping notifications. Windows delivers every
-    /// input report to every open handle, so another process's query can leave an old reply here
-    /// that the next `transact` would mistake for its own.
-    pub fn drain_input(&mut self) -> Result<(), HidError> {
-        loop {
-            match self.read_report(1) {
-                Ok(pkt) => {
-                    if let Some(notif) = parse_notification(&pkt) {
-                        self.pending_notifications.push_back(notif);
-                    }
-                }
-                Err(HidError::Timeout { .. }) => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
+    /// The latest generic audio read supersedes audio notifications received before it.
+    pub fn discard_audio_notifications(&mut self) {
+        discard_audio_notifications_from(&mut self.pending_notifications);
     }
 
     /// Write a 64-byte Universal command payload (automatically prepending report ID 0x00
@@ -334,47 +357,17 @@ impl HidDevice {
         expected_sub: u8,
         timeout_ms: u32,
     ) -> Result<[u8; REPORT_LEN], HidError> {
-        self.drain_input()?;
-        self.write_report(request, timeout_ms)?;
-
-        let op = query_name(expected_report);
-        let mut other: Vec<[u8; 2]> = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        loop {
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
-            let pkt = match self.read_report(remaining_ms.max(1)) {
-                Ok(pkt) => pkt,
-                Err(HidError::Timeout { .. }) => {
-                    // Says what the station did send instead, for the next "not responding" report.
-                    let seen: Vec<String> =
-                        other.iter().map(|h| format!("{:02X} {:02X}", h[0], h[1])).collect();
-                    log_warn!(
-                        "No reply to the {op} query within {timeout_ms} ms; other packets: [{}]",
-                        seen.join(", ")
-                    );
-                    return Err(HidError::Timeout { op });
-                }
-                Err(e) => return Err(e),
-            };
-
-            if pkt[0] == expected_report && pkt[1] == expected_sub {
-                return Ok(pkt);
-            }
-            if pkt[0] == REPORT_NOTIFICATION
-                && let Some(notif) = parse_notification(&pkt)
-            {
-                self.pending_notifications.push_back(notif);
-            }
-            if other.len() < 8 {
-                other.push([pkt[0], pkt[1]]);
-            }
-            if Instant::now() >= deadline {
-                return Err(HidError::Timeout { op });
-            }
-        }
+        let mut pending = std::mem::take(&mut self.pending_notifications);
+        let res = transact_with(
+            &mut pending,
+            self,
+            request,
+            expected_report,
+            expected_sub,
+            timeout_ms,
+        );
+        self.pending_notifications = pending;
+        res
     }
 
     /// Send a write command and wait for the device's `0xFF` ACK (or brief timeout fallback).
@@ -383,27 +376,10 @@ impl HidDevice {
         request: &[u8; REPORT_LEN],
         timeout_ms: u32,
     ) -> Result<(), HidError> {
-        self.drain_input()?;
-        self.write_report(request, timeout_ms)?;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        while Instant::now() < deadline {
-            let rem = deadline
-                .duration_since(Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
-            match self.read_report(rem.max(1)) {
-                Ok(pkt) if pkt[0] == REPORT_ACK => return Ok(()),
-                Ok(pkt) if pkt[0] == REPORT_NOTIFICATION => {
-                    if let Some(notif) = parse_notification(&pkt) {
-                        self.pending_notifications.push_back(notif);
-                    }
-                }
-                Ok(_) => return Ok(()),
-                Err(HidError::Timeout { .. }) => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        let mut pending = std::mem::take(&mut self.pending_notifications);
+        let res = write_and_wait_ack_with(&mut pending, self, request, timeout_ms);
+        self.pending_notifications = pending;
+        res
     }
 
     /// Zero-CPU overlapped wait for either an incoming HID notification or an external Win32 wake event.
@@ -501,6 +477,174 @@ impl HidDevice {
 
         Ok(parse_notification(&out).map(WaitEvent::Notification))
     }
+}
+
+impl HidTransport for HidDevice {
+    fn transact(
+        &mut self,
+        request: &[u8; REPORT_LEN],
+        expected_report: u8,
+        expected_sub: u8,
+        timeout_ms: u32,
+    ) -> Result<[u8; REPORT_LEN], HidError> {
+        HidDevice::transact(self, request, expected_report, expected_sub, timeout_ms)
+    }
+
+    fn write_and_wait_ack(
+        &mut self,
+        request: &[u8; REPORT_LEN],
+        timeout_ms: u32,
+    ) -> Result<(), HidError> {
+        HidDevice::write_and_wait_ack(self, request, timeout_ms)
+    }
+
+    fn take_battery_notification(&mut self) -> Option<BatteryInfo> {
+        HidDevice::take_battery_notification(self)
+    }
+
+    fn discard_audio_notifications(&mut self) {
+        HidDevice::discard_audio_notifications(self)
+    }
+}
+
+fn take_battery_notification_from(pending: &mut VecDeque<Notification>) -> Option<BatteryInfo> {
+    let mut battery = None;
+    pending.retain(|notification| {
+        if let Notification::BatteryChanged(value) = notification {
+            battery = Some(*value);
+            false
+        } else {
+            true
+        }
+    });
+    battery
+}
+
+fn discard_audio_notifications_from(pending: &mut VecDeque<Notification>) {
+    pending.retain(|notification| {
+        !matches!(
+            notification,
+            Notification::PlaybackLevelChanged { .. }
+                | Notification::PlaybackMuteChanged { .. }
+                | Notification::ChatMixChanged { .. }
+        )
+    });
+}
+
+trait ReportIo {
+    fn write_report_raw(&mut self, payload: &[u8; REPORT_LEN], timeout_ms: u32) -> Result<(), HidError>;
+    fn read_report_raw(&mut self, timeout_ms: u32) -> Result<[u8; REPORT_LEN], HidError>;
+}
+
+impl ReportIo for HidDevice {
+    fn write_report_raw(&mut self, payload: &[u8; REPORT_LEN], timeout_ms: u32) -> Result<(), HidError> {
+        self.write_report(payload, timeout_ms)
+    }
+
+    fn read_report_raw(&mut self, timeout_ms: u32) -> Result<[u8; REPORT_LEN], HidError> {
+        self.read_report(timeout_ms)
+    }
+}
+
+fn drain_input_with<I: ReportIo>(
+    pending: &mut VecDeque<Notification>,
+    io: &mut I,
+) -> Result<(), HidError> {
+    loop {
+        match io.read_report_raw(1) {
+            Ok(pkt) => {
+                if let Some(notif) = parse_notification(&pkt) {
+                    pending.push_back(notif);
+                }
+            }
+            Err(HidError::Timeout { .. }) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn transact_with<I: ReportIo>(
+    pending: &mut VecDeque<Notification>,
+    io: &mut I,
+    request: &[u8; REPORT_LEN],
+    expected_report: u8,
+    expected_sub: u8,
+    timeout_ms: u32,
+) -> Result<[u8; REPORT_LEN], HidError> {
+    drain_input_with(pending, io)?;
+    io.write_report_raw(request, timeout_ms)?;
+
+    let op = query_name(expected_report);
+    let mut other: Vec<[u8; 2]> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let finish_timeout = |other: &[[u8; 2]]| {
+        // Says what the station did send instead, for the next "not responding" report.
+        let seen: Vec<String> = other.iter().map(|h| format!("{:02X} {:02X}", h[0], h[1])).collect();
+        log_warn!(
+            "No reply to the {op} query within {timeout_ms} ms; other packets: [{}]",
+            seen.join(", ")
+        );
+        if other.is_empty() {
+            HidError::Timeout { op }
+        } else {
+            HidError::NoMatchingReply { op }
+        }
+    };
+    loop {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        let pkt = match io.read_report_raw(remaining_ms.max(1)) {
+            Ok(pkt) => pkt,
+            Err(HidError::Timeout { .. }) => return Err(finish_timeout(&other)),
+            Err(e) => return Err(e),
+        };
+
+        if pkt[0] == expected_report && pkt[1] == expected_sub {
+            return Ok(pkt);
+        }
+        if pkt[0] == REPORT_NOTIFICATION
+            && let Some(notif) = parse_notification(&pkt)
+        {
+            pending.push_back(notif);
+        }
+        if other.len() < 8 {
+            other.push([pkt[0], pkt[1]]);
+        }
+        if Instant::now() >= deadline {
+            return Err(finish_timeout(&other));
+        }
+    }
+}
+
+fn write_and_wait_ack_with<I: ReportIo>(
+    pending: &mut VecDeque<Notification>,
+    io: &mut I,
+    request: &[u8; REPORT_LEN],
+    timeout_ms: u32,
+) -> Result<(), HidError> {
+    drain_input_with(pending, io)?;
+    io.write_report_raw(request, timeout_ms)?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while Instant::now() < deadline {
+        let rem = deadline
+            .duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        match io.read_report_raw(rem.max(1)) {
+            Ok(pkt) if pkt[0] == REPORT_ACK => return Ok(()),
+            Ok(pkt) if pkt[0] == REPORT_NOTIFICATION => {
+                if let Some(notif) = parse_notification(&pkt) {
+                    pending.push_back(notif);
+                }
+            }
+            Ok(_) => return Ok(()),
+            Err(HidError::Timeout { .. }) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Readable name of the query whose reply has this report ID, for logs and errors.
@@ -610,5 +754,186 @@ fn classify_io_err(op: &'static str, code: u32) -> HidError {
         HidError::Disconnected
     } else {
         HidError::Io { op, code }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        RESP_DEVICE_INFO, RESP_GENERIC_AUDIO, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET,
+        build_get_device_info, build_get_generic_audio_settings,
+    };
+
+    struct FakeReportIo {
+        drain_reads: VecDeque<Result<[u8; REPORT_LEN], HidError>>,
+        after_write_reads: VecDeque<Result<[u8; REPORT_LEN], HidError>>,
+        wrote: Vec<[u8; REPORT_LEN]>,
+        written_yet: bool,
+    }
+
+    impl FakeReportIo {
+        fn new(
+            drain_reads: Vec<Result<[u8; REPORT_LEN], HidError>>,
+            after_write_reads: Vec<Result<[u8; REPORT_LEN], HidError>>,
+        ) -> Self {
+            Self {
+                drain_reads: drain_reads.into(),
+                after_write_reads: after_write_reads.into(),
+                wrote: Vec::new(),
+                written_yet: false,
+            }
+        }
+    }
+
+    impl ReportIo for FakeReportIo {
+        fn write_report_raw(
+            &mut self,
+            payload: &[u8; REPORT_LEN],
+            _timeout_ms: u32,
+        ) -> Result<(), HidError> {
+            self.wrote.push(*payload);
+            self.written_yet = true;
+            Ok(())
+        }
+
+        fn read_report_raw(&mut self, _timeout_ms: u32) -> Result<[u8; REPORT_LEN], HidError> {
+            let queue = if self.written_yet {
+                &mut self.after_write_reads
+            } else {
+                &mut self.drain_reads
+            };
+            queue
+                .pop_front()
+                .unwrap_or(Err(HidError::Timeout { op: "ReadFile" }))
+        }
+    }
+
+    fn pkt(bytes: &[u8]) -> [u8; REPORT_LEN] {
+        let mut out = [0u8; REPORT_LEN];
+        out[..bytes.len()].copy_from_slice(bytes);
+        out
+    }
+
+    #[test]
+    fn transact_buffers_unrelated_notifications_while_draining_and_waiting() {
+        let mut pending = VecDeque::new();
+        let stale_reply = pkt(&[RESP_DEVICE_INFO, SUB_DEVICE_INFO_GET, 0xAA]);
+        let drained_mix = pkt(&[REPORT_NOTIFICATION, 0x17, 125, 0]);
+        let during_query_mute = pkt(&[REPORT_NOTIFICATION, 0x18, 0, 0]);
+        let during_query_battery = pkt(&[REPORT_NOTIFICATION, 0x13, 1, 72]);
+        let expected_reply = pkt(&[RESP_GENERIC_AUDIO, SUB_GENERIC_AUDIO_GET, 0x5A]);
+
+        let mut io = FakeReportIo::new(
+            vec![Ok(stale_reply), Ok(drained_mix)],
+            vec![
+                Ok(pkt(&[REPORT_ACK, 0x01])),
+                Ok(during_query_mute),
+                Ok(during_query_battery),
+                Ok(expected_reply),
+            ],
+        );
+
+        let reply = transact_with(
+            &mut pending,
+            &mut io,
+            &build_get_generic_audio_settings(),
+            RESP_GENERIC_AUDIO,
+            SUB_GENERIC_AUDIO_GET,
+            200,
+        )
+        .unwrap();
+
+        assert_eq!(reply, expected_reply);
+        assert_eq!(io.wrote.len(), 1);
+        assert_eq!(
+            pending.into_iter().collect::<Vec<_>>(),
+            vec![
+                Notification::ChatMixChanged { level: 125 },
+                Notification::PlaybackMuteChanged { unmuted: false },
+                Notification::BatteryChanged(BatteryInfo {
+                    charging: true,
+                    percent: 72,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn battery_and_audio_notification_filters_preserve_unrelated_events() {
+        let mut pending = VecDeque::from(vec![
+            Notification::ChatMixChanged { level: 126 },
+            Notification::BatteryChanged(BatteryInfo {
+                charging: false,
+                percent: 55,
+            }),
+            Notification::RfConnectionChanged { connected: true },
+            Notification::PlaybackMuteChanged { unmuted: false },
+            Notification::PlaybackLevelChanged { level: 60 },
+            Notification::PlaybackEqChanged { eq_index: 2 },
+        ]);
+
+        let battery = take_battery_notification_from(&mut pending);
+        assert_eq!(
+            battery,
+            Some(BatteryInfo {
+                charging: false,
+                percent: 55,
+            })
+        );
+        // Taking battery must not drop chat mix, mute, volume, RF or EQ events.
+        assert_eq!(pending.len(), 5);
+
+        discard_audio_notifications_from(&mut pending);
+        assert_eq!(
+            pending.into_iter().collect::<Vec<_>>(),
+            vec![
+                Notification::RfConnectionChanged { connected: true },
+                Notification::PlaybackEqChanged { eq_index: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn transact_with_repeated_ack_only_packets_reports_no_matching_reply() {
+        let mut pending = VecDeque::new();
+        let ack = pkt(&[REPORT_ACK, 0x01]);
+        let mut io = FakeReportIo::new(vec![], vec![Ok(ack), Ok(ack), Ok(ack)]);
+
+        let err = transact_with(
+            &mut pending,
+            &mut io,
+            &build_get_device_info(),
+            RESP_DEVICE_INFO,
+            SUB_DEVICE_INFO_GET,
+            200,
+        )
+        .unwrap_err();
+
+        assert_eq!(err, HidError::NoMatchingReply { op: "device info" });
+        assert!(err.is_unanswered());
+        let text = err.to_string();
+        assert!(text.contains("no matching reply"));
+        assert!(text.contains("restart or replug"));
+        assert!(!text.contains("FF 01"));
+    }
+
+    #[test]
+    fn transact_with_silence_returns_timeout() {
+        let mut pending = VecDeque::new();
+        let mut io = FakeReportIo::new(vec![], vec![]);
+
+        let err = transact_with(
+            &mut pending,
+            &mut io,
+            &build_get_device_info(),
+            RESP_DEVICE_INFO,
+            SUB_DEVICE_INFO_GET,
+            200,
+        )
+        .unwrap_err();
+
+        assert_eq!(err, HidError::Timeout { op: "device info" });
+        assert!(err.is_unanswered());
     }
 }

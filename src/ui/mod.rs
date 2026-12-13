@@ -18,7 +18,9 @@ mod theme;
 mod widgets;
 
 use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
+use crate::engine::AudioChange;
 use crate::ipc::{ConnectionState, DaemonState, IpcRequest, IpcResponse, send_request};
+use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN};
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
 use lighting::Zone;
@@ -32,7 +34,7 @@ use eframe::egui::{
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The tray daemon finds the open window by this exact title.
 const WINDOW_TITLE: &str = "HyperX EQ — Cloud Alpha 2 Wireless";
@@ -59,7 +61,7 @@ const PAGES: [Page; 3] = [Page::Equalizer, Page::Lights, Page::Headset];
 enum WorkerCommand {
     PollState,
     ApplyConfig(Config),
-    SetGain(u8),
+    SetAudio(AudioChange),
     SetStartup(bool),
     ImportNgenuity(String),
     RestartStation,
@@ -67,9 +69,27 @@ enum WorkerCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioField {
+    Volume,
+    Mute,
+    ChatMix,
+}
+
+impl AudioField {
+    fn of(change: AudioChange) -> Self {
+        match change {
+            AudioChange::PlaybackVolume { .. } => Self::Volume,
+            AudioChange::PlaybackMute { .. } => Self::Mute,
+            AudioChange::ChatMix { .. } => Self::ChatMix,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Poll,
     Apply,
+    Audio(AudioField),
     Import,
     Other,
 }
@@ -152,14 +172,22 @@ struct StudioApp {
     confirm_since: Option<f64>,
     saved_at: Option<f64>,
     last_local_edit: f64,
-    /// Gain lives in the headset, not in the config, so it syncs separately.
+    /// Gain, mute and chat mix live in the headset, not in config, so they sync via `SetAudio`.
     gain_dirty_since: Option<f64>,
     last_gain_edit: f64,
+    gain_in_flight: usize,
+    mix_dirty_since: Option<f64>,
+    last_mix_edit: f64,
+    mix_in_flight: usize,
+    last_mute_edit: f64,
+    mute_in_flight: usize,
     poll_in_flight: bool,
     last_poll: f64,
     service_down: bool,
     offline_since: Option<f64>,
     notice: (&'static str, &'static str),
+    #[cfg(test)]
+    now_unix_override: Option<u64>,
 
     // Editing
     eq_history: History<EqSnapshot>,
@@ -169,10 +197,13 @@ struct StudioApp {
     gesture: u64,
     grab_offset: f32,
     wheel_travel: f32,
+    mix_grab_offset: f32,
+    mix_wheel_travel: f32,
     new_preset: Option<String>,
     focus_new_preset: bool,
     import_name: String,
     restarting_station: bool,
+    editing_mix_focus: bool,
     zone: Zone,
 
     toast: Option<Toast>,
@@ -229,6 +260,8 @@ fn initial_state() -> DaemonState {
         config: Config::load_or_create().unwrap_or_default(),
         syncing: false,
         last_message: String::new(),
+        last_sync_unix_seconds: None,
+        station_reads: 0,
     }
 }
 
@@ -263,11 +296,19 @@ impl StudioApp {
             last_local_edit: f64::NEG_INFINITY,
             gain_dirty_since: None,
             last_gain_edit: f64::NEG_INFINITY,
+            gain_in_flight: 0,
+            mix_dirty_since: None,
+            last_mix_edit: f64::NEG_INFINITY,
+            mix_in_flight: 0,
+            last_mute_edit: f64::NEG_INFINITY,
+            mute_in_flight: 0,
             poll_in_flight: false,
             last_poll: f64::NEG_INFINITY,
             service_down: false,
             offline_since: None,
             notice: ("", ""),
+            #[cfg(test)]
+            now_unix_override: None,
             eq_history: History::default(),
             light_history: History::default(),
             pending_step: None,
@@ -275,10 +316,13 @@ impl StudioApp {
             gesture: 0,
             grab_offset: 0.0,
             wheel_travel: 0.0,
+            mix_grab_offset: 0.0,
+            mix_wheel_travel: 0.0,
             new_preset: None,
             focus_new_preset: false,
             import_name: String::new(),
             restarting_station: false,
+            editing_mix_focus: false,
             zone: Zone::Knob,
             toast: None,
         }
@@ -316,11 +360,92 @@ impl StudioApp {
     }
 
     fn connected(&self) -> bool {
-        !self.service_down
-            && matches!(
-                self.state.connection,
-                ConnectionState::Active | ConnectionState::Bypassed
-            )
+        !self.service_down && self.state.connection.audio_is_live()
+    }
+
+    fn has_synced(&self) -> bool {
+        self.state.last_sync_unix_seconds.is_some()
+    }
+
+    fn now_unix(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(t) = self.now_unix_override {
+            return t;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    pub(super) fn freshness_label(&self) -> String {
+        match self.state.last_sync_unix_seconds {
+            Some(ts) => {
+                let age = format_sync_age(ts, self.now_unix());
+                if self.connected() {
+                    format!("Live · synced {age}")
+                } else {
+                    format!("Cached · last synced {age}")
+                }
+            }
+            None => {
+                if self.connected() {
+                    "Live".to_owned()
+                } else {
+                    "Not synced yet".to_owned()
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_chat_mix_immediate(&mut self, level: u8) {
+        if !self.connected() || !(CHAT_MIX_MIN..=CHAT_MIX_MAX).contains(&level) {
+            return;
+        }
+        if self.state.chat_mix_level == Some(level) && self.mix_dirty_since.is_none() {
+            return;
+        }
+        self.state.chat_mix_level = Some(level);
+        self.mix_dirty_since = None;
+        self.last_mix_edit = self.now;
+        self.mix_in_flight += 1;
+        self.send(WorkerCommand::SetAudio(AudioChange::ChatMix { level }));
+    }
+
+    pub(super) fn set_playback_muted(&mut self, muted: bool) {
+        if !self.connected() {
+            return;
+        }
+        if self.state.playback_muted == Some(muted) && self.mute_in_flight == 0 {
+            return;
+        }
+        self.state.playback_muted = Some(muted);
+        self.last_mute_edit = self.now;
+        self.mute_in_flight += 1;
+        self.send(WorkerCommand::SetAudio(AudioChange::PlaybackMute { muted }));
+    }
+
+    fn clear_audio_field_guard(&mut self, field: AudioField) {
+        match field {
+            AudioField::Volume => {
+                self.gain_dirty_since = None;
+                self.last_gain_edit = f64::NEG_INFINITY;
+            }
+            AudioField::Mute => {
+                self.last_mute_edit = f64::NEG_INFINITY;
+            }
+            AudioField::ChatMix => {
+                self.mix_dirty_since = None;
+                self.last_mix_edit = f64::NEG_INFINITY;
+            }
+        }
+    }
+
+    fn cancel_pending_live_audio(&mut self) {
+        self.gain_dirty_since = None;
+        self.last_gain_edit = f64::NEG_INFINITY;
+        self.mix_dirty_since = None;
+        self.last_mix_edit = f64::NEG_INFINITY;
+        self.last_mute_edit = f64::NEG_INFINITY;
     }
 
     fn flush(&mut self) {
@@ -358,6 +483,15 @@ impl StudioApp {
                 Some(Origin::Apply) => {
                     self.pending_applies = self.pending_applies.saturating_sub(1);
                 }
+                Some(Origin::Audio(AudioField::Volume)) => {
+                    self.gain_in_flight = self.gain_in_flight.saturating_sub(1);
+                }
+                Some(Origin::Audio(AudioField::Mute)) => {
+                    self.mute_in_flight = self.mute_in_flight.saturating_sub(1);
+                }
+                Some(Origin::Audio(AudioField::ChatMix)) => {
+                    self.mix_in_flight = self.mix_in_flight.saturating_sub(1);
+                }
                 Some(Origin::Poll) => self.poll_in_flight = false,
                 _ => {}
             }
@@ -371,8 +505,16 @@ impl StudioApp {
                         Err(text) => self.push_toast(text, true, false),
                     }
                 }
-                WorkerEvent::Rejected(text, _) => {
+                WorkerEvent::Rejected(text, origin) => {
                     self.confirm_since = None;
+                    if let Origin::Audio(field) = origin {
+                        self.clear_audio_field_guard(field);
+                        if !self.poll_in_flight {
+                            self.poll_in_flight = true;
+                            self.last_poll = self.now;
+                            self.send(WorkerCommand::PollState);
+                        }
+                    }
                     self.push_toast(text, true, false);
                 }
                 WorkerEvent::Unreachable(origin) => {
@@ -380,6 +522,14 @@ impl StudioApp {
                     self.confirm_since = None;
                     match origin {
                         Origin::Apply => self.unsent = true,
+                        Origin::Audio(field) => {
+                            self.clear_audio_field_guard(field);
+                            self.push_toast(
+                                "The background service is not responding".to_owned(),
+                                true,
+                                false,
+                            );
+                        }
                         Origin::Import | Origin::Other => self.push_toast(
                             "The background service is not responding".to_owned(),
                             true,
@@ -407,11 +557,41 @@ impl StudioApp {
         } else if local_edit_pending {
             std::mem::swap(&mut new.config, &mut self.state.config);
         }
-        // Same for the gain, unless the headset went away and has no level to show.
-        if new.playback_volume.is_some()
-            && (self.gain_dirty_since.is_some() || self.now - self.last_gain_edit < LOCAL_EDIT_GRACE)
-        {
-            new.playback_volume = self.state.playback_volume;
+        if !new.connection.audio_is_live() {
+            // Never replay pending live audio edits or mask stale state after sleep/disconnect.
+            self.cancel_pending_live_audio();
+        } else {
+            if let Origin::Audio(field) = origin {
+                match field {
+                    AudioField::Volume if self.gain_in_flight == 0 && self.gain_dirty_since.is_none() => {
+                        self.last_gain_edit = f64::NEG_INFINITY;
+                    }
+                    AudioField::Mute if self.mute_in_flight == 0 => {
+                        self.last_mute_edit = f64::NEG_INFINITY;
+                    }
+                    AudioField::ChatMix if self.mix_in_flight == 0 && self.mix_dirty_since.is_none() => {
+                        self.last_mix_edit = f64::NEG_INFINITY;
+                    }
+                    _ => {}
+                }
+            }
+            if new.playback_volume.is_some()
+                && (self.gain_dirty_since.is_some()
+                    || self.now - self.last_gain_edit < LOCAL_EDIT_GRACE)
+            {
+                new.playback_volume = self.state.playback_volume;
+            }
+            if new.chat_mix_level.is_some()
+                && (self.mix_dirty_since.is_some()
+                    || self.now - self.last_mix_edit < LOCAL_EDIT_GRACE)
+            {
+                new.chat_mix_level = self.state.chat_mix_level;
+            }
+            if new.playback_muted.is_some()
+                && self.now - self.last_mute_edit < LOCAL_EDIT_GRACE
+            {
+                new.playback_muted = self.state.playback_muted;
+            }
         }
         self.state = new;
 
@@ -460,13 +640,34 @@ impl StudioApp {
         {
             self.flush();
         }
+        if !self.connected() {
+            self.gain_dirty_since = None;
+            self.mix_dirty_since = None;
+        }
         if self
             .gain_dirty_since
             .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
         {
             self.gain_dirty_since = None;
-            if let Some(percent) = self.state.playback_volume {
-                self.send(WorkerCommand::SetGain(percent));
+            if self.connected()
+                && let Some(percent) = self.state.playback_volume
+            {
+                self.gain_in_flight += 1;
+                self.send(WorkerCommand::SetAudio(AudioChange::PlaybackVolume {
+                    percent,
+                }));
+            }
+        }
+        if self
+            .mix_dirty_since
+            .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
+        {
+            self.mix_dirty_since = None;
+            if self.connected()
+                && let Some(level) = self.state.chat_mix_level
+            {
+                self.mix_in_flight += 1;
+                self.send(WorkerCommand::SetAudio(AudioChange::ChatMix { level }));
             }
         }
         if self
@@ -539,6 +740,7 @@ impl StudioApp {
             ctx.request_repaint_after(Duration::from_secs_f64(
                 if self.dirty_since.is_some()
                     || self.gain_dirty_since.is_some()
+                    || self.mix_dirty_since.is_some()
                     || self.confirm_since.is_some()
                 {
                     0.06
@@ -599,7 +801,9 @@ impl StudioApp {
         if let Some(step) = self.pending_step.take() {
             self.apply_history(step);
         }
-        let syncing = self.dirty_since.is_some() || self.gain_dirty_since.is_some();
+        let syncing = self.dirty_since.is_some()
+            || self.gain_dirty_since.is_some()
+            || self.mix_dirty_since.is_some();
         ctx.request_repaint_after(Duration::from_millis(if syncing {
             60
         } else {
@@ -780,6 +984,7 @@ impl StudioApp {
             ConnectionState::Active => (theme::GREEN, "Connected"),
             ConnectionState::Bypassed => (theme::GREEN, "Connected, EQ off"),
             ConnectionState::HeadsetSleeping => (theme::AMBER, "Headset is asleep"),
+            ConnectionState::Reconnecting => (theme::AMBER, "Reconnecting"),
             ConnectionState::NotResponding => (theme::ACCENT, "Base station not responding"),
             ConnectionState::Disconnected => (theme::TEXT_MUTED, "Base station not found"),
             ConnectionState::Error => (theme::AMBER, "Reconnecting"),
@@ -787,8 +992,24 @@ impl StudioApp {
     }
 
     fn draw_telemetry(&self, ui: &mut Ui) {
+        let live = self.connected();
+        if !live && !self.has_synced() {
+            return;
+        }
+        let stale_hint = (!live).then(|| self.freshness_label());
+        if !live && self.has_synced() {
+            ui.label(
+                egui::RichText::new("Cached")
+                    .font(theme::body(11.5))
+                    .color(theme::AMBER),
+            )
+            .on_hover_text(self.freshness_label());
+            ui.add_space(6.0);
+        }
         if let Some(b) = self.state.battery {
-            let color = if b.percent <= 15 && !b.charging {
+            let color = if !live {
+                theme::TEXT_MUTED
+            } else if b.percent <= 15 && !b.charging {
                 theme::ACCENT
             } else if b.charging {
                 theme::GREEN
@@ -798,15 +1019,18 @@ impl StudioApp {
             ui.label(
                 egui::RichText::new(format!("{}%", b.percent))
                     .font(theme::strong(13.0))
-                    .color(theme::TEXT),
+                    .color(if live { theme::TEXT } else { theme::TEXT_MUTED }),
             );
             let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 14.0), Sense::hover());
             widgets::battery(ui.painter(), r, self.battery.value, color);
-            resp.on_hover_text(if b.charging {
-                "Headset battery, charging"
+            let tip = if let Some(stale) = &stale_hint {
+                format!("Headset battery ({stale})")
+            } else if b.charging {
+                "Headset battery, charging".to_owned()
             } else {
-                "Headset battery"
-            });
+                "Headset battery".to_owned()
+            };
+            resp.on_hover_text(tip);
             ui.add_space(8.0);
         }
         if let Some(v) = self.state.playback_volume {
@@ -819,14 +1043,29 @@ impl StudioApp {
             ui.label(
                 egui::RichText::new(text)
                     .font(theme::strong(13.0))
-                    .color(if muted { theme::AMBER } else { theme::TEXT }),
+                    .color(if !live {
+                        theme::TEXT_MUTED
+                    } else if muted {
+                        theme::AMBER
+                    } else {
+                        theme::TEXT
+                    }),
             );
+            let tip = if let Some(stale) = &stale_hint {
+                format!("Headset gain ({stale})")
+            } else {
+                "Headset gain, set on the Equalizer page or with the station knob".to_owned()
+            };
             ui.label(
                 egui::RichText::new(if muted { icon::MUTED } else { icon::VOLUME })
                     .font(theme::icons(15.0))
-                    .color(theme::TEXT_SOFT),
+                    .color(if live {
+                        theme::TEXT_SOFT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
             )
-            .on_hover_text("Headset gain, set on the Equalizer page or with the station knob");
+            .on_hover_text(tip);
             ui.add_space(8.0);
         }
     }
@@ -867,13 +1106,26 @@ impl StudioApp {
                         "The headset is asleep.",
                         "You can keep editing. Changes apply when it wakes up.",
                     ),
-                    ConnectionState::Error => (
-                        "Reconnecting to the headset.",
-                        "Changes apply once the connection is back.",
+                    ConnectionState::Reconnecting => (
+                        "Reconnecting to the base station.",
+                        "Waiting for a fresh response from the headset.",
                     ),
+                    ConnectionState::Error => {
+                        if self.state.last_message.contains("no matching reply") {
+                            (
+                                "The base station sent no matching reply.",
+                                "Try restarting the base station here or replugging USB.",
+                            )
+                        } else {
+                            (
+                                "Reconnecting to the headset.",
+                                "Changes apply once the connection is back.",
+                            )
+                        }
+                    }
                     ConnectionState::NotResponding => (
                         "The base station stopped responding.",
-                        "Restart it here instead of unplugging it.",
+                        "Restart it here or unplug and replug USB.",
                     ),
                     _ => (
                         "Base station not found.",
@@ -912,7 +1164,9 @@ impl StudioApp {
                             self.send(WorkerCommand::StartDaemon);
                         }
                         if !self.service_down
-                            && self.state.connection == ConnectionState::NotResponding
+                            && (self.state.connection == ConnectionState::NotResponding
+                                || (self.state.connection == ConnectionState::Error
+                                    && self.state.last_message.contains("no matching reply")))
                         {
                             self.restart_station_button(ui);
                         }
@@ -928,9 +1182,14 @@ impl StudioApp {
             "Restart base station"
         };
         let found = self.state.connection != ConnectionState::Disconnected && !self.service_down;
+        let tip = if self.restarting_station {
+            "Waiting for the base station to restart and answer a fresh query."
+        } else {
+            "Same as unplugging it and plugging it back in. Windows asks for admin rights."
+        };
         ui.add_enabled_ui(found && !self.restarting_station, |ui| {
             if widgets::button(ui, Some(icon::RESTORE), label, Kind::Quiet)
-                .on_hover_text("Same as unplugging it and plugging it back in. Windows asks for admin rights.")
+                .on_hover_text(tip)
                 .clicked()
             {
                 self.restart_station();
@@ -1072,8 +1331,8 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 },
                 Origin::Apply,
             ),
-            WorkerCommand::SetGain(percent) => {
-                (IpcRequest::SetPlaybackVolume { percent }, Origin::Other)
+            WorkerCommand::SetAudio(change) => {
+                (IpcRequest::SetAudio { change }, Origin::Audio(AudioField::of(change)))
             }
             WorkerCommand::SetStartup(enabled) => {
                 (IpcRequest::SetStartup { enabled }, Origin::Other)
@@ -1082,10 +1341,29 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
             }
             WorkerCommand::RestartStation => {
-                // The daemon lets go of the station first; Windows cannot restart it while open.
-                let _ = send_request(&IpcRequest::PauseStation { paused: true }, 6000);
-                let result = crate::station::restart_elevated();
-                let _ = send_request(&IpcRequest::PauseStation { paused: false }, 2000);
+                let deadline = std::time::Instant::now() + crate::station::RECOVERY_WAIT_LIMIT;
+                let outcome = crate::station::run_recovery(
+                    |paused| match send_request(&IpcRequest::PauseStation { paused }, 6000) {
+                        Ok(IpcResponse::State(st)) => Ok(st),
+                        Ok(IpcResponse::Error(e)) => Err(e),
+                        Ok(IpcResponse::Ok(m)) => Err(m),
+                        Err(e) => Err(e),
+                    },
+                    crate::station::restart_elevated,
+                    || match send_request(&IpcRequest::GetState, 2000) {
+                        Ok(IpcResponse::State(st)) => Ok(st),
+                        Ok(IpcResponse::Error(e)) => Err(e),
+                        Ok(IpcResponse::Ok(m)) => Err(m),
+                        Err(e) => Err(e),
+                    },
+                    |step| crate::station::wait_with_deadline(deadline, step),
+                    crate::station::RECOVERY_WAIT_LIMIT,
+                    crate::station::RECOVERY_POLL_STEP,
+                );
+                if let Ok(IpcResponse::State(st)) = send_request(&IpcRequest::GetState, 1500) {
+                    let _ = tx.send(WorkerEvent::State(Box::new(st), Origin::Poll));
+                }
+                let result = outcome.map(|o| o.message().to_owned());
                 if tx.send(WorkerEvent::StationRestarted(result)).is_err() {
                     return;
                 }
@@ -1113,13 +1391,38 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     _ => continue,
                 }
             }
-            Ok(IpcResponse::Error(text)) => WorkerEvent::Rejected(text, origin),
+            Ok(IpcResponse::Error(text)) => {
+                let msg = if matches!(origin, Origin::Audio(_))
+                    && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
+                {
+                    "Restart the background service to use this audio control".to_owned()
+                } else {
+                    text
+                };
+                WorkerEvent::Rejected(msg, origin)
+            }
             Err(_) => WorkerEvent::Unreachable(origin),
         };
         if tx.send(evt).is_err() {
             return;
         }
         ctx.request_repaint();
+    }
+}
+
+/// Format elapsed time since the last verified sync as a concise human-readable age.
+pub(super) fn format_sync_age(last_sync_unix: u64, now_unix: u64) -> String {
+    let delta = now_unix.saturating_sub(last_sync_unix);
+    if delta < 5 {
+        "just now".to_owned()
+    } else if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
     }
 }
 

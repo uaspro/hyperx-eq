@@ -38,6 +38,8 @@ fn daemon_state() -> DaemonState {
         config,
         syncing: false,
         last_message: String::new(),
+        last_sync_unix_seconds: Some(1_700_000_000),
+        station_reads: 1,
     }
 }
 
@@ -90,7 +92,18 @@ impl Rig {
         self.cmds
             .try_iter()
             .filter_map(|c| match c {
-                WorkerCommand::SetGain(v) => Some(v),
+                WorkerCommand::SetAudio(AudioChange::PlaybackVolume { percent }) => Some(percent),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Live audio commands sent to the daemon since the last call.
+    fn audio_sent(&self) -> Vec<AudioChange> {
+        self.cmds
+            .try_iter()
+            .filter_map(|c| match c {
+                WorkerCommand::SetAudio(change) => Some(change),
                 _ => None,
             })
             .collect()
@@ -395,41 +408,348 @@ fn all_controls_fit_the_smallest_window() {
             rig.click(page);
             rig.frames(15);
         }
-        let mut seen: Vec<(String, Rect)> = Vec::new();
-        for role in [
-            Role::Button,
-            Role::CheckBox,
-            Role::RadioButton,
-            Role::Slider,
-        ] {
-            for node in rig.harness.query_all_by_role(role) {
-                let name = node.label().unwrap_or_default();
-                // Rows further down the preset list are reached by scrolling.
-                let preset =
-                    |n: &str| BUILTIN_PRESETS.iter().any(|p| p.name == n) || n == "Late night";
-                if preset(&name)
-                    || name.starts_with("Delete ")
-                    || name.starts_with("Restore original")
-                {
-                    continue;
+        let check_layout = |rig: &Rig, tag: &str| {
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [
+                Role::Button,
+                Role::CheckBox,
+                Role::RadioButton,
+                Role::Slider,
+            ] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let name = node.label().unwrap_or_default();
+                    // Rows further down the preset list are reached by scrolling.
+                    let preset = |n: &str| {
+                        BUILTIN_PRESETS.iter().any(|p| p.name == n) || n == "Late night"
+                    };
+                    if preset(&name)
+                        || name.starts_with("Delete ")
+                        || name.starts_with("Restore original")
+                    {
+                        continue;
+                    }
+                    let r = to_rect(node.raw_bounds());
+                    assert!(
+                        r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 920.0 && r.max.y <= 640.0,
+                        "{tag}: {name} leaves the window: {r:?}"
+                    );
+                    seen.push((name, r.shrink(1.0)));
                 }
-                let r = to_rect(node.raw_bounds());
-                assert!(
-                    r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 920.0 && r.max.y <= 640.0,
-                    "{page}: {name} leaves the window: {r:?}"
-                );
-                seen.push((name, r.shrink(1.0)));
             }
-        }
-        assert!(
-            seen.len() >= 5,
-            "{page}: only {} controls found",
-            seen.len()
-        );
-        for (i, (a, ra)) in seen.iter().enumerate() {
-            for (b, rb) in &seen[i + 1..] {
-                assert!(!ra.intersects(*rb), "{page}: {a} overlaps {b}");
+            assert!(
+                seen.len() >= 5,
+                "{tag}: only {} controls found",
+                seen.len()
+            );
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} overlaps {b}");
+                }
             }
+        };
+        check_layout(&rig, page);
+        if page == "Headset" {
+            rig.click("Customize");
+            rig.frames(5);
+            check_layout(&rig, "Headset (customize open)");
+            rig.click("Done");
+            rig.frames(5);
         }
     }
+}
+
+#[test]
+fn chat_mix_slider_focus_buttons_customization_center_double_click_and_physical_updates() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Headset");
+    rig.frames(15);
+    rig.audio_sent();
+    rig.applied();
+
+    assert!(rig.harness.query_by_label("Centered (0)").is_some());
+
+    // Default Game focus (-3 -> raw 125) and Chat focus (+3 -> raw 131).
+    rig.click("Game focus");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 125 }]);
+    assert!(rig.harness.query_by_label("Game -3").is_some());
+
+    rig.click("Chat focus");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 131 }]);
+    assert!(rig.harness.query_by_label("Chat +3").is_some());
+
+    // Open Customize picker and set Game focus to -5 (raw 123) and Chat focus to +5 (raw 133).
+    rig.click("Customize");
+    rig.click("Set Game focus to -5");
+    rig.click("Set Chat focus to +5");
+    rig.click("Done");
+    let last_cfg = rig.applied().pop().unwrap();
+    assert_eq!(last_cfg.chat_mix.game_focus, -5);
+    assert_eq!(last_cfg.chat_mix.chat_focus, 5);
+
+    rig.click("Game focus");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 123 }]);
+    assert!(rig.harness.query_by_label("Game -5").is_some());
+
+    rig.click("Chat focus");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 133 }]);
+    assert!(rig.harness.query_by_label("Chat +5").is_some());
+
+    // Center button resets to 128 (0).
+    rig.click("Center");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 128 }]);
+    assert!(rig.harness.query_by_label("Centered (0)").is_some());
+
+    // Wheel step moves discrete slider to Chat +1 (raw 129), and a stale poll must not revert it.
+    let slider = to_rect(
+        rig.harness
+            .get_by_role_and_label(Role::Slider, "Game and chat balance")
+            .raw_bounds(),
+    );
+    let pos = slider.center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(2);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(10);
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 129 }]);
+    rig.reply(daemon_state(), Origin::Poll);
+    assert_eq!(rig.harness.state().state.chat_mix_level, Some(129));
+
+    // Double-click on the balance slider resets immediately to Centered (128).
+    rig.click("Game focus");
+    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 123 }]);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let events = &mut rig.harness.input_mut().events;
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            rig.frames(1);
+        }
+    }
+    rig.frames(5);
+    assert_eq!(rig.harness.state().state.chat_mix_level, Some(128));
+    assert_eq!(
+        rig.audio_sent().last(),
+        Some(&AudioChange::ChatMix { level: 128 })
+    );
+
+    // Physical balance update from the station reaches the UI after grace with zero write loop.
+    rig.frames(75);
+    rig.audio_sent();
+    let mut physical = daemon_state();
+    physical.chat_mix_level = Some(124);
+    rig.reply(physical, Origin::Poll);
+    rig.frames(5);
+    assert_eq!(rig.harness.state().state.chat_mix_level, Some(124));
+    assert!(rig.harness.query_by_label("Game -4").is_some());
+    assert!(rig.audio_sent().is_empty());
+}
+
+#[test]
+fn playback_mute_toggle_works_when_eq_bypassed_and_reverts_on_rejection() {
+    let mut bypassed = daemon_state();
+    bypassed.connection = ConnectionState::Bypassed;
+    bypassed.config.enabled = false;
+    let mut rig = Rig::new(DEFAULT_SIZE, bypassed.clone());
+    rig.click("Headset");
+    rig.frames(15);
+    rig.audio_sent();
+
+    assert!(rig.harness.query_by_label("Audible").is_some());
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Mute playback")
+        .click();
+    rig.frames(3);
+    assert_eq!(
+        rig.audio_sent(),
+        [AudioChange::PlaybackMute { muted: true }]
+    );
+    assert_eq!(rig.harness.state().state.playback_muted, Some(true));
+    assert!(rig.harness.query_all_by_label("Muted").count() >= 2);
+
+    // Confirm reply from daemon.
+    let mut muted_state = bypassed.clone();
+    muted_state.playback_muted = Some(true);
+    rig.reply(muted_state.clone(), Origin::Audio(AudioField::Mute));
+    rig.frames(2);
+    assert_eq!(rig.harness.state().state.playback_muted, Some(true));
+
+    // Toggle back to audible, then simulate daemon rejection (e.g. older daemon or readback fail).
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Mute playback")
+        .click();
+    rig.frames(2);
+    assert_eq!(
+        rig.audio_sent(),
+        [AudioChange::PlaybackMute { muted: false }]
+    );
+    rig.events
+        .send(WorkerEvent::Rejected(
+            "Restart the background service to use this audio control".to_owned(),
+            Origin::Audio(AudioField::Mute),
+        ))
+        .unwrap();
+    rig.frames(2);
+    // Poll refreshes true state from daemon without grace hiding the real value.
+    rig.reply(muted_state, Origin::Poll);
+    rig.frames(2);
+    assert_eq!(rig.harness.state().state.playback_muted, Some(true));
+
+    // Physical unmute event updates UI without emitting a write loop.
+    rig.audio_sent();
+    rig.reply(bypassed, Origin::Poll);
+    rig.frames(5);
+    assert_eq!(rig.harness.state().state.playback_muted, Some(false));
+    assert!(rig.harness.query_by_label("Audible").is_some());
+    assert!(rig.audio_sent().is_empty());
+}
+
+#[test]
+fn freshness_shows_unknown_before_sync_cached_age_when_stale_and_recovers_live() {
+    let now = 1_700_000_200u64;
+    let mut initial = daemon_state();
+    initial.connection = ConnectionState::Disconnected;
+    initial.battery = None;
+    initial.playback_volume = None;
+    initial.playback_muted = None;
+    initial.chat_mix_level = None;
+    initial.last_sync_unix_seconds = None;
+    initial.station_reads = 0;
+
+    let mut rig = Rig::new(DEFAULT_SIZE, initial);
+    rig.harness.state_mut().now_unix_override = Some(now);
+    rig.click("Headset");
+    rig.frames(15);
+    rig.audio_sent();
+
+    assert!(rig.harness.query_by_label("Not synced yet").is_some());
+    assert_eq!(rig.harness.query_all_by_label("Unknown").count(), 2);
+
+    // Live sync arrives -> switches to live display and enables controls.
+    let mut live = daemon_state();
+    live.last_sync_unix_seconds = Some(now);
+    live.station_reads = 2;
+    rig.reply(live.clone(), Origin::Poll);
+    rig.frames(5);
+    assert!(rig.harness.query_by_label("Live · synced just now").is_some());
+
+    // Start a debounced slider edit, then disconnect before debounce completes: must NOT replay on reconnect.
+    let pos = to_rect(
+        rig.harness
+            .get_by_role_and_label(Role::Slider, "Game and chat balance")
+            .raw_bounds(),
+    )
+    .center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(1);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(1);
+    let mut stale = live.clone();
+    stale.connection = ConnectionState::Error;
+    stale.last_sync_unix_seconds = Some(now - 120);
+    stale.last_message =
+        "Retrying: no matching reply to the device info query; restart or replug the base station"
+            .to_owned();
+    rig.reply(stale, Origin::Poll);
+    rig.frames(60);
+
+    // Cached age is shown, actionable no-matching-reply notice appears, and controls are locked.
+    assert!(
+        rig.harness
+            .query_by_label("Cached · last synced 2m ago")
+            .is_some()
+    );
+    assert!(
+        rig.harness
+            .query_by_label("The base station sent no matching reply.")
+            .is_some()
+    );
+    assert_eq!(
+        rig.harness.query_all_by_label("Restart base station").count(),
+        2
+    );
+
+    // Clicking disabled controls while stale sends nothing.
+    rig.audio_sent();
+    rig.harness.get_by_label("Game focus").click();
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Mute playback")
+        .click();
+    rig.frames(5);
+    assert!(rig.audio_sent().is_empty());
+
+    // Next verified response restores live state and never replays the cancelled edit.
+    let mut recovered = live;
+    recovered.last_sync_unix_seconds = Some(now);
+    recovered.station_reads = 3;
+    rig.reply(recovered, Origin::Poll);
+    rig.frames(10);
+    assert!(rig.harness.query_by_label("Live · synced just now").is_some());
+    assert!(rig.audio_sent().is_empty());
+}
+
+#[test]
+fn format_sync_age_covers_units() {
+    assert_eq!(format_sync_age(1000, 1000), "just now");
+    assert_eq!(format_sync_age(1000, 1004), "just now");
+    assert_eq!(format_sync_age(1000, 1015), "15s ago");
+    assert_eq!(format_sync_age(1000, 1180), "3m ago");
+    assert_eq!(format_sync_age(1000, 8200), "2h ago");
+    assert_eq!(format_sync_age(1000, 200_000), "2d ago");
+}
+
+#[test]
+fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
+    let (cmd_tx, cmds) = mpsc::channel();
+    let (_events, evt_rx) = mpsc::channel();
+    let state = daemon_state();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::from(MIN_SIZE))
+        .with_step_dt(1.0 / 30.0)
+        .build_eframe(move |cc| StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, true));
+    for _ in 0..10 {
+        harness.step();
+    }
+    harness.get_by_label("Headset").click();
+    for _ in 0..5 {
+        harness.step();
+    }
+    let _: Vec<_> = cmds.try_iter().collect();
+    harness.get_by_label("Game focus").click();
+    for _ in 0..3 {
+        harness.step();
+    }
+    let sent: Vec<_> = cmds
+        .try_iter()
+        .filter_map(|c| match c {
+            WorkerCommand::SetAudio(change) => Some(change),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [AudioChange::ChatMix { level: 125 }]);
+    assert_eq!(harness.state().mix.value, 0.2);
 }

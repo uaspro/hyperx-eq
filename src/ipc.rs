@@ -2,6 +2,7 @@
 //! and the on-demand GPU UI window (`hyperx-eq --ui`).
 
 use crate::config::Config;
+use crate::engine::AudioChange;
 use crate::protocol::{BatteryInfo, PromptSoundMode};
 use crate::startup::to_wide;
 use serde::{Deserialize, Serialize};
@@ -28,10 +29,17 @@ pub enum ConnectionState {
     Active,
     Bypassed,
     HeadsetSleeping,
+    Reconnecting,
     /// The station is plugged in but has stopped answering; a restart or replug fixes it.
     NotResponding,
     Disconnected,
     Error,
+}
+
+impl ConnectionState {
+    pub fn audio_is_live(self) -> bool {
+        matches!(self, Self::Active | Self::Bypassed)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +58,11 @@ pub struct DaemonState {
     pub config: Config,
     pub syncing: bool,
     pub last_message: String,
+    #[serde(default)]
+    pub last_sync_unix_seconds: Option<u64>,
+    /// Advances only when a device-info query receives its matching response.
+    #[serde(default)]
+    pub station_reads: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +86,7 @@ pub enum IpcRequest {
     UpdateConfig { config: Config, force: bool },
     /// Hardware playback level in percent. The headset stores it, so it is not part of `Config`.
     SetPlaybackVolume { percent: u8 },
+    SetAudio { change: AudioChange },
     /// Close (`true`) or reopen the station so Windows can restart it.
     PauseStation { paused: bool },
     SetStartup { enabled: bool },

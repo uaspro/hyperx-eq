@@ -82,6 +82,11 @@ pub const STATION_RING_LED_COUNT: usize = 21;
 
 /// Maximum raw playback volume step reported by Cloud Alpha 2 Wireless (`0..=20` -> `0..=100%`).
 pub const MAX_PLAYBACK_VOLUME_RAW: u8 = 20;
+pub const CHAT_MIX_MIN: u8 = 123;
+pub const CHAT_MIX_CENTER: u8 = 128;
+pub const CHAT_MIX_MAX: u8 = 133;
+pub const CHAT_MIX_STEP_MIN: i8 = -5;
+pub const CHAT_MIX_STEP_MAX: i8 = 5;
 
 /// Direction field value for static/custom lighting modes.
 pub const DIRECTION_NONE: u8 = 0;
@@ -96,6 +101,8 @@ pub enum ProtocolError {
     ShortReport { expected: usize, actual: usize },
     UnexpectedHeader { expected: (u8, u8), actual: (u8, u8) },
     InvalidSlot(u8),
+    InvalidChatMixRaw(u8),
+    InvalidChatMixStep(i8),
 }
 
 impl fmt::Display for ProtocolError {
@@ -110,6 +117,14 @@ impl fmt::Display for ProtocolError {
                 expected.0, expected.1, actual.0, actual.1
             ),
             Self::InvalidSlot(s) => write!(f, "Invalid onboard EQ slot index: {s} (expected 1..=3)"),
+            Self::InvalidChatMixRaw(v) => write!(
+                f,
+                "Invalid game/chat balance value: {v} (expected {CHAT_MIX_MIN}..={CHAT_MIX_MAX})"
+            ),
+            Self::InvalidChatMixStep(s) => write!(
+                f,
+                "Invalid game/chat balance step: {s} (expected {CHAT_MIX_STEP_MIN}..={CHAT_MIX_STEP_MAX})"
+            ),
         }
     }
 }
@@ -445,6 +460,38 @@ pub fn playback_volume_raw_to_percent(raw: u8) -> u8 {
 /// Convert `0..=100%` into the nearest Cloud Alpha 2 Wireless raw playback level (`0..=20`).
 pub fn playback_volume_percent_to_raw(percent: u8) -> u8 {
     (percent.min(100) + 2) / 5
+}
+
+/// Convert raw hardware Game/Chat mix (`123..=133`) into a signed balance step (`-5..=+5`, `0` centered).
+pub fn chat_mix_raw_to_step(raw: u8) -> Result<i8, ProtocolError> {
+    if !(CHAT_MIX_MIN..=CHAT_MIX_MAX).contains(&raw) {
+        return Err(ProtocolError::InvalidChatMixRaw(raw));
+    }
+    Ok((raw as i16 - CHAT_MIX_CENTER as i16) as i8)
+}
+
+/// Convert a signed balance step (`-5..=+5`, `0` centered) into raw hardware Game/Chat mix (`123..=133`).
+pub fn chat_mix_step_to_raw(step: i8) -> Result<u8, ProtocolError> {
+    if !(CHAT_MIX_STEP_MIN..=CHAT_MIX_STEP_MAX).contains(&step) {
+        return Err(ProtocolError::InvalidChatMixStep(step));
+    }
+    Ok((CHAT_MIX_CENTER as i16 + step as i16) as u8)
+}
+
+/// Human-readable direction and step label for a Game/Chat balance step (`-5..=+5`).
+pub fn format_chat_mix_step(step: i8) -> String {
+    if step < 0 {
+        format!("Game {step}")
+    } else if step > 0 {
+        format!("Chat +{step}")
+    } else {
+        "Centered (0)".to_owned()
+    }
+}
+
+/// Human-readable direction and step label for a raw Game/Chat mix byte (`123..=133`).
+pub fn format_chat_mix_raw(raw: u8) -> Option<String> {
+    chat_mix_raw_to_step(raw).ok().map(format_chat_mix_step)
 }
 
 /// Convert an sRGB UI color into linear PWM RGB for physical RGB LEDs so reds, oranges,
@@ -1106,6 +1153,43 @@ mod tests {
         assert_eq!(srgb_to_linear_led([255, 255, 255]), [255, 255, 255]);
         let crimson = srgb_to_linear_led([239, 35, 60]);
         assert!(crimson[0] > 200 && crimson[1] < 10 && crimson[2] < 15);
+    }
+
+    #[test]
+    fn chat_mix_conversions_cover_all_11_positions_and_reject_invalid_values() {
+        let expected = [
+            (123u8, -5i8, "Game -5"),
+            (124, -4, "Game -4"),
+            (125, -3, "Game -3"),
+            (126, -2, "Game -2"),
+            (127, -1, "Game -1"),
+            (128, 0, "Centered (0)"),
+            (129, 1, "Chat +1"),
+            (130, 2, "Chat +2"),
+            (131, 3, "Chat +3"),
+            (132, 4, "Chat +4"),
+            (133, 5, "Chat +5"),
+        ];
+        for (raw, step, label) in expected {
+            assert_eq!(chat_mix_raw_to_step(raw), Ok(step));
+            assert_eq!(chat_mix_step_to_raw(step), Ok(raw));
+            assert_eq!(format_chat_mix_step(step), label);
+            assert_eq!(format_chat_mix_raw(raw).as_deref(), Some(label));
+        }
+
+        for invalid_raw in [0u8, 122, 134, 255] {
+            assert_eq!(
+                chat_mix_raw_to_step(invalid_raw),
+                Err(ProtocolError::InvalidChatMixRaw(invalid_raw))
+            );
+            assert_eq!(format_chat_mix_raw(invalid_raw), None);
+        }
+        for invalid_step in [i8::MIN, -6, 6, i8::MAX] {
+            assert_eq!(
+                chat_mix_step_to_raw(invalid_step),
+                Err(ProtocolError::InvalidChatMixStep(invalid_step))
+            );
+        }
     }
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {

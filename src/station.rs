@@ -4,8 +4,10 @@
 //! audio codec (`PID_0ABE`). Restarting that hub re-enumerates both. It needs admin rights, so the
 //! window starts `hyperx-eq --restart-station` elevated only when the user asks for it.
 
+use crate::ipc::{ConnectionState, DaemonState};
 use crate::startup::to_wide;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0,
@@ -32,6 +34,139 @@ const HYPERX_PREFIX: &str = r"USB\VID_03F0&";
 
 /// Exit code `hyperx-eq --restart-station` uses when the base station is not plugged in.
 pub const EXIT_NOT_FOUND: u8 = 2;
+
+/// Upper bound for waiting on a fresh verified station response after Windows restarts the USB hub.
+pub const RECOVERY_WAIT_LIMIT: Duration = Duration::from_secs(24);
+/// Interval between daemon state polls while confirming recovery.
+pub const RECOVERY_POLL_STEP: Duration = Duration::from_millis(300);
+
+/// Result of a verified base station restart, after monitoring has resumed and a fresh query succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// A fresh device-info read succeeded and the wireless headset is live.
+    Recovered { message: String },
+    /// A fresh device-info read succeeded, so the base station answers, while the headset is asleep.
+    StationReadyHeadsetSleeping { message: String },
+}
+
+impl RecoveryOutcome {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Recovered { message } | Self::StationReadyHeadsetSleeping { message } => message,
+        }
+    }
+}
+
+/// Orchestrate an explicit station restart:
+/// 1. Ask the daemon to release its HID handle and confirm release.
+/// 2. Run the targeted elevated restart only after release succeeds.
+/// 3. Always resume monitoring on every exit (including cancellation and failures).
+/// 4. Wait up to `wait_limit` for a fresh successful device query (`station_reads` advanced),
+///    distinguishing a responsive station with a sleeping headset from an unresponsive station.
+pub fn run_recovery<P, R, Q, S>(
+    mut pause: P,
+    restart: R,
+    mut poll_state: Q,
+    mut sleep: S,
+    wait_limit: Duration,
+    poll_step: Duration,
+) -> Result<RecoveryOutcome, String>
+where
+    P: FnMut(bool) -> Result<DaemonState, String>,
+    R: FnOnce() -> Result<String, String>,
+    Q: FnMut() -> Result<DaemonState, String>,
+    S: FnMut(Duration),
+{
+    let before = match pause(true) {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = pause(false);
+            return Err(err);
+        }
+    };
+    let before_reads = before.station_reads;
+
+    let restart_res = restart();
+
+    // Always resume monitoring, including on cancellation or failure.
+    let mut resumed = pause(false);
+    if resumed.is_err() {
+        sleep(Duration::from_millis(150));
+        resumed = pause(false);
+    }
+
+    restart_res?;
+    if let Err(err) = resumed {
+        return Err(format!(
+            "Windows restarted the base station, but monitoring did not resume ({err})"
+        ));
+    }
+
+    let step = poll_step.max(Duration::from_millis(1));
+    let mut waited = Duration::ZERO;
+    let mut last_state: Option<DaemonState> = None;
+
+    loop {
+        if let Ok(st) = poll_state() {
+            let fresh_read = st.station_reads != before_reads;
+            if fresh_read {
+                match st.connection {
+                    ConnectionState::Active | ConnectionState::Bypassed => {
+                        return Ok(RecoveryOutcome::Recovered {
+                            message: "Base station restarted and responding".to_owned(),
+                        });
+                    }
+                    ConnectionState::HeadsetSleeping => {
+                        return Ok(RecoveryOutcome::StationReadyHeadsetSleeping {
+                            message: "Base station is responding (headset is asleep)".to_owned(),
+                        });
+                    }
+                    ConnectionState::NotResponding => {
+                        return Err(
+                            "Windows restarted the base station, but it stopped responding again. Unplug it from USB and plug it back in."
+                                .to_owned(),
+                        );
+                    }
+                    ConnectionState::Reconnecting
+                    | ConnectionState::Error
+                    | ConnectionState::Disconnected => {}
+                }
+            } else if st.connection == ConnectionState::NotResponding {
+                return Err(
+                    "Base station is still not responding after restart. Unplug it from USB and plug it back in."
+                        .to_owned(),
+                );
+            }
+            last_state = Some(st);
+        }
+
+        if waited >= wait_limit {
+            break;
+        }
+        let next = step.min(wait_limit.saturating_sub(waited));
+        sleep(next);
+        waited = waited.saturating_add(next);
+    }
+
+    match last_state.map(|s| s.connection) {
+        Some(ConnectionState::Disconnected) => Err(
+            "Windows restarted the base station, but it has not reconnected yet. Try unplugging and replugging it."
+                .to_owned(),
+        ),
+        _ => Err(
+            "Windows restarted the base station, but it did not answer a fresh query in time. Try unplugging and replugging it."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Bound a real wall-clock sleep helper for `run_recovery`.
+pub fn wait_with_deadline(deadline: Instant, step: Duration) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        std::thread::sleep(step.min(left));
+    }
+}
 
 /// Run `hyperx-eq --restart-station` elevated. Windows asks the user for admin rights first.
 pub fn restart_elevated() -> Result<String, String> {
@@ -280,5 +415,192 @@ mod tests {
     #[test]
     fn falls_back_to_the_station_alone() {
         assert_eq!(choose_targets(STATION, None, &[]), ids(&[STATION]));
+    }
+
+    fn state(connection: ConnectionState, station_reads: u64) -> DaemonState {
+        DaemonState {
+            connection,
+            serial: Some("TEST0001".to_owned()),
+            mcu_fw: Some(24873),
+            headset_fw: Some(0x3129),
+            battery: None,
+            playback_volume: None,
+            playback_muted: None,
+            chat_mix_level: None,
+            prompt_mode: None,
+            led_brightness: None,
+            startup_enabled: false,
+            config: crate::config::Config::default(),
+            syncing: false,
+            last_message: String::new(),
+            last_sync_unix_seconds: None,
+            station_reads,
+        }
+    }
+
+    #[test]
+    fn recovery_succeeds_only_after_delayed_fresh_read() {
+        let mut pause_calls = Vec::new();
+        let mut polls = vec![
+            Ok(state(ConnectionState::Reconnecting, 4)),
+            Ok(state(ConnectionState::Reconnecting, 4)),
+            // Fresh device-info read just landed; connection settles on next poll.
+            Ok(state(ConnectionState::Reconnecting, 5)),
+            Ok(state(ConnectionState::Active, 5)),
+        ]
+        .into_iter();
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                Ok(state(ConnectionState::Reconnecting, 4))
+            },
+            || Ok("Windows restarted".to_owned()),
+            || polls.next().unwrap_or_else(|| Ok(state(ConnectionState::Active, 5))),
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(pause_calls, vec![true, false]);
+        assert!(matches!(res, Ok(RecoveryOutcome::Recovered { .. })));
+    }
+
+    #[test]
+    fn recovery_aborts_on_failed_release_without_running_restart() {
+        let mut pause_calls = Vec::new();
+        let mut restarted = false;
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                if paused {
+                    Err("The app could not release the base station for restart".to_owned())
+                } else {
+                    Ok(state(ConnectionState::NotResponding, 4))
+                }
+            },
+            || {
+                restarted = true;
+                Ok("should not run".to_owned())
+            },
+            || Ok(state(ConnectionState::Active, 5)),
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        assert!(!restarted);
+        assert_eq!(pause_calls, vec![true, false]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn recovery_resumes_monitoring_when_restart_is_cancelled() {
+        let mut pause_calls = Vec::new();
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                Ok(state(ConnectionState::Reconnecting, 4))
+            },
+            || Err("Restart cancelled".to_owned()),
+            || Ok(state(ConnectionState::Active, 5)),
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(pause_calls, vec![true, false]);
+        assert_eq!(res, Err("Restart cancelled".to_owned()));
+    }
+
+    #[test]
+    fn recovery_distinguishes_responsive_station_with_sleeping_headset() {
+        let mut pause_calls = Vec::new();
+        let mut polls = vec![
+            Ok(state(ConnectionState::Reconnecting, 4)),
+            Ok(state(ConnectionState::HeadsetSleeping, 5)),
+        ]
+        .into_iter();
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                Ok(state(ConnectionState::Reconnecting, 4))
+            },
+            || Ok("Windows restarted".to_owned()),
+            || {
+                polls
+                    .next()
+                    .unwrap_or_else(|| Ok(state(ConnectionState::HeadsetSleeping, 5)))
+            },
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(pause_calls, vec![true, false]);
+        assert!(matches!(
+            res,
+            Ok(RecoveryOutcome::StationReadyHeadsetSleeping { .. })
+        ));
+    }
+
+    #[test]
+    fn recovery_rejects_old_cached_active_state_without_new_read() {
+        let mut pause_calls = Vec::new();
+        let mut poll_count = 0usize;
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                Ok(state(ConnectionState::Active, 4))
+            },
+            || Ok("Windows restarted".to_owned()),
+            || {
+                poll_count += 1;
+                // Same station_reads=4 as before restart: stale state must NEVER satisfy recovery.
+                Ok(state(ConnectionState::Active, 4))
+            },
+            |_| {},
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(pause_calls, vec![true, false]);
+        assert!(poll_count >= 2);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn recovery_fails_on_repeated_ack_only_unresponsive_station() {
+        let mut pause_calls = Vec::new();
+        let mut polls = vec![
+            Ok(state(ConnectionState::Reconnecting, 4)),
+            Ok(state(ConnectionState::Error, 4)),
+            Ok(state(ConnectionState::NotResponding, 4)),
+        ]
+        .into_iter();
+
+        let res = run_recovery(
+            |paused| {
+                pause_calls.push(paused);
+                Ok(state(ConnectionState::Reconnecting, 4))
+            },
+            || Ok("Windows restarted".to_owned()),
+            || {
+                polls
+                    .next()
+                    .unwrap_or_else(|| Ok(state(ConnectionState::NotResponding, 4)))
+            },
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(pause_calls, vec![true, false]);
+        let msg = res.unwrap_err();
+        assert!(msg.contains("not responding"));
     }
 }

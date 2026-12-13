@@ -5,7 +5,8 @@ use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
 use crate::engine::{
-    EngineError, apply_preset, apply_station_lighting, set_playback_level, show_volume_on_ring,
+    AudioChange, EngineError, apply_preset_with_device_info, apply_station_lighting,
+    query_device_info, set_audio, show_volume_on_ring,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
 use crate::ipc::{
@@ -13,7 +14,7 @@ use crate::ipc::{
     wake_pipe_for_shutdown,
 };
 use crate::protocol::{
-    BatteryInfo, Notification, PromptSoundMode, playback_volume_percent_to_raw,
+    BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, GenericAudioSettings, Notification, PromptSoundMode,
     playback_volume_raw_to_percent,
 };
 use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
@@ -21,10 +22,10 @@ use crate::{log_error, log_info, log_warn};
 
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
 use windows_sys::Win32::Foundation::{
@@ -68,7 +69,9 @@ const RESUME_SETTLE: Duration = Duration::from_secs(4);
 /// Consecutive unanswered queries before the window offers to restart the station.
 const NOT_RESPONDING_AFTER: u32 = 3;
 /// Upper bound on how long the daemon lets go of the station for a restart.
-const PAUSE_LIMIT: Duration = Duration::from_secs(90);
+const PAUSE_LIMIT: Duration = Duration::from_secs(120);
+const AUDIO_START_LIMIT: Duration = Duration::from_secs(4);
+const AUDIO_REPLY_LIMIT: Duration = Duration::from_secs(8);
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 
 const IDM_STATUS: usize = 1001;
@@ -110,8 +113,8 @@ struct SharedState {
     daemon_state: Mutex<DaemonState>,
     stop_flag: Arc<AtomicBool>,
     force_reapply: AtomicBool,
-    /// Latest requested playback level (raw); newer requests replace ones not yet written.
-    pending_level: Mutex<Option<u8>>,
+    next_audio_id: AtomicU64,
+    pending_audio: Mutex<Option<PendingAudio>>,
     /// When the system last resumed, until the settle time has passed.
     resumed_at: Mutex<Option<Instant>>,
     /// Set while the window restarts the station; the daemon closes its handle until then.
@@ -119,6 +122,13 @@ struct SharedState {
     /// True once the monitor has closed its handle for a pause.
     released: AtomicBool,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
+}
+
+struct PendingAudio {
+    id: u64,
+    change: AudioChange,
+    start_before: Instant,
+    reply: mpsc::Sender<IpcResponse>,
 }
 
 impl SharedState {
@@ -198,6 +208,8 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         config: initial_config.clone(),
         syncing: false,
         last_message: "Searching for headset...".to_string(),
+        last_sync_unix_seconds: None,
+        station_reads: 0,
     };
 
     let shared = Arc::new(SharedState {
@@ -205,7 +217,8 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         daemon_state: Mutex::new(initial_daemon_state),
         stop_flag: Arc::clone(&stop_flag),
         force_reapply: AtomicBool::new(false),
-        pending_level: Mutex::new(None),
+        next_audio_id: AtomicU64::new(1),
+        pending_audio: Mutex::new(None),
         resumed_at: Mutex::new(None),
         paused_until: Mutex::new(None),
         released: AtomicBool::new(false),
@@ -344,6 +357,8 @@ fn handle_ipc_request(
                     config: Config::default(),
                     syncing: false,
                     last_message: "State lock error".to_string(),
+                    last_sync_unix_seconds: None,
+                    station_reads: 0,
                 });
             st.startup_enabled = is_startup_enabled();
             IpcResponse::State(st)
@@ -364,30 +379,35 @@ fn handle_ipc_request(
             IpcResponse::State(st)
         }
         IpcRequest::SetPlaybackVolume { percent } => {
-            let raw = playback_volume_percent_to_raw(percent);
-            let st = {
-                let mut st = shared.daemon_state.lock().unwrap();
-                if !matches!(
-                    st.connection,
-                    ConnectionState::Active | ConnectionState::Bypassed
-                ) {
-                    return IpcResponse::Error("The headset is not connected".to_string());
-                }
-                st.playback_volume = Some(playback_volume_raw_to_percent(raw));
-                st.clone()
-            };
-            *shared.pending_level.lock().unwrap() = Some(raw);
-            shared.wake();
-            IpcResponse::State(st)
+            request_audio_change(shared, AudioChange::PlaybackVolume { percent })
         }
+        IpcRequest::SetAudio { change } => request_audio_change(shared, change),
         IpcRequest::PauseStation { paused } => {
-            shared.released.store(false, Ordering::Release);
-            *shared.paused_until.lock().unwrap() = paused.then(|| Instant::now() + PAUSE_LIMIT);
-            shared.wake();
-            // Windows cannot restart the station while this process still holds it open.
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while paused && !shared.released.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
+            if paused {
+                shared.released.store(false, Ordering::Release);
+                *shared.paused_until.lock().unwrap() = Some(Instant::now() + PAUSE_LIMIT);
+                shared.wake();
+                // Windows cannot restart the station while this process still holds it open.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !shared.released.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if !shared.released.load(Ordering::Acquire) {
+                    *shared.paused_until.lock().unwrap() = None;
+                    shared.wake();
+                    return IpcResponse::Error(
+                        "The app could not release the base station for restart".to_owned(),
+                    );
+                }
+            } else {
+                let mut until = shared.paused_until.lock().unwrap();
+                let was_paused = until.take().is_some();
+                drop(until);
+                shared.released.store(false, Ordering::Release);
+                if was_paused {
+                    *shared.resumed_at.lock().unwrap() = Some(Instant::now());
+                }
+                shared.wake();
             }
             let st = shared.daemon_state.lock().unwrap().clone();
             IpcResponse::State(st)
@@ -442,6 +462,62 @@ fn handle_ipc_request(
     }
 }
 
+fn request_audio_change(shared: &SharedState, change: AudioChange) -> IpcResponse {
+    if let Err(e) = change.validate() {
+        return IpcResponse::Error(e.to_string());
+    }
+    if shared.paused_until.lock().unwrap().is_some() {
+        return IpcResponse::Error("The base station is restarting".to_owned());
+    }
+    if !shared.daemon_state.lock().unwrap().connection.audio_is_live() {
+        return IpcResponse::Error("The headset is not connected".to_owned());
+    }
+    let id = shared.next_audio_id.fetch_add(1, Ordering::Relaxed);
+    let (reply, result) = mpsc::channel();
+    let replaced = shared.pending_audio.lock().unwrap().replace(PendingAudio {
+        id,
+        change,
+        start_before: Instant::now() + AUDIO_START_LIMIT,
+        reply,
+    });
+    if let Some(old) = replaced {
+        let _ = old
+            .reply
+            .send(IpcResponse::Error("Superseded by a newer audio request".to_owned()));
+    }
+    shared.wake();
+    match result.recv_timeout(AUDIO_REPLY_LIMIT) {
+        Ok(resp) => resp,
+        Err(_) => {
+            // Never allow a timed-out request to replay later.
+            let mut slot = shared.pending_audio.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+            }
+            IpcResponse::Error("The app could not confirm the headset audio change".to_owned())
+        }
+    }
+}
+
+fn reject_pending_audio(shared: &SharedState, message: &str) {
+    if let Some(pending) = shared.pending_audio.lock().unwrap().take() {
+        let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn update_audio_state(st: &mut DaemonState, audio: &GenericAudioSettings) {
+    st.playback_volume = Some(playback_volume_raw_to_percent(audio.playback_level));
+    st.playback_muted = Some(!audio.playback_unmuted);
+    st.chat_mix_level = Some(audio.chat_mix_level);
+    st.last_sync_unix_seconds = Some(unix_now());
+}
+
 pub fn spawn_or_focus_ui() {
     // If the UI window is already open, bring it to foreground instead of spawning a second one
     let title = to_wide("HyperX EQ — Cloud Alpha 2 Wireless");
@@ -466,15 +542,14 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let wake_event = shared.wake_event as HANDLE;
     let mut device: Option<HidDevice> = None;
     let mut last_battery: Option<BatteryInfo> = None;
-    let mut last_volume: Option<u8> = None;
-    let mut last_muted: Option<bool> = None;
-    let mut last_chat_mix: Option<u8> = None;
     let mut last_prompt: Option<PromptSoundMode> = None;
     let mut last_brightness: Option<u8> = None;
     let mut last_applied_lighting: Option<StationLightingConfig> = None;
+    let mut last_synced_config: Option<Config> = None;
     // Set while the volume circle shows the volume level instead of its lighting effect.
     let mut volume_shown_until: Option<Instant> = None;
     let mut failures: u32 = 0;
+    let mut station_timeouts: u32 = 0;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         let cfg = match Config::load_or_create() {
@@ -495,15 +570,23 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             let mut until = shared.paused_until.lock().unwrap();
             if until.is_some_and(|t| Instant::now() >= t) {
                 *until = None;
+                *shared.resumed_at.lock().unwrap() = Some(Instant::now());
             }
             until.is_some()
         };
         if paused {
+            reject_pending_audio(&shared, "The base station is restarting");
             if device.take().is_some() {
                 log_info!("Released the base station so it can be restarted");
             }
             last_applied_lighting = None;
+            last_synced_config = None;
             failures = 0;
+            station_timeouts = 0;
+            let mut st = shared.daemon_state.lock().unwrap();
+            st.connection = ConnectionState::Reconnecting;
+            st.last_message = "Base station restart in progress".to_owned();
+            drop(st);
             shared.released.store(true, Ordering::Release);
             unsafe { WaitForSingleObject(wake_event, 1_000) };
             continue;
@@ -514,10 +597,19 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             let left = resumed.map_or(Duration::ZERO, |at| RESUME_SETTLE.saturating_sub(at.elapsed()));
             if left.is_zero() && resumed.take().is_some() {
                 failures = 0;
+                station_timeouts = 0;
             }
             left
         };
         if !settle_left.is_zero() {
+            reject_pending_audio(&shared, "Waiting for the base station");
+            device = None;
+            last_applied_lighting = None;
+            last_synced_config = None;
+            let mut st = shared.daemon_state.lock().unwrap();
+            st.connection = ConnectionState::Reconnecting;
+            st.last_message = "Waiting for the base station".to_owned();
+            drop(st);
             unsafe { WaitForSingleObject(wake_event, settle_left.as_millis() as u32) };
             continue;
         }
@@ -531,8 +623,10 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     );
                     device = Some(dev);
                     last_applied_lighting = None;
+                    last_synced_config = None;
                 }
                 Err(HidError::NotFound) => {
+                    reject_pending_audio(&shared, "Headset base station not detected");
                     update_all_state(
                         &shared,
                         hwnd_usize,
@@ -547,11 +641,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         None,
                         None,
                         None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
                         "Headset base station not detected",
                     );
                     unsafe { WaitForSingleObject(wake_event, 5_000) };
@@ -560,6 +649,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 Err(e) => {
                     log_warn!("HID open failed: {e}");
                     let msg = format!("HID error: {e}");
+                    reject_pending_audio(&shared, &msg);
                     update_all_state(
                         &shared,
                         hwnd_usize,
@@ -574,11 +664,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         None,
                         None,
                         None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
                         &msg,
                     );
                     unsafe { WaitForSingleObject(wake_event, 3_000) };
@@ -589,47 +674,113 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
 
         let dev = device.as_mut().unwrap();
 
-        // Sync base station lighting whenever lighting config changed or on fresh connect.
-        // Station LEDs live on the USB base station, so this works even if the headset is sleeping.
-        if force || last_applied_lighting.as_ref() != Some(&cfg.lighting) {
-            match apply_station_lighting(dev, &cfg.lighting) {
-                Ok(()) => {
-                    last_applied_lighting = Some(cfg.lighting.clone());
-                    last_brightness = Some(if cfg.lighting.is_fully_off() {
-                        0
-                    } else {
-                        cfg.lighting.brightness
-                    });
-                    log_info!(
-                        "Synced station lighting (all_on={}, brightness={}%, ring_on={}, buttons_on={})",
-                        cfg.lighting.all_lights_enabled,
-                        cfg.lighting.brightness,
-                        cfg.lighting.ring_enabled,
-                        cfg.lighting.buttons_enabled
-                    );
+        let mut station_responded = false;
+        let result = (|| -> Result<Option<crate::engine::ApplyOutcome>, EngineError> {
+            // Confirm the control endpoint responds before sending any writes, especially on reopen.
+            let info = query_device_info(dev)?;
+            station_responded = true;
+            station_timeouts = 0;
+            {
+                let mut st = shared.daemon_state.lock().unwrap();
+                st.station_reads = st.station_reads.wrapping_add(1);
+                if st.serial.as_deref() != Some(info.serial.as_str()) {
+                    last_battery = None;
+                    last_prompt = None;
+                    last_brightness = None;
+                    last_synced_config = None;
+                    st.battery = None;
+                    st.playback_volume = None;
+                    st.playback_muted = None;
+                    st.chat_mix_level = None;
+                    st.prompt_mode = None;
+                    st.led_brightness = None;
+                    st.last_sync_unix_seconds = None;
+                    st.connection = ConnectionState::Reconnecting;
                 }
-                Err(EngineError::Hid(HidError::Disconnected)) => {
-                    log_info!("Base station disconnected during lighting sync");
-                    device = None;
-                    last_applied_lighting = None;
-                    continue;
-                }
-                Err(e) => {
-                    log_warn!("Station lighting sync warning: {e}");
+                st.serial = Some(info.serial.clone());
+                st.mcu_fw = Some(info.mcu_fw);
+                st.headset_fw = Some(info.headset_fw);
+            }
+
+            let mut handled_audio = false;
+            if let Some(pending) = shared.pending_audio.lock().unwrap().take() {
+                let live = shared.daemon_state.lock().unwrap().connection.audio_is_live();
+                let response = if !live || Instant::now() >= pending.start_before {
+                    IpcResponse::Error("The headset was not available for the audio change".to_owned())
+                } else {
+                    match set_audio(dev, pending.change) {
+                        Ok(audio) => {
+                            handled_audio = true;
+                            let mut st = shared.daemon_state.lock().unwrap();
+                            update_audio_state(&mut st, &audio);
+                            IpcResponse::State(st.clone())
+                        }
+                        Err(EngineError::Hid(HidError::Disconnected)) => {
+                            let _ = pending
+                                .reply
+                                .send(IpcResponse::Error("The base station disconnected".to_owned()));
+                            return Err(EngineError::Hid(HidError::Disconnected));
+                        }
+                        Err(e) => {
+                            log_warn!("Headset audio change failed: {e}");
+                            let is_transport = matches!(e, EngineError::Hid(_));
+                            let _ = pending.reply.send(IpcResponse::Error(e.to_string()));
+                            if is_transport {
+                                return Err(e);
+                            }
+                            return Ok(None);
+                        }
+                    }
+                };
+                let _ = pending.reply.send(response);
+            }
+
+            // Fast path: live audio edit with unchanged config and lighting needs no full EQ re-sync.
+            if handled_audio
+                && !force
+                && last_synced_config.as_ref() == Some(&cfg)
+                && last_applied_lighting.as_ref() == Some(&cfg.lighting)
+                && shared.daemon_state.lock().unwrap().connection.audio_is_live()
+            {
+                return Ok(None);
+            }
+
+            // Lights belong to the station and can be set while the headset sleeps.
+            if force || last_applied_lighting.as_ref() != Some(&cfg.lighting) {
+                match apply_station_lighting(dev, &cfg.lighting) {
+                    Ok(()) => {
+                        last_applied_lighting = Some(cfg.lighting.clone());
+                        last_brightness = Some(if cfg.lighting.is_fully_off() {
+                            0
+                        } else {
+                            cfg.lighting.brightness
+                        });
+                        log_info!(
+                            "Synced station lighting (all_on={}, brightness={}%, ring_on={}, buttons_on={})",
+                            cfg.lighting.all_lights_enabled,
+                            cfg.lighting.brightness,
+                            cfg.lighting.ring_enabled,
+                            cfg.lighting.buttons_enabled
+                        );
+                    }
+                    Err(EngineError::Hid(HidError::Disconnected)) => {
+                        log_info!("Base station disconnected during lighting sync");
+                        return Err(EngineError::Hid(HidError::Disconnected));
+                    }
+                    Err(e) => {
+                        log_warn!("Station lighting sync warning: {e}");
+                    }
                 }
             }
-        }
+            apply_preset_with_device_info(dev, &cfg, force, info).map(Some)
+        })();
 
-        // The state refresh after `apply_preset` reports the level the headset really has.
-        let pending_level = shared.pending_level.lock().unwrap().take();
-        if let Some(level) = pending_level
-            && let Err(e) = set_playback_level(dev, level)
-        {
-            log_warn!("Playback level change failed: {e}");
-        }
-
-        let wait_ms = match apply_preset(dev, &cfg, force) {
-            Ok(outcome) => {
+        let wait_ms = match result {
+            Ok(None) => {
+                failures = 0;
+                60_000
+            }
+            Ok(Some(outcome)) => {
                 if failures > 0 {
                     log_info!("Base station answered again after {failures} failed attempts");
                 }
@@ -639,6 +790,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_brightness = Some(br);
                 }
                 if !outcome.snapshot.rf_connected {
+                    last_synced_config = None;
                     update_all_state(
                         &shared,
                         hwnd_usize,
@@ -649,11 +801,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         },
                         ConnectionState::HeadsetSleeping,
                         &cfg,
-                        Some(info.serial),
-                        Some(info.mcu_fw),
-                        Some(info.headset_fw),
-                        None,
-                        None,
                         None,
                         None,
                         None,
@@ -662,13 +809,9 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     );
                     10_000
                 } else {
+                    last_synced_config = Some(cfg.clone());
                     if let Some(b) = outcome.snapshot.battery {
                         last_battery = Some(b);
-                    }
-                    if let Some(audio) = &outcome.snapshot.audio_settings {
-                        last_volume = Some(playback_volume_raw_to_percent(audio.playback_level));
-                        last_muted = Some(!audio.playback_unmuted);
-                        last_chat_mix = Some(audio.chat_mix_level);
                     }
                     if let Some(pm) = outcome.snapshot.prompt_mode {
                         last_prompt = Some(pm);
@@ -715,13 +858,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         },
                         conn,
                         &cfg,
-                        Some(info.serial),
-                        Some(info.mcu_fw),
-                        Some(info.headset_fw),
                         last_battery,
-                        last_volume,
-                        last_muted,
-                        last_chat_mix,
+                        outcome.snapshot.audio_settings.as_ref(),
                         last_prompt,
                         last_brightness,
                         if cfg.enabled { "HW DSP Synced" } else { "EQ Bypassed" },
@@ -731,12 +869,15 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             }
             Err(EngineError::Hid(HidError::Disconnected)) => {
                 log_info!("Base station disconnected");
+                reject_pending_audio(&shared, "The base station disconnected");
                 device = None;
                 last_battery = None;
                 last_applied_lighting = None;
+                last_synced_config = None;
                 continue;
             }
             Err(e) => {
+                reject_pending_audio(&shared, &e.to_string());
                 failures += 1;
                 let delay = retry_delay(failures);
                 // A query that gets no answer is not a lost device: reopening the handle and
@@ -744,6 +885,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 if matches!(e, EngineError::Hid(HidError::Io { .. })) {
                     device = None;
                     last_applied_lighting = None;
+                    last_synced_config = None;
                 }
                 if failures <= 5 || failures.is_multiple_of(10) {
                     log_warn!(
@@ -751,12 +893,20 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         delay.as_secs()
                     );
                 }
-                let stuck = failures >= NOT_RESPONDING_AFTER
-                    && matches!(e, EngineError::Hid(HidError::Timeout { .. }));
+                if !station_responded
+                    && matches!(&e, EngineError::Hid(hid_err) if hid_err.is_unanswered())
+                {
+                    station_timeouts += 1;
+                }
+                let stuck = station_timeouts >= NOT_RESPONDING_AFTER;
                 let (conn, msg, tooltip) = if stuck {
                     (
                         ConnectionState::NotResponding,
-                        "Base station not responding • Open HyperX EQ to restart it".to_string(),
+                        if matches!(e, EngineError::Hid(HidError::NoMatchingReply { .. })) {
+                            "Base station sent no matching reply • Restart or replug it".to_string()
+                        } else {
+                            "Base station not responding • Open HyperX EQ to restart it".to_string()
+                        },
                         "HyperX EQ — Base station not responding".to_string(),
                     )
                 } else {
@@ -779,11 +929,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     None,
                     None,
                     None,
-                    last_battery,
-                    last_volume,
-                    last_muted,
-                    last_chat_mix,
-                    last_prompt,
                     last_brightness,
                     &msg,
                 );
@@ -810,6 +955,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         log_info!("Battery update: {}% (charging={})", b.percent, b.charging);
                         if let Ok(mut st) = shared.daemon_state.lock() {
                             st.battery = Some(BatteryInfoDto::from(b));
+                            st.last_sync_unix_seconds = Some(unix_now());
                         }
                         let bat_str = if b.charging {
                             format!(" • {}% (charging)", b.percent)
@@ -833,9 +979,9 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     continue;
                 }
                 Ok(WaitEvent::Notification(Notification::PlaybackLevelChanged { level })) => {
-                    last_volume = Some(level);
                     if let Ok(mut st) = shared.daemon_state.lock() {
                         st.playback_volume = Some(level);
+                        st.last_sync_unix_seconds = Some(unix_now());
                     }
                     if cfg.lighting.shows_volume() {
                         match show_volume_on_ring(dev, &cfg.lighting, level) {
@@ -847,6 +993,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 device = None;
                                 last_battery = None;
                                 last_applied_lighting = None;
+                                last_synced_config = None;
                                 break;
                             }
                             Err(e) => {
@@ -860,18 +1007,22 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 }
                 Ok(WaitEvent::Notification(Notification::PlaybackMuteChanged { unmuted })) => {
                     let muted = !unmuted;
-                    last_muted = Some(muted);
                     if let Ok(mut st) = shared.daemon_state.lock() {
                         st.playback_muted = Some(muted);
+                        st.last_sync_unix_seconds = Some(unix_now());
                     }
                     continue;
                 }
                 Ok(WaitEvent::Notification(Notification::ChatMixChanged { level })) => {
-                    last_chat_mix = Some(level);
-                    if let Ok(mut st) = shared.daemon_state.lock() {
-                        st.chat_mix_level = Some(level);
+                    if (CHAT_MIX_MIN..=CHAT_MIX_MAX).contains(&level) {
+                        if let Ok(mut st) = shared.daemon_state.lock() {
+                            st.chat_mix_level = Some(level);
+                            st.last_sync_unix_seconds = Some(unix_now());
+                        }
+                        continue;
                     }
-                    continue;
+                    // Ambiguous value: break to refresh full generic audio state from the headset.
+                    break;
                 }
                 Ok(WaitEvent::Notification(Notification::BrightnessChanged { percent })) => {
                     last_brightness = Some(percent);
@@ -920,17 +1071,20 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     device = None;
                     last_battery = None;
                     last_applied_lighting = None;
+                    last_synced_config = None;
                     break;
                 }
                 Err(e) => {
                     log_warn!("HID notification wait error: {e}");
                     device = None;
                     last_applied_lighting = None;
+                    last_synced_config = None;
                     break;
                 }
             }
         }
     }
+    reject_pending_audio(&shared, "The background service is stopping");
 }
 
 /// Wait before the next attempt after `failures` failed ones in a row.
@@ -947,13 +1101,8 @@ fn update_all_state(
     new_status: MonitorStatus,
     connection: ConnectionState,
     cfg: &Config,
-    serial: Option<String>,
-    mcu_fw: Option<u16>,
-    headset_fw: Option<u16>,
     battery: Option<BatteryInfo>,
-    playback_volume: Option<u8>,
-    playback_muted: Option<bool>,
-    chat_mix_level: Option<u8>,
+    audio: Option<&GenericAudioSettings>,
     prompt_mode: Option<PromptSoundMode>,
     led_brightness: Option<u8>,
     last_message: &str,
@@ -963,21 +1112,20 @@ fn update_all_state(
     }
     if let Ok(mut st) = shared.daemon_state.lock() {
         st.connection = connection;
-        if serial.is_some() {
-            st.serial = serial;
+        if connection.audio_is_live() {
+            if let Some(b) = battery {
+                st.battery = Some(BatteryInfoDto::from(b));
+            }
+            if let Some(audio) = audio {
+                update_audio_state(&mut st, audio);
+            }
+            if prompt_mode.is_some() {
+                st.prompt_mode = prompt_mode;
+            }
         }
-        if mcu_fw.is_some() {
-            st.mcu_fw = mcu_fw;
+        if led_brightness.is_some() {
+            st.led_brightness = led_brightness;
         }
-        if headset_fw.is_some() {
-            st.headset_fw = headset_fw;
-        }
-        st.battery = battery.map(BatteryInfoDto::from);
-        st.playback_volume = playback_volume;
-        st.playback_muted = playback_muted;
-        st.chat_mix_level = chat_mix_level;
-        st.prompt_mode = prompt_mode;
-        st.led_brightness = led_brightness;
         st.startup_enabled = is_startup_enabled();
         st.config = cfg.clone();
         st.syncing = false;
@@ -1488,5 +1636,107 @@ mod tests {
     fn retries_back_off_to_once_a_minute() {
         let secs: Vec<u64> = (1..=7).map(|n| retry_delay(n).as_secs()).collect();
         assert_eq!(secs, [2, 5, 15, 30, 60, 60, 60]);
+    }
+
+    fn make_shared(connection: ConnectionState) -> Arc<SharedState> {
+        let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        let cfg = Config::default();
+        Arc::new(SharedState {
+            status: Mutex::new(MonitorStatus::initial(&cfg)),
+            daemon_state: Mutex::new(DaemonState {
+                connection,
+                serial: Some("TEST0001".to_owned()),
+                mcu_fw: Some(24873),
+                headset_fw: Some(0x3129),
+                battery: None,
+                playback_volume: Some(80),
+                playback_muted: Some(false),
+                chat_mix_level: Some(128),
+                prompt_mode: Some(PromptSoundMode::Tone),
+                led_brightness: Some(50),
+                startup_enabled: false,
+                config: cfg,
+                syncing: false,
+                last_message: String::new(),
+                last_sync_unix_seconds: Some(1_700_000_000),
+                station_reads: 1,
+            }),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            force_reapply: AtomicBool::new(false),
+            next_audio_id: AtomicU64::new(1),
+            pending_audio: Mutex::new(None),
+            resumed_at: Mutex::new(None),
+            paused_until: Mutex::new(None),
+            released: AtomicBool::new(false),
+            wake_event: wake_event as usize,
+        })
+    }
+
+    #[test]
+    fn audio_requests_validate_bounds_reject_offline_and_cancel_on_disconnect() {
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        let resp = request_audio_change(&sleeping, AudioChange::ChatMix { level: 125 });
+        assert!(matches!(resp, IpcResponse::Error(_)));
+        assert!(sleeping.pending_audio.lock().unwrap().is_none());
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+
+        let live = make_shared(ConnectionState::Bypassed);
+        // Invalid value fails before queuing.
+        let bad = request_audio_change(&live, AudioChange::ChatMix { level: 140 });
+        assert!(matches!(bad, IpcResponse::Error(_)));
+        assert!(live.pending_audio.lock().unwrap().is_none());
+
+        // Disconnect while a request is pending rejects it and leaves nothing to replay.
+        let worker_shared = Arc::clone(&live);
+        let handle = thread::spawn(move || {
+            request_audio_change(&worker_shared, AudioChange::PlaybackMute { muted: true })
+        });
+        while live.pending_audio.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        reject_pending_audio(&live, "The base station disconnected");
+        let resp = handle.join().unwrap();
+        assert!(matches!(resp, IpcResponse::Error(ref m) if m.contains("disconnected")));
+        assert!(live.pending_audio.lock().unwrap().is_none());
+        unsafe { CloseHandle(live.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn update_audio_state_tracks_polarity_and_sync_timestamp() {
+        let shared = make_shared(ConnectionState::Active);
+        let mut st = shared.daemon_state.lock().unwrap();
+        st.last_sync_unix_seconds = None;
+        let audio = GenericAudioSettings {
+            features_l: 0,
+            features_h: 0,
+            microphone_muted: true,
+            microphone_level: 10,
+            microphone_polar_pattern: 0,
+            global_filter_high_pass: false,
+            global_filter_low_pass: false,
+            sidetone_enabled: true,
+            sidetone_level: 8,
+            balance_enabled: false,
+            balance_level: 0,
+            chat_mix_level: 125,
+            playback_unmuted: false,
+            playback_level: 15,
+            playback_eq_index: 1,
+            microphone_eq_index: 0,
+            playback_eq_step: 1,
+            microphone_eq_step: 1,
+            playback_total_onboard_eq: 3,
+            microphone_total_onboard_eq: 0,
+            playback_total_bands: 10,
+            microphone_total_bands: 0,
+            reverse_mute_lighting: false,
+        };
+        update_audio_state(&mut st, &audio);
+        assert_eq!(st.playback_volume, Some(75));
+        assert_eq!(st.playback_muted, Some(true));
+        assert_eq!(st.chat_mix_level, Some(125));
+        assert!(st.last_sync_unix_seconds.is_some());
+        drop(st);
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
     }
 }

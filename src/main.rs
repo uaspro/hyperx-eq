@@ -15,7 +15,9 @@ use config::{Config, import_preset_from_ngenuity, ngenuity_preferences_path};
 use engine::{apply_preset, apply_station_lighting, inspect_headset};
 use hid::HidDevice;
 use ipc::{IpcRequest, send_request};
-use protocol::{ONBOARD_EQ_FREQUENCIES, PromptSoundMode, playback_volume_raw_to_percent};
+use protocol::{
+    ONBOARD_EQ_FREQUENCIES, PromptSoundMode, format_chat_mix_raw, playback_volume_raw_to_percent,
+};
 use startup::{
     acquire_single_instance, harden_process_priority, install_startup, is_startup_enabled,
     uninstall_startup,
@@ -320,6 +322,9 @@ fn cmd_status() -> ExitCode {
                     playback_volume_raw_to_percent(audio.playback_level),
                     if audio.playback_unmuted { "" } else { " (muted)" }
                 );
+                if let Some(mix) = format_chat_mix_raw(audio.chat_mix_level) {
+                    println!("Game/Chat Mix:    {mix}");
+                }
                 println!(
                     "Active HW EQ:     Slot {} / {} ({} bands)",
                     audio.playback_eq_index,
@@ -430,8 +435,8 @@ fn cmd_restart_station(dry_run: bool) -> ExitCode {
     log_info!("Restarting base station USB devices: {}", targets.join(", "));
     match station::restart(&targets) {
         Ok(()) => {
-            log_info!("Base station restarted");
-            println!("Base station restarted.");
+            log_info!("Base station USB restart requested");
+            println!("Base station USB restart requested.");
             ExitCode::SUCCESS
         }
         Err(e) => {

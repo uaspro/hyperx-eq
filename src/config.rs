@@ -2,7 +2,8 @@
 //! station lighting & prompt sound preferences, and HyperX NGENUITY preset importer.
 
 use crate::protocol::{
-    MAX_GAIN_DB, MIN_GAIN_DB, PromptSoundMode, STATION_BUTTON_COUNT,
+    CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB,
+    PromptSoundMode, STATION_BUTTON_COUNT, chat_mix_step_to_raw,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -244,6 +245,57 @@ impl StationLightingConfig {
     }
 }
 
+/// Default Game focus step (`-3`, raw `125`) and Chat focus step (`+3`, raw `131`).
+pub const DEFAULT_GAME_FOCUS_STEP: i8 = -3;
+pub const DEFAULT_CHAT_FOCUS_STEP: i8 = 3;
+
+/// User-chosen Game focus and Chat focus jump positions for the Headset balance mixer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMixFocusConfig {
+    /// Step toward Game (`-5..=-1`).
+    #[serde(default = "default_game_focus_step")]
+    pub game_focus: i8,
+    /// Step toward Chat (`+1..=+5`).
+    #[serde(default = "default_chat_focus_step")]
+    pub chat_focus: i8,
+}
+
+fn default_game_focus_step() -> i8 {
+    DEFAULT_GAME_FOCUS_STEP
+}
+
+fn default_chat_focus_step() -> i8 {
+    DEFAULT_CHAT_FOCUS_STEP
+}
+
+impl Default for ChatMixFocusConfig {
+    fn default() -> Self {
+        Self {
+            game_focus: default_game_focus_step(),
+            chat_focus: default_chat_focus_step(),
+        }
+    }
+}
+
+impl ChatMixFocusConfig {
+    pub fn sanitized(self) -> Self {
+        Self {
+            game_focus: self.game_focus.clamp(CHAT_MIX_STEP_MIN, -1),
+            chat_focus: self.chat_focus.clamp(1, CHAT_MIX_STEP_MAX),
+        }
+    }
+
+    pub fn game_focus_raw(self) -> u8 {
+        let step = self.sanitized().game_focus;
+        chat_mix_step_to_raw(step).unwrap_or(CHAT_MIX_CENTER - 3)
+    }
+
+    pub fn chat_focus_raw(self) -> u8 {
+        let step = self.sanitized().chat_focus;
+        chat_mix_step_to_raw(step).unwrap_or(CHAT_MIX_CENTER + 3)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     /// Master EQ switch. When false, flat 0.0 dB bypass is applied to hardware DSP while
@@ -270,6 +322,9 @@ pub struct Config {
     /// Base station LED lighting configuration (volume control circle + 6 individual buttons).
     #[serde(default)]
     pub lighting: StationLightingConfig,
+    /// Custom Game focus and Chat focus positions for the Game/Chat mixer.
+    #[serde(default)]
+    pub chat_mix: ChatMixFocusConfig,
 }
 
 fn default_enabled() -> bool {
@@ -295,6 +350,7 @@ impl Default for Config {
             custom_presets: Vec::new(),
             prompt_mode: PromptSoundMode::Tone,
             lighting: StationLightingConfig::default(),
+            chat_mix: ChatMixFocusConfig::default(),
         }
     }
 }
@@ -380,6 +436,7 @@ impl Config {
                 *g = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
             }
             cfg.lighting.brightness = cfg.lighting.brightness.min(100);
+            cfg.chat_mix = cfg.chat_mix.sanitized();
             Ok(cfg)
         } else {
             let cfg = Config::default();
@@ -672,5 +729,50 @@ mod tests {
         let min_v = normed.iter().copied().fold(f32::INFINITY, f32::min);
         let max_v = normed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!((min_v + max_v).abs() < 0.2);
+    }
+
+    #[test]
+    fn chat_mix_focus_defaults_roundtrip_and_sanitizes_bounds() {
+        // Older config files without [chat_mix] stay backward compatible.
+        let legacy = r#"
+            preset_name = "Flat"
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        "#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.chat_mix, ChatMixFocusConfig::default());
+        assert_eq!(parsed.chat_mix.game_focus, -3);
+        assert_eq!(parsed.chat_mix.chat_focus, 3);
+        assert_eq!(parsed.chat_mix.game_focus_raw(), 125);
+        assert_eq!(parsed.chat_mix.chat_focus_raw(), 131);
+
+        let custom = ChatMixFocusConfig {
+            game_focus: -5,
+            chat_focus: 2,
+        };
+        let mut cfg = Config {
+            chat_mix: custom,
+            ..Config::default()
+        };
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        cfg = toml::from_str(&serialized).unwrap();
+        assert_eq!(cfg.chat_mix, custom);
+        assert_eq!(cfg.chat_mix.game_focus_raw(), 123);
+        assert_eq!(cfg.chat_mix.chat_focus_raw(), 130);
+
+        let bad = ChatMixFocusConfig {
+            game_focus: 2,
+            chat_focus: -1,
+        }
+        .sanitized();
+        assert_eq!(bad.game_focus, -1);
+        assert_eq!(bad.chat_focus, 1);
+
+        let extreme = ChatMixFocusConfig {
+            game_focus: -9,
+            chat_focus: 9,
+        }
+        .sanitized();
+        assert_eq!(extreme.game_focus, -5);
+        assert_eq!(extreme.chat_focus, 5);
     }
 }
