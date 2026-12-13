@@ -53,15 +53,15 @@ const PAGE_TRANSITION: f64 = 0.24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Equalizer,
-    Microphone,
     Lights,
+    Microphone,
     Headset,
 }
 
 const PAGES: [Page; 4] = [
     Page::Equalizer,
-    Page::Microphone,
     Page::Lights,
+    Page::Microphone,
     Page::Headset,
 ];
 
@@ -950,8 +950,8 @@ impl eframe::App for StudioApp {
                 let rect = ui.max_rect().translate(shift);
                 match self.page {
                     Page::Equalizer => self.draw_equalizer(ui, rect),
-                    Page::Microphone => self.draw_microphone(ui, rect),
                     Page::Lights => self.draw_lighting(ui, rect),
+                    Page::Microphone => self.draw_microphone(ui, rect),
                     Page::Headset => self.draw_headset(ui, rect),
                 }
             });
@@ -994,8 +994,8 @@ impl StudioApp {
         let tabs = Rect::from_center_size(full.center(), Vec2::new(442.0, 42.0));
         let items = [
             (icon::EQUALIZER, "Equalizer"),
-            (icon::VOICE, "Microphone"),
             (icon::LIGHT, "Lights"),
+            (icon::MIC, "Microphone"),
             (icon::HEADSET, "Headset"),
         ];
         if let Some(i) = widgets::segmented(ui, tabs, "pages", &items, self.page as usize) {

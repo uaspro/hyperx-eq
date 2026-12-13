@@ -422,7 +422,14 @@ fn all_controls_fit_the_smallest_window() {
     edited.connection = ConnectionState::HeadsetSleeping;
     let mut rig = Rig::new(MIN_SIZE, edited.clone());
     rig.frames(60);
-    for page in ["Equalizer", "Microphone", "Lights", "Headset"] {
+    let pages = ["Equalizer", "Lights", "Microphone", "Headset"];
+    let tab_centers = pages.map(|page| {
+        to_rect(rig.harness.get_by_role_and_label(Role::Button, page).raw_bounds())
+            .center()
+            .x
+    });
+    assert!(tab_centers.windows(2).all(|pair| pair[0] < pair[1]));
+    for page in pages {
         if page != "Equalizer" {
             rig.click(page);
             rig.frames(15);
@@ -781,7 +788,7 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
     harness.get_by_label("Microphone").click();
     harness.step();
     harness
-        .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+        .get_by_role_and_label(Role::Button, "Unmute microphone")
         .click();
     harness.step();
     assert!(cmds.try_iter().any(|cmd| matches!(
@@ -810,6 +817,12 @@ fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
     assert!(rig.microphone_sent().is_empty());
     rig.frames(5);
     assert_eq!(rig.microphone_sent(), [(MicrophoneChange::Gain(13), 101)]);
+    assert_eq!(
+        rig.harness
+            .get_by_role_and_label(Role::Slider, "Microphone gain")
+            .numeric_value(),
+        Some(65.0)
+    );
 
     // Keep only the latest local value while waiting for the first readback.
     for _ in 0..2 {
@@ -830,7 +843,7 @@ fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
     rig.reply(sleeping, Origin::Poll);
     assert!(
         rig.harness
-            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+            .get_by_role_and_label(Role::Button, "Mute microphone")
             .is_disabled()
     );
     state.microphone.as_mut().unwrap().session = 102;
@@ -847,18 +860,18 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
     let mut rig = Rig::new(DEFAULT_SIZE, state.clone());
     rig.click("Microphone");
     rig.frames(15);
-    assert!(rig.harness.query_by_label("Microphone muted").is_some());
+    assert!(rig.harness.query_by_label("Mic muted").is_some());
     assert_eq!(
         tray_microphone_action(state.live_microphone()).0,
         "Unmute microphone (muted)"
     );
-    rig.click("Mute microphone");
+    rig.click("Unmute microphone");
     assert_eq!(
         rig.microphone_sent(),
         [(MicrophoneChange::Mute(false), 101)]
     );
     assert!(
-        rig.harness.query_by_label("Microphone muted").is_some(),
+        rig.harness.query_by_label("Mic muted").is_some(),
         "wait for readback"
     );
 
@@ -871,14 +884,14 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
     rig.frames(1);
     assert!(
         rig.harness
-            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
+            .get_by_role_and_label(Role::Button, "Mute microphone")
             .is_disabled()
     );
 
     // A read after a physical button action updates both surfaces without another write.
     state.microphone.as_mut().unwrap().muted = false;
     rig.reply(state.clone(), Origin::Poll);
-    assert!(rig.harness.query_by_label("Microphone live").is_some());
+    assert!(rig.harness.query_by_label("Mic unmuted").is_some());
     assert_eq!(
         tray_microphone_action(state.live_microphone()).0,
         "Mute microphone (live)"
@@ -886,7 +899,11 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
     assert!(rig.microphone_sent().is_empty());
 
     for enabled in [false, true] {
-        rig.click("Enable microphone monitoring");
+        rig.click(if enabled {
+            "Turn on sidetone"
+        } else {
+            "Turn off sidetone"
+        });
         assert_eq!(
             rig.microphone_sent(),
             [(MicrophoneChange::Monitoring(enabled), 101)]
@@ -897,7 +914,12 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
             .harness
             .get_by_role_and_label(Role::Slider, "Sidetone level");
         assert_eq!(slider.is_disabled(), !enabled);
-        assert_eq!(slider.numeric_value(), Some(8.0));
+        assert_eq!(slider.numeric_value(), Some(40.0));
+        assert!(
+            rig.harness
+                .query_by_label(if enabled { "40%" } else { "40% saved" })
+                .is_some()
+        );
     }
 }
 
@@ -912,7 +934,8 @@ fn microphone_presets_save_confirmed_settings_and_apply_by_fixed_name_while_mute
         ("Meeting", 9, false, 4),
         ("Late night", 3, true, 1),
     ] {
-        assert!(rig.harness.get_by_label(name).is_disabled());
+        let apply_label = format!("Apply {name}");
+        assert!(rig.harness.get_by_label(&apply_label).is_disabled());
         let settings = MicrophoneSettings {
             gain,
             monitoring,
@@ -923,6 +946,9 @@ fn microphone_presets_save_confirmed_settings_and_apply_by_fixed_name_while_mute
         rig.click(&format!("Save {name}"));
         rig.frames(6);
         state.config = rig.applied().pop().unwrap();
+        assert!(rig.harness.get_by_label(&apply_label).is_disabled());
+        assert!(rig.harness.get_by_label(&format!("Update {name}")).is_disabled());
+        assert!(rig.harness.query_by_label("Matches headset").is_some());
         let presets = &state.config.microphone_presets;
         let saved = match name {
             "Gaming" => presets.gaming,
@@ -935,14 +961,15 @@ fn microphone_presets_save_confirmed_settings_and_apply_by_fixed_name_while_mute
 
         state.microphone.as_mut().unwrap().settings.gain = 1;
         rig.reply(state.clone(), Origin::Apply);
-        rig.click(name);
+        assert!(!rig.harness.get_by_label(&format!("Update {name}")).is_disabled());
+        rig.click(&apply_label);
         assert_eq!(
             rig.microphone_sent(),
             [(MicrophoneChange::Preset(settings), 101)]
         );
         state.microphone.as_mut().unwrap().settings = settings;
         rig.reply(state.clone(), Origin::Audio(AudioField::Microphone));
-        assert!(rig.harness.query_by_label("Microphone muted").is_some());
+        assert!(rig.harness.query_by_label("Mic muted").is_some());
     }
 }
 
@@ -957,7 +984,7 @@ fn a_daemon_without_microphone_state_leaves_controls_disabled() {
     for label in [
         "Mute microphone",
         "Microphone gain",
-        "Enable microphone monitoring",
+        "Turn on sidetone",
         "Sidetone level",
         "Save Gaming",
     ] {
