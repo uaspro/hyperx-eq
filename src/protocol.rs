@@ -25,6 +25,9 @@ pub const FILTER_TYPE_BIQUAD: u8 = 0x04;
 /// Playback EQ target type (`0x01`).
 pub const EQ_TYPE_PLAYBACK: u8 = 0x01;
 
+/// Number of onboard playback EQ slots supported by Cloud Alpha 2 Wireless.
+pub const ONBOARD_EQ_SLOT_COUNT: usize = 3;
+
 /// Gain range supported by Cloud Alpha 2 Wireless onboard EQ (±8.0 dB).
 pub const MIN_GAIN_DB: f32 = -8.0;
 pub const MAX_GAIN_DB: f32 = 8.0;
@@ -102,6 +105,10 @@ pub enum ProtocolError {
     ShortReport { expected: usize, actual: usize },
     UnexpectedHeader { expected: (u8, u8), actual: (u8, u8) },
     InvalidSlot(u8),
+    InvalidEqType { expected: u8, actual: u8 },
+    SlotIndexMismatch { expected: u8, actual: u8 },
+    InvalidBandFrequency { band: usize, expected: u16, actual: u16 },
+    InvalidBandGain { band: usize, byte0: u8, byte1: u8 },
     InvalidChatMixRaw(u8),
     InvalidChatMixStep(i8),
 }
@@ -118,6 +125,28 @@ impl fmt::Display for ProtocolError {
                 expected.0, expected.1, actual.0, actual.1
             ),
             Self::InvalidSlot(s) => write!(f, "Invalid onboard EQ slot index: {s} (expected 1..=3)"),
+            Self::InvalidEqType { expected, actual } => write!(
+                f,
+                "Unexpected onboard EQ type: expected 0x{expected:02X}, got 0x{actual:02X}"
+            ),
+            Self::SlotIndexMismatch { expected, actual } => write!(
+                f,
+                "Onboard EQ slot mismatch: requested slot {expected}, got slot {actual}"
+            ),
+            Self::InvalidBandFrequency {
+                band,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "Unexpected frequency on band {}: expected {expected} Hz, got {actual} Hz",
+                band + 1
+            ),
+            Self::InvalidBandGain { band, byte0, byte1 } => write!(
+                f,
+                "Invalid gain bytes on band {}: 0x{byte0:02X} 0x{byte1:02X}",
+                band + 1
+            ),
             Self::InvalidChatMixRaw(v) => write!(
                 f,
                 "Invalid game/chat balance value: {v} (expected {CHAT_MIX_MIN}..={CHAT_MIX_MAX})"
@@ -254,6 +283,50 @@ pub struct OnboardEqSlot {
     pub eq_type: u8,
     pub eq_index: u8,
     pub bands: [WireEqBand; 10],
+}
+
+impl OnboardEqSlot {
+    /// Validate that a read playback EQ slot matches the requested slot index, playback type,
+    /// standard 10-band frequencies, and in-range wire gains.
+    pub fn validate_playback(&self, expected_index: u8) -> Result<(), ProtocolError> {
+        if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&expected_index) {
+            return Err(ProtocolError::InvalidSlot(expected_index));
+        }
+        if self.eq_type != EQ_TYPE_PLAYBACK {
+            return Err(ProtocolError::InvalidEqType {
+                expected: EQ_TYPE_PLAYBACK,
+                actual: self.eq_type,
+            });
+        }
+        if self.eq_index != expected_index {
+            return Err(ProtocolError::SlotIndexMismatch {
+                expected: expected_index,
+                actual: self.eq_index,
+            });
+        }
+        for (i, band) in self.bands.iter().enumerate() {
+            if band.frequency_hz != ONBOARD_EQ_FREQUENCIES[i] {
+                return Err(ProtocolError::InvalidBandFrequency {
+                    band: i,
+                    expected: ONBOARD_EQ_FREQUENCIES[i],
+                    actual: band.frequency_hz,
+                });
+            }
+            let int_part = band.gain_byte0 & 0x7F;
+            if band.gain_byte1 > 9 || int_part > 8 || (int_part == 8 && band.gain_byte1 > 0) {
+                return Err(ProtocolError::InvalidBandGain {
+                    band: i,
+                    byte0: band.gain_byte0,
+                    byte1: band.gain_byte1,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn gains_db(&self) -> [f32; 10] {
+        std::array::from_fn(|i| self.bands[i].gain_db())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

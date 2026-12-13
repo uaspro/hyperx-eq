@@ -3,7 +3,9 @@
 
 use crate::config::Config;
 use crate::engine::AudioChange;
-use crate::protocol::{BatteryInfo, MicrophoneSettings, PromptSoundMode};
+use crate::protocol::{
+    BatteryInfo, MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode,
+};
 use crate::startup::to_wide;
 use serde::{Deserialize, Serialize};
 use std::ptr::{null, null_mut};
@@ -66,6 +68,97 @@ pub struct DaemonState {
     /// Advances only when a device-info query receives its matching response.
     #[serde(default)]
     pub station_reads: u64,
+    /// Multi-slot onboard hardware EQ state, backup info, and confirmed active slot cue for HX-04.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboard_profiles: Option<OnboardProfilesState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotSyncStatus {
+    /// Slot has not been read from the headset yet (or headset is disconnected/unknown).
+    Unknown,
+    /// Slot was read and validated from the headset and matches desired/observed hardware state.
+    Synced,
+    /// Local edits or preset assignment are waiting to be written to this slot.
+    Pending,
+    /// Temporary flat EQ bypass is active on this slot while its stored curve is preserved.
+    Bypassed,
+    /// Slot read or validation failed (invalid type, index, band count, frequencies, or unreadable).
+    Invalid,
+    /// Slot index exceeds the number of onboard playback EQ slots reported by the headset.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareSlotState {
+    pub index: u8,
+    pub status: SlotSyncStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_gains_db: Option<[f32; 10]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl HardwareSlotState {
+    pub fn unknown(index: u8) -> Self {
+        Self {
+            index,
+            status: SlotSyncStatus::Unknown,
+            hardware_gains_db: None,
+            error: None,
+        }
+    }
+}
+
+/// Confirmed active onboard profile slot and its chosen indicator color.
+/// Published on `DaemonState` so HX-04 can trigger a brief ring cue only on confirmed changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveProfileCue {
+    pub slot: u8,
+    pub color: [u8; 3],
+    pub change_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardBackupInfo {
+    /// Non-reversible device fingerprint prefix (never the raw serial number).
+    pub device_tag: String,
+    pub captured_unix_seconds: u64,
+    pub active_slot: u8,
+    pub slot_count: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnboardProfilesState {
+    pub supported_slots: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_active_slot: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cue: Option<ActiveProfileCue>,
+    pub slots: [HardwareSlotState; ONBOARD_EQ_SLOT_COUNT],
+    pub ready_to_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<OnboardBackupInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_block_reason: Option<String>,
+}
+
+impl OnboardProfilesState {
+    pub fn unknown() -> Self {
+        Self {
+            supported_slots: ONBOARD_EQ_SLOT_COUNT as u8,
+            confirmed_active_slot: None,
+            active_cue: None,
+            slots: [
+                HardwareSlotState::unknown(1),
+                HardwareSlotState::unknown(2),
+                HardwareSlotState::unknown(3),
+            ],
+            ready_to_write: false,
+            backup: None,
+            write_block_reason: None,
+        }
+    }
 }
 
 impl DaemonState {
@@ -100,7 +193,7 @@ impl From<BatteryInfo> for BatteryInfoDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetState,
-    UpdateConfig { config: Config, force: bool },
+    UpdateConfig { config: Box<Config>, force: bool },
     /// Hardware playback level in percent. The headset stores it, so it is not part of `Config`.
     SetPlaybackVolume { percent: u8 },
     SetAudio {
@@ -108,12 +201,32 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         microphone_session: Option<u64>,
     },
+    /// Select an active onboard playback EQ slot (`1..=3`) without rewriting flash bands.
+    SelectSlot { slot: u8 },
+    /// Write bands to a specific onboard playback EQ slot (`1..=3`) without touching the others.
+    WriteSlot {
+        slot: u8,
+        name: String,
+        gains_db: [f32; 10],
+        #[serde(default = "default_true_ipc")]
+        activate: bool,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Deliberately restore the per-device pre-overwrite onboard EQ backup.
+    RestoreOnboardBackup,
+    /// Re-read all supported onboard slots from hardware without writing anything.
+    RefreshProfiles,
     /// Close (`true`) or reopen the station so Windows can restart it.
     PauseStation { paused: bool },
     SetStartup { enabled: bool },
     ImportNgenuity { preset_name: String },
     ShowUi,
     QuitDaemon,
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

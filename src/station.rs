@@ -436,6 +436,7 @@ mod tests {
             last_message: String::new(),
             last_sync_unix_seconds: None,
             station_reads,
+            onboard_profiles: None,
         }
     }
 

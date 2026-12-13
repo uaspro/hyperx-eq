@@ -5,17 +5,18 @@ use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
 use crate::engine::{
-    AudioChange, EngineError, MicrophoneChange, apply_preset_with_device_info,
-    apply_station_lighting, query_device_info, read_live_audio, set_audio, show_volume_on_ring,
+    AudioChange, EngineError, MicrophoneChange, apply_station_lighting, query_device_info,
+    read_live_audio, set_audio, show_volume_on_ring,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
-    serve_pipe, wake_pipe_for_shutdown,
+    OnboardProfilesState, serve_pipe, wake_pipe_for_shutdown,
 };
+use crate::profiles::{PendingSlotWrite, ProfileSyncController};
 use crate::protocol::{
     BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, GenericAudioSettings, MicrophoneSettings,
-    Notification, PromptSoundMode, playback_volume_raw_to_percent,
+    Notification, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, playback_volume_raw_to_percent,
 };
 use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
 use crate::{log_error, log_info, log_warn};
@@ -83,6 +84,11 @@ const IDM_OPEN_CONFIG: usize = 1006;
 const IDM_OPEN_LOG: usize = 1007;
 const IDM_QUIT: usize = 1008;
 const IDM_MICROPHONE: usize = 1009;
+const IDM_SLOT_1: usize = 1010;
+const IDM_SLOT_2: usize = 1011;
+const IDM_SLOT_3: usize = 1012;
+const IDM_LOCK_PROFILE: usize = 1013;
+const PROFILE_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayColor {
@@ -116,6 +122,12 @@ struct SharedState {
     force_reapply: AtomicBool,
     next_audio_id: AtomicU64,
     pending_audio: Mutex<Option<PendingAudio>>,
+    next_profile_id: AtomicU64,
+    pending_profile: Mutex<Option<PendingProfileOp>>,
+    /// Deferred per-slot curve edits (preserved across headset sleep until applied to that slot).
+    deferred_slot_writes: Mutex<[Option<PendingSlotWrite>; ONBOARD_EQ_SLOT_COUNT]>,
+    /// Explicit slot selection requested via `UpdateConfig` when `onboard_slot` changed.
+    explicit_select_slot: Mutex<Option<u8>>,
     /// When the system last resumed, until the settle time has passed.
     resumed_at: Mutex<Option<Instant>>,
     /// Set while the window restarts the station; the daemon closes its handle until then.
@@ -123,6 +135,29 @@ struct SharedState {
     /// True once the monitor has closed its handle for a pause.
     released: AtomicBool,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
+}
+
+#[derive(Debug, Clone)]
+enum ProfileOp {
+    SelectSlot {
+        slot: u8,
+    },
+    WriteSlot {
+        slot: u8,
+        name: String,
+        gains_db: [f32; 10],
+        activate: bool,
+        force: bool,
+    },
+    RestoreBackup,
+    Refresh,
+}
+
+struct PendingProfileOp {
+    id: u64,
+    op: ProfileOp,
+    start_before: Instant,
+    reply: mpsc::Sender<IpcResponse>,
 }
 
 struct PendingAudio {
@@ -213,6 +248,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         last_message: "Searching for headset...".to_string(),
         last_sync_unix_seconds: None,
         station_reads: 0,
+        onboard_profiles: Some(OnboardProfilesState::unknown()),
     };
 
     let shared = Arc::new(SharedState {
@@ -222,6 +258,10 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         force_reapply: AtomicBool::new(false),
         next_audio_id: AtomicU64::new(1),
         pending_audio: Mutex::new(None),
+        next_profile_id: AtomicU64::new(1),
+        pending_profile: Mutex::new(None),
+        deferred_slot_writes: Mutex::new([None, None, None]),
+        explicit_select_slot: Mutex::new(None),
         resumed_at: Mutex::new(None),
         paused_until: Mutex::new(None),
         released: AtomicBool::new(false),
@@ -363,16 +403,47 @@ fn handle_ipc_request(
                     last_message: "State lock error".to_string(),
                     last_sync_unix_seconds: None,
                     station_reads: 0,
+                    onboard_profiles: None,
                 });
             st.startup_enabled = is_startup_enabled();
             IpcResponse::State(Box::new(st))
         }
-        IpcRequest::UpdateConfig { config, force } => {
+        IpcRequest::UpdateConfig { mut config, force } => {
+            let (deferred_writes, explicit_slot) = if let Ok(st) = shared.daemon_state.lock() {
+                reconcile_update_config(
+                    &st.config,
+                    st.onboard_profiles.as_ref(),
+                    &mut config,
+                    force,
+                )
+            } else {
+                (Vec::new(), None)
+            };
+
             if let Err(e) = config.save() {
                 return IpcResponse::Error(e);
             }
+            if !deferred_writes.is_empty()
+                && let Ok(mut guard) = shared.deferred_slot_writes.lock()
+            {
+                for w in deferred_writes {
+                    if (1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&w.slot) {
+                        let idx = w.slot as usize - 1;
+                        guard[idx] = Some(w);
+                    }
+                }
+            }
+            if let Some(slot) = explicit_slot {
+                *shared.explicit_select_slot.lock().unwrap() = Some(slot);
+            }
             if let Ok(mut st) = shared.daemon_state.lock() {
-                st.config = config;
+                // Keep active_cue color synchronized with config color edits immediately.
+                if let Some(profiles) = &mut st.onboard_profiles
+                    && let Some(cue) = &mut profiles.active_cue
+                {
+                    cue.color = config.slot_color(cue.slot);
+                }
+                st.config = *config;
                 st.syncing = true;
             }
             if force {
@@ -382,6 +453,27 @@ fn handle_ipc_request(
             let st = shared.daemon_state.lock().unwrap().clone();
             IpcResponse::State(Box::new(st))
         }
+        IpcRequest::SelectSlot { slot } => {
+            request_profile_op(shared, ProfileOp::SelectSlot { slot })
+        }
+        IpcRequest::WriteSlot {
+            slot,
+            name,
+            gains_db,
+            activate,
+            force,
+        } => request_profile_op(
+            shared,
+            ProfileOp::WriteSlot {
+                slot,
+                name,
+                gains_db,
+                activate,
+                force,
+            },
+        ),
+        IpcRequest::RestoreOnboardBackup => request_profile_op(shared, ProfileOp::RestoreBackup),
+        IpcRequest::RefreshProfiles => request_profile_op(shared, ProfileOp::Refresh),
         IpcRequest::SetPlaybackVolume { percent } => {
             request_audio_change(shared, AudioChange::PlaybackVolume { percent }, None)
         }
@@ -442,18 +534,28 @@ fn handle_ipc_request(
                         .lock()
                         .map(|g| g.config.clone())
                         .unwrap_or_default();
-                    cfg.preset_name = preset_name.clone();
-                    cfg.gains_db = gains;
+                    let target_slot = cfg.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+                    cfg.set_slot_curve(target_slot, &preset_name, gains);
                     cfg.enabled = true;
                     if let Err(e) = cfg.save() {
                         return IpcResponse::Error(e);
+                    }
+                    if let Ok(mut guard) = shared.deferred_slot_writes.lock() {
+                        guard[target_slot as usize - 1] = Some(PendingSlotWrite {
+                            slot: target_slot,
+                            name: preset_name.clone(),
+                            gains_db: gains,
+                            force: false,
+                        });
                     }
                     if let Ok(mut st) = shared.daemon_state.lock() {
                         st.config = cfg;
                         st.syncing = true;
                     }
                     shared.wake();
-                    IpcResponse::Ok(format!("Imported `{preset_name}` from NGENUITY"))
+                    IpcResponse::Ok(format!(
+                        "Imported `{preset_name}` from NGENUITY into Slot {target_slot}"
+                    ))
                 }
                 Err(e) => IpcResponse::Error(e),
             }
@@ -530,6 +632,178 @@ fn audio_request_is_current(
     Ok(())
 }
 
+fn reconcile_update_config(
+    prev: &Config,
+    onboard: Option<&OnboardProfilesState>,
+    config: &mut Config,
+    force: bool,
+) -> (Vec<PendingSlotWrite>, Option<u8>) {
+    let mut deferred_writes: Vec<PendingSlotWrite> = Vec::new();
+    let mut explicit_slot: Option<u8> = None;
+    let slot_changed_by_caller = config.onboard_slot != prev.onboard_slot;
+    let top_level_gains_changed = !slot_changed_by_caller && config.gains_db != prev.gains_db;
+    let caller_slot = config.onboard_slot;
+
+    // Queue targeted flash writes ONLY for slots whose desired curves actually changed by the caller.
+    for idx in 1..=ONBOARD_EQ_SLOT_COUNT as u8 {
+        let prev_gains = prev.slot_desired_gains(idx);
+        let next_gains = config.slot_desired_gains(idx);
+        if idx == caller_slot && top_level_gains_changed {
+            let name = config.preset_name.clone();
+            let gains = config.gains_db;
+            config.set_slot_curve(idx, &name, gains);
+            deferred_writes.push(PendingSlotWrite {
+                slot: idx,
+                name,
+                gains_db: gains,
+                force,
+            });
+        } else if let Some(gains) = next_gains
+            && prev_gains != Some(gains)
+        {
+            let name = config.slot_name(idx);
+            config.set_slot_curve(idx, &name, gains);
+            deferred_writes.push(PendingSlotWrite {
+                slot: idx,
+                name,
+                gains_db: gains,
+                force,
+            });
+        }
+    }
+
+    // An unrelated save (lighting, prompt mode, chat mix, etc.) must never silently
+    // reverse a newer physical station slot in follow mode.
+    if !slot_changed_by_caller
+        && !config.lock_active_profile
+        && let Some(confirmed) = onboard.and_then(|p| p.confirmed_active_slot)
+        && confirmed != config.onboard_slot
+    {
+        let hw_gains = onboard.and_then(|p| p.slots[confirmed as usize - 1].hardware_gains_db);
+        config.select_active_slot(confirmed, hw_gains);
+    } else if slot_changed_by_caller {
+        explicit_slot = Some(config.onboard_slot);
+    }
+
+    (deferred_writes, explicit_slot)
+}
+
+fn request_profile_op(shared: &SharedState, op: ProfileOp) -> IpcResponse {
+    if shared.paused_until.lock().unwrap().is_some() {
+        return IpcResponse::Error("The base station is restarting".to_owned());
+    }
+    match &op {
+        ProfileOp::SelectSlot { slot } => {
+            if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(slot) {
+                return IpcResponse::Error(format!(
+                    "Invalid onboard EQ slot index: {slot} (expected 1..=3)"
+                ));
+            }
+            if !shared
+                .daemon_state
+                .lock()
+                .unwrap()
+                .connection
+                .audio_is_live()
+            {
+                return IpcResponse::Error("The headset is not connected".to_owned());
+            }
+        }
+        ProfileOp::WriteSlot {
+            slot,
+            name,
+            gains_db,
+            activate,
+            force,
+        } => {
+            if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(slot) {
+                return IpcResponse::Error(format!(
+                    "Invalid onboard EQ slot index: {slot} (expected 1..=3)"
+                ));
+            }
+            let live = shared
+                .daemon_state
+                .lock()
+                .unwrap()
+                .connection
+                .audio_is_live();
+            if !live {
+                // Deferred edit while sleeping/offline: persist and bind strictly to `slot`.
+                let mut cfg = shared.daemon_state.lock().unwrap().config.clone();
+                cfg.set_slot_curve(*slot, name, *gains_db);
+                if *activate {
+                    cfg.enabled = true;
+                }
+                if let Err(e) = cfg.save() {
+                    return IpcResponse::Error(e);
+                }
+                if let Ok(mut guard) = shared.deferred_slot_writes.lock() {
+                    guard[*slot as usize - 1] = Some(PendingSlotWrite {
+                        slot: *slot,
+                        name: name.clone(),
+                        gains_db: *gains_db,
+                        force: *force,
+                    });
+                }
+                let mut st = shared.daemon_state.lock().unwrap();
+                st.config = cfg;
+                if let Some(profiles) = &mut st.onboard_profiles {
+                    profiles.slots[*slot as usize - 1].status = crate::ipc::SlotSyncStatus::Pending;
+                }
+                let snapshot = st.clone();
+                drop(st);
+                shared.wake();
+                return IpcResponse::State(Box::new(snapshot));
+            }
+        }
+        ProfileOp::RestoreBackup => {
+            if !shared
+                .daemon_state
+                .lock()
+                .unwrap()
+                .connection
+                .audio_is_live()
+            {
+                return IpcResponse::Error(
+                    "Connect the headset to restore its onboard EQ backup".to_owned(),
+                );
+            }
+        }
+        ProfileOp::Refresh => {}
+    }
+
+    let id = shared.next_profile_id.fetch_add(1, Ordering::Relaxed);
+    let (reply, result) = mpsc::channel();
+    let replaced = shared.pending_profile.lock().unwrap().replace(PendingProfileOp {
+        id,
+        op,
+        start_before: Instant::now() + AUDIO_START_LIMIT,
+        reply,
+    });
+    if let Some(old) = replaced {
+        let _ = old.reply.send(IpcResponse::Error(
+            "Superseded by a newer profile request".to_owned(),
+        ));
+    }
+    shared.wake();
+    match result.recv_timeout(PROFILE_OP_REPLY_LIMIT) {
+        Ok(resp) => resp,
+        Err(_) => {
+            let mut slot = shared.pending_profile.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+            }
+            IpcResponse::Error("The app could not confirm the onboard profile change".to_owned())
+        }
+    }
+}
+
+fn reject_pending_profile(shared: &SharedState, message: &str) {
+    if let Some(pending) = shared.pending_profile.lock().unwrap().take() {
+        let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
+    }
+}
+
 fn reject_pending_audio(shared: &SharedState, message: &str) {
     if let Some(pending) = shared.pending_audio.lock().unwrap().take() {
         let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
@@ -541,8 +815,15 @@ fn invalidate_live_audio(shared: &SharedState, message: &str) {
         let mut st = shared.daemon_state.lock().unwrap();
         st.connection = ConnectionState::Reconnecting;
         st.microphone = None;
+        if let Some(profiles) = &mut st.onboard_profiles {
+            profiles.confirmed_active_slot = None;
+            profiles.active_cue = None;
+            profiles.ready_to_write = false;
+        }
     }
+    *shared.explicit_select_slot.lock().unwrap() = None;
     reject_pending_audio(shared, message);
+    reject_pending_profile(shared, message);
 }
 
 fn unix_now() -> u64 {
@@ -602,25 +883,38 @@ const VOLUME_DISPLAY_HOLD: Duration = Duration::from_secs(2);
 
 fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let wake_event = shared.wake_event as HANDLE;
+    let backup_dir = Config::backup_dir();
+    let mut controller = ProfileSyncController::new();
     let mut device: Option<HidDevice> = None;
     let mut last_battery: Option<BatteryInfo> = None;
     let mut last_prompt: Option<PromptSoundMode> = None;
     let mut last_brightness: Option<u8> = None;
     let mut last_applied_lighting: Option<StationLightingConfig> = None;
     let mut last_synced_config: Option<Config> = None;
+    let mut last_device_info: Option<crate::protocol::DeviceInfo> = None;
     // Set while the volume circle shows the volume level instead of its lighting effect.
     let mut volume_shown_until: Option<Instant> = None;
     let mut failures: u32 = 0;
     let mut station_timeouts: u32 = 0;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
-        let cfg = match Config::load_or_create() {
+        let mut cfg = match Config::load_or_create() {
             Ok(c) => c,
             Err(e) => {
                 log_error!("Config load error: {e}");
                 Config::default()
             }
         };
+
+        // Transfer any deferred per-slot writes queued while sleeping or via UpdateConfig.
+        if let Ok(mut guard) = shared.deferred_slot_writes.lock() {
+            for pending in guard.iter_mut() {
+                if let Some(write) = pending.take() {
+                    controller.queue_slot_write(write);
+                }
+            }
+        }
+        let explicit_select = shared.explicit_select_slot.lock().unwrap().take();
 
         let force = shared.force_reapply.swap(false, Ordering::AcqRel);
         if volume_shown_until.take().is_some() {
@@ -641,12 +935,15 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             if device.take().is_some() {
                 log_info!("Released the base station so it can be restarted");
             }
+            controller.reset_connection(false);
+            last_device_info = None;
             last_applied_lighting = None;
             last_synced_config = None;
             failures = 0;
             station_timeouts = 0;
             let mut st = shared.daemon_state.lock().unwrap();
             st.last_message = "Base station restart in progress".to_owned();
+            st.onboard_profiles = Some(controller.state_snapshot(&cfg, false));
             drop(st);
             shared.released.store(true, Ordering::Release);
             unsafe { WaitForSingleObject(wake_event, 1_000) };
@@ -665,10 +962,13 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         if !settle_left.is_zero() {
             invalidate_live_audio(&shared, "Waiting for the base station");
             device = None;
+            controller.reset_connection(false);
+            last_device_info = None;
             last_applied_lighting = None;
             last_synced_config = None;
             let mut st = shared.daemon_state.lock().unwrap();
             st.last_message = "Waiting for the base station".to_owned();
+            st.onboard_profiles = Some(controller.state_snapshot(&cfg, false));
             drop(st);
             unsafe { WaitForSingleObject(wake_event, settle_left.as_millis() as u32) };
             continue;
@@ -683,11 +983,15 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         dev.path()
                     );
                     device = Some(dev);
+                    controller.reset_connection(false);
+                    last_device_info = None;
                     last_applied_lighting = None;
                     last_synced_config = None;
                 }
                 Err(HidError::NotFound) => {
                     reject_pending_audio(&shared, "Headset base station not detected");
+                    reject_pending_profile(&shared, "Headset base station not detected");
+                    let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
                         &shared,
                         hwnd_usize,
@@ -702,6 +1006,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         None,
                         None,
                         None,
+                        Some(profiles),
                         "Headset base station not detected",
                     );
                     unsafe { WaitForSingleObject(wake_event, 5_000) };
@@ -711,6 +1016,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     log_warn!("HID open failed: {e}");
                     let msg = format!("HID error: {e}");
                     reject_pending_audio(&shared, &msg);
+                    reject_pending_profile(&shared, &msg);
+                    let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
                         &shared,
                         hwnd_usize,
@@ -725,6 +1032,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         None,
                         None,
                         None,
+                        Some(profiles),
                         &msg,
                     );
                     unsafe { WaitForSingleObject(wake_event, 3_000) };
@@ -736,11 +1044,12 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         let dev = device.as_mut().unwrap();
 
         let mut station_responded = false;
-        let result = (|| -> Result<Option<crate::engine::ApplyOutcome>, EngineError> {
+        let result = (|| -> Result<Option<crate::profiles::ProfileSyncOutcome>, EngineError> {
             // Confirm the control endpoint responds before sending any writes, especially on reopen.
             let info = query_device_info(dev)?;
             station_responded = true;
             station_timeouts = 0;
+            last_device_info = Some(info.clone());
             {
                 let mut st = shared.daemon_state.lock().unwrap();
                 st.station_reads = st.station_reads.wrapping_add(1);
@@ -749,6 +1058,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_prompt = None;
                     last_brightness = None;
                     last_synced_config = None;
+                    controller.reset_connection(true);
                     st.battery = None;
                     st.playback_volume = None;
                     st.playback_muted = None;
@@ -813,9 +1123,124 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 let _ = pending.reply.send(response);
             }
 
+            // Handle explicit profile IPC commands (SelectSlot, WriteSlot, RestoreBackup, Refresh).
+            let pending_profile = shared.pending_profile.lock().unwrap().take();
+            if let Some(pending_profile) = pending_profile {
+                if Instant::now() >= pending_profile.start_before
+                    || shared.resumed_at.lock().unwrap().is_some()
+                    || shared.paused_until.lock().unwrap().is_some()
+                {
+                    let _ = pending_profile.reply.send(IpcResponse::Error(
+                        "The headset was not available for the onboard profile change".to_owned(),
+                    ));
+                } else {
+                    let op_result = match pending_profile.op {
+                        ProfileOp::SelectSlot { slot } => {
+                            controller.select_slot(dev, &mut cfg, &info, &backup_dir, slot)
+                        }
+                        ProfileOp::WriteSlot {
+                            slot,
+                            name,
+                            gains_db,
+                            activate,
+                            force: force_slot,
+                        } => controller.write_slot(
+                            dev,
+                            &mut cfg,
+                            &info,
+                            &backup_dir,
+                            PendingSlotWrite {
+                                slot,
+                                name,
+                                gains_db,
+                                force: force_slot,
+                            },
+                            activate,
+                        ),
+                        ProfileOp::RestoreBackup => {
+                            match controller.restore_backup(dev, &mut cfg, &info, &backup_dir) {
+                                Ok(restored) => {
+                                    if let Err(e) = cfg.save() {
+                                        log_error!("Failed to save restored config: {e}");
+                                    }
+                                    let profiles = controller.state_snapshot(&cfg, true);
+                                    let outcome = crate::profiles::ProfileSyncOutcome {
+                                        snapshot: crate::engine::HeadsetSnapshot {
+                                            info: info.clone(),
+                                            rf_connected: true,
+                                            audio_settings: Some(restored.audio),
+                                            active_slot: restored.restored_slots
+                                                [cfg.onboard_slot as usize - 1]
+                                                .clone(),
+                                            all_slots: restored.restored_slots,
+                                            battery: last_battery,
+                                            prompt_mode: last_prompt,
+                                            led_brightness: last_brightness,
+                                        },
+                                        profiles,
+                                        bands_written: restored.slots_written,
+                                        slot_switched: restored.slot_switched,
+                                        prompt_updated: false,
+                                        config_changed: true,
+                                    };
+                                    Ok(outcome)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        ProfileOp::Refresh => {
+                            controller.sync(dev, &mut cfg, &info, &backup_dir, false, None)
+                        }
+                    };
+
+                    match op_result {
+                        Ok(outcome) => {
+                            if outcome.config_changed
+                                && let Err(e) = cfg.save()
+                            {
+                                log_error!("Failed to save updated profile config: {e}");
+                            }
+                            apply_sync_outcome_to_state(
+                                &shared,
+                                hwnd_usize,
+                                &cfg,
+                                &outcome,
+                                &mut last_battery,
+                                &mut last_prompt,
+                                &mut last_brightness,
+                                &mut last_synced_config,
+                            );
+                            let st = shared.daemon_state.lock().unwrap().clone();
+                            let _ = pending_profile.reply.send(IpcResponse::State(Box::new(st)));
+                            return Ok(None);
+                        }
+                        Err(EngineError::Hid(HidError::Disconnected)) => {
+                            invalidate_live_audio(&shared, "The base station disconnected");
+                            let _ = pending_profile.reply.send(IpcResponse::Error(
+                                "The base station disconnected".to_owned(),
+                            ));
+                            return Err(EngineError::Hid(HidError::Disconnected));
+                        }
+                        Err(e) => {
+                            log_warn!("Onboard profile operation failed: {e}");
+                            let profiles = controller.state_snapshot(&cfg, true);
+                            if let Ok(mut st) = shared.daemon_state.lock() {
+                                st.onboard_profiles = Some(profiles);
+                            }
+                            let _ = pending_profile
+                                .reply
+                                .send(IpcResponse::Error(e.to_string()));
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+
             // Fast path: live audio edit with unchanged config and lighting needs no full EQ re-sync.
             if handled_audio
                 && !force
+                && explicit_select.is_none()
+                && !controller.has_pending_writes()
                 && last_synced_config.as_ref() == Some(&cfg)
                 && last_applied_lighting.as_ref() == Some(&cfg.lighting)
                 && shared.daemon_state.lock().unwrap().connection.audio_is_live()
@@ -850,7 +1275,9 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     }
                 }
             }
-            apply_preset_with_device_info(dev, &cfg, force, info).map(Some)
+            controller
+                .sync(dev, &mut cfg, &info, &backup_dir, force, explicit_select)
+                .map(Some)
         })();
 
         let wait_ms = match result {
@@ -863,92 +1290,28 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     log_info!("Base station answered again after {failures} failed attempts");
                 }
                 failures = 0;
-                let info = outcome.snapshot.info;
-                if let Some(br) = outcome.snapshot.led_brightness {
-                    last_brightness = Some(br);
+                if outcome.config_changed
+                    && let Err(e) = cfg.save()
+                {
+                    log_error!("Failed to save synced profile config: {e}");
                 }
-                if !outcome.snapshot.rf_connected {
-                    last_synced_config = None;
-                    update_all_state(
-                        &shared,
-                        hwnd_usize,
-                        MonitorStatus {
-                            color: TrayColor::Amber,
-                            headline: "Base station ready • Headset sleeping".to_string(),
-                            tooltip: format!("HyperX EQ — Waiting for headset ({})", cfg.preset_name),
-                        },
-                        ConnectionState::HeadsetSleeping,
-                        &cfg,
-                        None,
-                        None,
-                        None,
-                        last_brightness,
-                        "Headset sleeping",
-                    );
-                    10_000
-                } else {
-                    last_synced_config = Some(cfg.clone());
-                    if let Some(b) = outcome.snapshot.battery {
-                        last_battery = Some(b);
-                    }
-                    if let Some(pm) = outcome.snapshot.prompt_mode {
-                        last_prompt = Some(pm);
-                    }
-                    if outcome.bands_written || outcome.slot_switched || outcome.prompt_updated {
-                        log_info!(
-                            "Synced `{}` (enabled={}) to slot {} (bands_written={}, slot_switched={}, prompt_updated={}, serial={})",
-                            cfg.preset_name,
-                            cfg.enabled,
-                            cfg.onboard_slot,
-                            outcome.bands_written,
-                            outcome.slot_switched,
-                            outcome.prompt_updated,
-                            info.serial
-                        );
-                    }
-                    let bat_str = match last_battery {
-                        Some(b) if b.charging => format!(" • {}% (charging)", b.percent),
-                        Some(b) => format!(" • {}%", b.percent),
-                        None => String::new(),
-                    };
-                    let (color, conn, headline, tooltip) = if cfg.enabled {
-                        (
-                            TrayColor::Green,
-                            ConnectionState::Active,
-                            format!("Cloud Alpha 2 • EQ Active (Slot {}){}", cfg.onboard_slot, bat_str),
-                            format!("HyperX EQ — Active: {}{}", cfg.preset_name, bat_str),
-                        )
-                    } else {
-                        (
-                            TrayColor::Amber,
-                            ConnectionState::Bypassed,
-                            format!("Cloud Alpha 2 • EQ Disabled (Flat){}", bat_str),
-                            format!("HyperX EQ — Bypassed (Flat){}", bat_str),
-                        )
-                    };
-                    update_all_state(
-                        &shared,
-                        hwnd_usize,
-                        MonitorStatus {
-                            color,
-                            headline,
-                            tooltip,
-                        },
-                        conn,
-                        &cfg,
-                        last_battery,
-                        outcome.snapshot.audio_settings.as_ref(),
-                        last_prompt,
-                        last_brightness,
-                        if cfg.enabled { "HW DSP Synced" } else { "EQ Bypassed" },
-                    );
-                    60_000
-                }
+                apply_sync_outcome_to_state(
+                    &shared,
+                    hwnd_usize,
+                    &cfg,
+                    &outcome,
+                    &mut last_battery,
+                    &mut last_prompt,
+                    &mut last_brightness,
+                    &mut last_synced_config,
+                )
             }
             Err(EngineError::Hid(HidError::Disconnected)) => {
                 log_info!("Base station disconnected");
                 invalidate_live_audio(&shared, "The base station disconnected");
                 device = None;
+                controller.reset_connection(false);
+                last_device_info = None;
                 last_battery = None;
                 last_applied_lighting = None;
                 last_synced_config = None;
@@ -956,12 +1319,15 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             }
             Err(e) => {
                 reject_pending_audio(&shared, &e.to_string());
+                reject_pending_profile(&shared, &e.to_string());
                 failures += 1;
                 let delay = retry_delay(failures);
                 // A query that gets no answer is not a lost device: reopening the handle and
                 // resending the lights does not help, and hammering the station keeps it stuck.
                 if matches!(e, EngineError::Hid(HidError::Io { .. })) {
                     device = None;
+                    controller.reset_connection(false);
+                    last_device_info = None;
                     last_applied_lighting = None;
                     last_synced_config = None;
                 }
@@ -994,6 +1360,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         "HyperX EQ — Retrying headset sync".to_string(),
                     )
                 };
+                let profiles = controller.state_snapshot(&cfg, false);
                 update_all_state(
                     &shared,
                     hwnd_usize,
@@ -1008,6 +1375,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     None,
                     None,
                     last_brightness,
+                    Some(profiles),
                     &msg,
                 );
                 unsafe { WaitForSingleObject(wake_event, delay.as_millis() as u32) };
@@ -1040,14 +1408,21 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         } else {
                             format!(" • {}%", b.percent)
                         };
+                        let slot_label = cfg.slot_name(cfg.onboard_slot);
                         if let Ok(mut guard) = shared.status.lock() {
                             guard.headline = if cfg.enabled {
-                                format!("Cloud Alpha 2 • EQ Active (Slot {}){}", cfg.onboard_slot, bat_str)
+                                format!(
+                                    "Cloud Alpha 2 • Slot {} ({}){}",
+                                    cfg.onboard_slot, slot_label, bat_str
+                                )
                             } else {
                                 format!("Cloud Alpha 2 • EQ Disabled (Flat){}", bat_str)
                             };
                             guard.tooltip = if cfg.enabled {
-                                format!("HyperX EQ — Active: {}{}", cfg.preset_name, bat_str)
+                                format!(
+                                    "HyperX EQ — Slot {}: {}{}",
+                                    cfg.onboard_slot, slot_label, bat_str
+                                )
                             } else {
                                 format!("HyperX EQ — Bypassed (Flat){}", bat_str)
                             };
@@ -1070,6 +1445,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 log_info!("Base station disconnected while showing the volume");
                                 invalidate_live_audio(&shared, "The base station disconnected");
                                 device = None;
+                                controller.reset_connection(false);
+                                last_device_info = None;
                                 last_battery = None;
                                 last_applied_lighting = None;
                                 last_synced_config = None;
@@ -1151,14 +1528,50 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     break;
                 }
                 Ok(WaitEvent::Notification(Notification::PlaybackEqChanged { eq_index })) => {
-                    if eq_index != cfg.onboard_slot {
-                        log_info!(
-                            "Device reported playback EQ index changed to {eq_index}; restoring slot {}",
-                            cfg.onboard_slot
-                        );
+                    let Some(info) = last_device_info.clone() else {
                         break;
+                    };
+                    // Refresh cfg from shared state in case lock preference changed.
+                    if let Ok(st) = shared.daemon_state.lock() {
+                        cfg.lock_active_profile = st.config.lock_active_profile;
                     }
-                    continue;
+                    match controller.handle_physical_slot_change(dev, &mut cfg, &info, &backup_dir)
+                    {
+                        Ok(outcome) => {
+                            if outcome.config_changed
+                                && let Err(e) = cfg.save()
+                            {
+                                log_error!("Failed to save followed profile config: {e}");
+                            }
+                            if cfg.lock_active_profile && outcome.slot_switched {
+                                log_info!(
+                                    "Physical wheel reported slot {eq_index}; restored locked slot {}",
+                                    cfg.onboard_slot
+                                );
+                            } else if outcome.config_changed {
+                                log_info!(
+                                    "Followed physical station switch to slot {} ({})",
+                                    cfg.onboard_slot,
+                                    cfg.slot_name(cfg.onboard_slot)
+                                );
+                            }
+                            apply_sync_outcome_to_state(
+                                &shared,
+                                hwnd_usize,
+                                &cfg,
+                                &outcome,
+                                &mut last_battery,
+                                &mut last_prompt,
+                                &mut last_brightness,
+                                &mut last_synced_config,
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            log_warn!("Physical slot change confirmation failed: {e}");
+                            break;
+                        }
+                    }
                 }
                 Ok(WaitEvent::Notification(Notification::Other { .. })) => continue,
                 Ok(WaitEvent::WokenBySignal) => {
@@ -1182,6 +1595,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     log_info!("HID read reported disconnect");
                     invalidate_live_audio(&shared, "The base station disconnected");
                     device = None;
+                    controller.reset_connection(false);
+                    last_device_info = None;
                     last_battery = None;
                     last_applied_lighting = None;
                     last_synced_config = None;
@@ -1191,6 +1606,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     log_warn!("HID notification wait error: {e}");
                     invalidate_live_audio(&shared, "The base station connection needs to refresh");
                     device = None;
+                    controller.reset_connection(false);
+                    last_device_info = None;
                     last_applied_lighting = None;
                     last_synced_config = None;
                     break;
@@ -1199,6 +1616,113 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         }
     }
     reject_pending_audio(&shared, "The background service is stopping");
+    reject_pending_profile(&shared, "The background service is stopping");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sync_outcome_to_state(
+    shared: &Arc<SharedState>,
+    hwnd_usize: usize,
+    cfg: &Config,
+    outcome: &crate::profiles::ProfileSyncOutcome,
+    last_battery: &mut Option<BatteryInfo>,
+    last_prompt: &mut Option<PromptSoundMode>,
+    last_brightness: &mut Option<u8>,
+    last_synced_config: &mut Option<Config>,
+) -> u32 {
+    if let Some(br) = outcome.snapshot.led_brightness {
+        *last_brightness = Some(br);
+    }
+    if !outcome.snapshot.rf_connected {
+        *last_synced_config = None;
+        update_all_state(
+            shared,
+            hwnd_usize,
+            MonitorStatus {
+                color: TrayColor::Amber,
+                headline: "Base station ready • Headset sleeping".to_string(),
+                tooltip: format!("HyperX EQ — Waiting for headset ({})", cfg.preset_name),
+            },
+            ConnectionState::HeadsetSleeping,
+            cfg,
+            None,
+            None,
+            None,
+            *last_brightness,
+            Some(outcome.profiles.clone()),
+            "Headset sleeping",
+        );
+        return 10_000;
+    }
+
+    *last_synced_config = Some(cfg.clone());
+    if let Some(b) = outcome.snapshot.battery {
+        *last_battery = Some(b);
+    }
+    if let Some(pm) = outcome.snapshot.prompt_mode {
+        *last_prompt = Some(pm);
+    }
+    if outcome.bands_written > 0 || outcome.slot_switched || outcome.prompt_updated {
+        // Deliberately omit raw serial numbers from logs.
+        log_info!(
+            "Synced `{}` (enabled={}) to slot {} (bands_written={}, slot_switched={}, prompt_updated={})",
+            cfg.slot_name(cfg.onboard_slot),
+            cfg.enabled,
+            cfg.onboard_slot,
+            outcome.bands_written,
+            outcome.slot_switched,
+            outcome.prompt_updated
+        );
+    }
+    let bat_str = match *last_battery {
+        Some(b) if b.charging => format!(" • {}% (charging)", b.percent),
+        Some(b) => format!(" • {}%", b.percent),
+        None => String::new(),
+    };
+    let slot_label = cfg.slot_name(cfg.onboard_slot);
+    let (color, conn, headline, tooltip) = if cfg.enabled {
+        (
+            TrayColor::Green,
+            ConnectionState::Active,
+            format!(
+                "Cloud Alpha 2 • Slot {} ({}){}",
+                cfg.onboard_slot, slot_label, bat_str
+            ),
+            format!(
+                "HyperX EQ — Slot {}: {}{}",
+                cfg.onboard_slot, slot_label, bat_str
+            ),
+        )
+    } else {
+        (
+            TrayColor::Amber,
+            ConnectionState::Bypassed,
+            format!("Cloud Alpha 2 • EQ Disabled (Flat){}", bat_str),
+            format!("HyperX EQ — Bypassed (Flat){}", bat_str),
+        )
+    };
+    update_all_state(
+        shared,
+        hwnd_usize,
+        MonitorStatus {
+            color,
+            headline,
+            tooltip,
+        },
+        conn,
+        cfg,
+        *last_battery,
+        outcome.snapshot.audio_settings.as_ref(),
+        *last_prompt,
+        *last_brightness,
+        Some(outcome.profiles.clone()),
+        if cfg.enabled {
+            "HW DSP Synced"
+        } else {
+            "EQ Bypassed"
+        },
+    );
+    60_000
 }
 
 /// Wait before the next attempt after `failures` failed ones in a row.
@@ -1219,6 +1743,7 @@ fn update_all_state(
     audio: Option<&GenericAudioSettings>,
     prompt_mode: Option<PromptSoundMode>,
     led_brightness: Option<u8>,
+    onboard_profiles: Option<OnboardProfilesState>,
     last_message: &str,
 ) {
     if let Ok(mut guard) = shared.status.lock() {
@@ -1242,6 +1767,9 @@ fn update_all_state(
         }
         if led_brightness.is_some() {
             st.led_brightness = led_brightness;
+        }
+        if onboard_profiles.is_some() {
+            st.onboard_profiles = onboard_profiles;
         }
         st.startup_enabled = is_startup_enabled();
         st.config = cfg.clone();
@@ -1338,12 +1866,49 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
         Ok(s) => s.headline.clone(),
         Err(_) => "HyperX EQ".to_string(),
     };
-    let (eq_enabled, mic) = ctx
+    let (eq_enabled, lock_profile, active_slot, slot_labels, supported_slots, live, mic) = ctx
         .shared
         .daemon_state
         .lock()
-        .map(|s| (s.config.enabled, s.live_microphone()))
-        .unwrap_or((true, None));
+        .map(|s| {
+            let live = s.connection.audio_is_live();
+            let supported = s
+                .onboard_profiles
+                .as_ref()
+                .map_or(ONBOARD_EQ_SLOT_COUNT as u8, |p| p.supported_slots);
+            let active = s
+                .onboard_profiles
+                .as_ref()
+                .and_then(|p| p.confirmed_active_slot)
+                .unwrap_or(s.config.onboard_slot);
+            let labels = [
+                format!("Slot 1: {}", s.config.slot_name(1)),
+                format!("Slot 2: {}", s.config.slot_name(2)),
+                format!("Slot 3: {}", s.config.slot_name(3)),
+            ];
+            (
+                s.config.enabled,
+                s.config.lock_active_profile,
+                active,
+                labels,
+                supported,
+                live,
+                s.live_microphone(),
+            )
+        })
+        .unwrap_or((
+            true,
+            false,
+            1,
+            [
+                "Slot 1".to_owned(),
+                "Slot 2".to_owned(),
+                "Slot 3".to_owned(),
+            ],
+            ONBOARD_EQ_SLOT_COUNT as u8,
+            false,
+            None,
+        ));
     let (mic_label, mic_action) = tray_microphone_action(mic);
 
     let hmenu = unsafe { CreatePopupMenu() };
@@ -1352,6 +1917,11 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
     }
 
     let eq_flags = if eq_enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let lock_flags = if lock_profile {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING | MF_UNCHECKED
@@ -1380,6 +1950,25 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             to_wide("Open Equalizer Studio...").as_ptr(),
         );
         AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ Enabled").as_ptr());
+        AppendMenuW(
+            hmenu,
+            lock_flags,
+            IDM_LOCK_PROFILE,
+            to_wide("Lock Active Profile").as_ptr(),
+        );
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        for (i, id) in [IDM_SLOT_1, IDM_SLOT_2, IDM_SLOT_3].into_iter().enumerate() {
+            let slot_num = i as u8 + 1;
+            let mut flags = MF_STRING;
+            if active_slot == slot_num {
+                flags |= MF_CHECKED;
+            }
+            if !live || slot_num > supported_slots {
+                flags |= MF_GRAYED;
+            }
+            AppendMenuW(hmenu, flags, id, to_wide(&slot_labels[i]).as_ptr());
+        }
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, MF_STRING, IDM_REAPPLY, to_wide("Re-apply EQ Now").as_ptr());
         AppendMenuW(
             hmenu,
@@ -1434,6 +2023,26 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                     }
                 });
             }
+        } else if matches!(selected, IDM_SLOT_1 | IDM_SLOT_2 | IDM_SLOT_3) {
+            let slot = match selected {
+                IDM_SLOT_1 => 1,
+                IDM_SLOT_2 => 2,
+                _ => 3,
+            };
+            let shared = Arc::clone(&ctx.shared);
+            thread::spawn(move || {
+                if let IpcResponse::Error(message) =
+                    request_profile_op(&shared, ProfileOp::SelectSlot { slot })
+                {
+                    log_warn!("Tray profile switch failed: {message}");
+                    MessageBoxW(
+                        null_mut(),
+                        to_wide(&message).as_ptr(),
+                        to_wide("HyperX EQ profiles").as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            });
         } else if selected != 0 {
             PostMessageW(ctx.hwnd, WM_COMMAND, selected, 0);
         }
@@ -1519,12 +2128,38 @@ unsafe extern "system" fn wnd_proc(
                 match id {
                     IDM_OPEN_UI => spawn_or_focus_ui(),
                     IDM_TOGGLE_EQ => {
-                        let mut cfg = Config::load_or_create().unwrap_or_default();
+                        let mut cfg = ctx
+                            .shared
+                            .daemon_state
+                            .lock()
+                            .map(|s| s.config.clone())
+                            .unwrap_or_else(|_| Config::load_or_create().unwrap_or_default());
                         cfg.enabled = !cfg.enabled;
                         if let Err(e) = cfg.save() {
                             log_error!("Failed to save EQ toggle: {e}");
                         } else {
                             log_info!("Tray toggled EQ enabled={}", cfg.enabled);
+                            if let Ok(mut st) = ctx.shared.daemon_state.lock() {
+                                st.config = cfg;
+                            }
+                            ctx.shared.wake();
+                        }
+                    }
+                    IDM_LOCK_PROFILE => {
+                        let mut cfg = ctx
+                            .shared
+                            .daemon_state
+                            .lock()
+                            .map(|s| s.config.clone())
+                            .unwrap_or_else(|_| Config::load_or_create().unwrap_or_default());
+                        cfg.lock_active_profile = !cfg.lock_active_profile;
+                        if let Err(e) = cfg.save() {
+                            log_error!("Failed to save profile lock toggle: {e}");
+                        } else {
+                            log_info!(
+                                "Tray toggled lock_active_profile={}",
+                                cfg.lock_active_profile
+                            );
                             if let Ok(mut st) = ctx.shared.daemon_state.lock() {
                                 st.config = cfg;
                             }
@@ -1825,11 +2460,16 @@ mod tests {
                 last_message: String::new(),
                 last_sync_unix_seconds: Some(1_700_000_000),
                 station_reads: 1,
+                onboard_profiles: Some(OnboardProfilesState::unknown()),
             }),
             stop_flag: Arc::new(AtomicBool::new(false)),
             force_reapply: AtomicBool::new(false),
             next_audio_id: AtomicU64::new(1),
             pending_audio: Mutex::new(None),
+            next_profile_id: AtomicU64::new(1),
+            pending_profile: Mutex::new(None),
+            deferred_slot_writes: Mutex::new([None, None, None]),
+            explicit_select_slot: Mutex::new(None),
             resumed_at: Mutex::new(None),
             paused_until: Mutex::new(None),
             released: AtomicBool::new(false),
@@ -2009,5 +2649,64 @@ mod tests {
         assert!(matches!(response, IpcResponse::Error(message) if message.contains("refresh")));
         assert!(shared.pending_audio.lock().unwrap().is_none());
         unsafe { CloseHandle(shared.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn profile_select_rejects_offline_invalid_slot_and_cancels_on_disconnect() {
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        let resp = request_profile_op(&sleeping, ProfileOp::SelectSlot { slot: 2 });
+        assert!(matches!(resp, IpcResponse::Error(_)));
+        assert!(sleeping.pending_profile.lock().unwrap().is_none());
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+
+        let live = make_shared(ConnectionState::Active);
+        let bad = request_profile_op(&live, ProfileOp::SelectSlot { slot: 4 });
+        assert!(matches!(bad, IpcResponse::Error(_)));
+        assert!(live.pending_profile.lock().unwrap().is_none());
+
+        let worker_shared = Arc::clone(&live);
+        let handle = thread::spawn(move || {
+            request_profile_op(&worker_shared, ProfileOp::SelectSlot { slot: 2 })
+        });
+        while live.pending_profile.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        invalidate_live_audio(&live, "The base station disconnected");
+        let resp = handle.join().unwrap();
+        assert!(matches!(resp, IpcResponse::Error(ref m) if m.contains("disconnected")));
+        assert!(live.pending_profile.lock().unwrap().is_none());
+        unsafe { CloseHandle(live.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn unrelated_config_save_never_reverses_physical_slot_in_follow_mode() {
+        let mut prev = Config::default();
+        prev.set_slot_curve(1, "Music", [2.0; 10]);
+        prev.set_slot_curve(2, "Gaming", [-1.0; 10]);
+        prev.onboard_slot = 1;
+        prev.lock_active_profile = false;
+
+        let mut onboard = OnboardProfilesState::unknown();
+        onboard.confirmed_active_slot = Some(2);
+        onboard.slots[1].hardware_gains_db = Some([-1.0; 10]);
+
+        // User changed lighting only while physical station had moved to slot 2.
+        let mut incoming = prev.clone();
+        incoming.lighting.brightness = 75;
+        let (writes, explicit) =
+            reconcile_update_config(&prev, Some(&onboard), &mut incoming, false);
+        assert!(writes.is_empty());
+        assert_eq!(explicit, None);
+        assert_eq!(incoming.onboard_slot, 2);
+        assert_eq!(incoming.gains_db, [-1.0; 10]);
+        assert_eq!(incoming.lighting.brightness, 75);
+
+        // Editing slot 1 curve produces a targeted write ONLY for slot 1.
+        let mut edit_slot1 = prev.clone();
+        edit_slot1.set_slot_curve(1, "Music", [3.5; 10]);
+        let (writes, _) = reconcile_update_config(&prev, None, &mut edit_slot1, false);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].slot, 1);
+        assert_eq!(writes[0].gains_db, [3.5; 10]);
     }
 }

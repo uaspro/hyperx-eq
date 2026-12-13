@@ -8,22 +8,23 @@ use crate::config::{Config, RingLightMode, StationLightingConfig};
 use crate::hid::{HidDevice, HidError, HidTransport};
 use crate::protocol::{
     BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings,
-    MAX_MICROPHONE_LEVEL, MIN_HW_EQ_MCU_FW, MicrophoneSettings, OnboardEqSlot, PromptSoundMode,
-    ProtocolError, RESP_DEVICE_INFO, RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ,
-    RESP_PROMPT_SOUND, RESP_RF_BATTERY, RESP_RF_CONNECTION, STATION_RING_LED_COUNT,
-    SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET, SUB_LED_BRIGHTNESS_GET, SUB_ONBOARD_EQ_GET,
-    SUB_PROMPT_SOUND_GET, SUB_RF_BATTERY_GET, SUB_RF_CONNECTION_GET,
-    build_button_frame_light_sequence, build_get_device_info, build_get_generic_audio_settings,
-    build_get_led_brightness, build_get_onboard_eq, build_get_prompt_sound, build_get_rf_battery,
-    build_get_rf_connection_status, build_ring_frame_light_sequence,
-    build_set_generic_audio_settings, build_set_led_brightness, build_set_onboard_eq,
-    build_set_prompt_sound, chat_mix_raw_to_step, gains_to_wire_bands, hsv_to_srgb,
-    parse_battery_response, parse_device_info, parse_generic_audio_settings, parse_led_brightness,
-    parse_onboard_eq, parse_prompt_sound, parse_rf_connection_status,
+    MAX_MICROPHONE_LEVEL, MIN_HW_EQ_MCU_FW, MicrophoneSettings, ONBOARD_EQ_FREQUENCIES,
+    ONBOARD_EQ_SLOT_COUNT, OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO,
+    RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY,
+    RESP_RF_CONNECTION, STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET,
+    SUB_LED_BRIGHTNESS_GET, SUB_ONBOARD_EQ_GET, SUB_PROMPT_SOUND_GET, SUB_RF_BATTERY_GET,
+    SUB_RF_CONNECTION_GET, WireEqBand, build_button_frame_light_sequence, build_get_device_info,
+    build_get_generic_audio_settings, build_get_led_brightness, build_get_onboard_eq,
+    build_get_prompt_sound, build_get_rf_battery, build_get_rf_connection_status,
+    build_ring_frame_light_sequence, build_set_generic_audio_settings, build_set_led_brightness,
+    build_set_onboard_eq, build_set_prompt_sound, chat_mix_raw_to_step, gains_to_wire_bands,
+    hsv_to_srgb, parse_battery_response, parse_device_info, parse_generic_audio_settings,
+    parse_led_brightness, parse_onboard_eq, parse_prompt_sound, parse_rf_connection_status,
     playback_volume_percent_to_raw, srgb_to_linear_led,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -34,6 +35,11 @@ pub enum EngineError {
     Hid(HidError),
     Protocol(ProtocolError),
     UnsupportedFirmware { actual: u16, min_required: u16 },
+    UnsupportedSlot { slot: u8, supported: u8 },
+    InvalidOnboardCapabilities(String),
+    BackupFailed(String),
+    BackupNotFound,
+    BackupDeviceMismatch,
     InvalidAudioChange(String),
     HeadsetUnavailable,
     VerificationFailed(String),
@@ -50,6 +56,21 @@ impl fmt::Display for EngineError {
             } => write!(
                 f,
                 "Headset base station MCU firmware {actual} is below minimum {min_required} required for onboard EQ"
+            ),
+            Self::UnsupportedSlot { slot, supported } => write!(
+                f,
+                "Onboard EQ slot {slot} is not supported by this headset (supports {supported} slot(s))"
+            ),
+            Self::InvalidOnboardCapabilities(msg) => {
+                write!(f, "Onboard EQ capabilities check failed: {msg}")
+            }
+            Self::BackupFailed(msg) => write!(f, "Onboard EQ backup failed: {msg}"),
+            Self::BackupNotFound => {
+                write!(f, "No saved onboard EQ backup exists for this headset yet")
+            }
+            Self::BackupDeviceMismatch => write!(
+                f,
+                "Backup belongs to a different headset and cannot be restored to this device"
             ),
             Self::VerificationFailed(msg) => write!(f, "Verification failed: {msg}"),
             Self::InvalidAudioChange(msg) => write!(f, "{msg}"),
@@ -78,6 +99,7 @@ pub struct HeadsetSnapshot {
     pub rf_connected: bool,
     pub audio_settings: Option<GenericAudioSettings>,
     pub active_slot: Option<OnboardEqSlot>,
+    pub all_slots: [Option<OnboardEqSlot>; ONBOARD_EQ_SLOT_COUNT],
     pub battery: Option<BatteryInfo>,
     pub prompt_mode: Option<PromptSoundMode>,
     pub led_brightness: Option<u8>,
@@ -272,7 +294,9 @@ fn set_audio_with_delay<T: HidTransport>(
     )))
 }
 
-fn query_live_audio<T: HidTransport>(dev: &mut T) -> Result<GenericAudioSettings, EngineError> {
+pub(crate) fn query_live_audio<T: HidTransport>(
+    dev: &mut T,
+) -> Result<GenericAudioSettings, EngineError> {
     let audio = read_live_audio(dev)?;
     dev.discard_audio_notifications();
     Ok(audio)
@@ -287,26 +311,155 @@ pub fn read_live_audio<T: HidTransport>(dev: &mut T) -> Result<GenericAudioSetti
     Ok(audio)
 }
 
-pub fn query_onboard_eq(dev: &mut HidDevice, eq_index: u8) -> Result<OnboardEqSlot, EngineError> {
+pub fn query_onboard_eq<T: HidTransport>(
+    dev: &mut T,
+    eq_index: u8,
+) -> Result<OnboardEqSlot, EngineError> {
     let req = build_get_onboard_eq(EQ_TYPE_PLAYBACK, eq_index);
     let raw = dev.transact(&req, RESP_ONBOARD_EQ, SUB_ONBOARD_EQ_GET, HID_TIMEOUT_MS)?;
     Ok(parse_onboard_eq(&raw)?)
 }
 
-pub fn query_prompt_sound(dev: &mut HidDevice) -> Option<PromptSoundMode> {
+/// Read an onboard playback EQ slot and validate its type, index, frequencies, and wire gains.
+pub fn query_validated_onboard_eq<T: HidTransport>(
+    dev: &mut T,
+    eq_index: u8,
+) -> Result<OnboardEqSlot, EngineError> {
+    let slot = query_onboard_eq(dev, eq_index)?;
+    slot.validate_playback(eq_index)?;
+    Ok(slot)
+}
+
+/// Validate onboard playback EQ capabilities reported in `GenericAudioSettings`.
+/// Returns the number of supported playback slots (`1..=ONBOARD_EQ_SLOT_COUNT`).
+pub fn validate_onboard_capabilities(audio: &GenericAudioSettings) -> Result<u8, EngineError> {
+    if audio.playback_total_bands != ONBOARD_EQ_FREQUENCIES.len() as u8 {
+        return Err(EngineError::InvalidOnboardCapabilities(format!(
+            "Headset reported {} playback EQ bands (expected {})",
+            audio.playback_total_bands,
+            ONBOARD_EQ_FREQUENCIES.len()
+        )));
+    }
+    if audio.playback_total_onboard_eq == 0 {
+        return Err(EngineError::InvalidOnboardCapabilities(
+            "Headset reported 0 onboard playback EQ slots".to_owned(),
+        ));
+    }
+    Ok(audio.playback_total_onboard_eq.min(ONBOARD_EQ_SLOT_COUNT as u8))
+}
+
+/// Select active onboard playback EQ slot (`1..=supported_slots`) via `60 01` without writing flash bands.
+/// Preserves microphone mute/gain, sidetone, volume, playback mute, and Game/Chat mix.
+/// Returns `(confirmed_audio, slot_switched)`.
+pub fn select_onboard_slot<T: HidTransport>(
+    dev: &mut T,
+    target_slot: u8,
+) -> Result<(GenericAudioSettings, bool), EngineError> {
+    select_onboard_slot_with_delay(dev, target_slot, Duration::from_millis(120))
+}
+
+pub(crate) fn select_onboard_slot_with_delay<T: HidTransport>(
+    dev: &mut T,
+    target_slot: u8,
+    poll_delay: Duration,
+) -> Result<(GenericAudioSettings, bool), EngineError> {
+    if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&target_slot) {
+        return Err(EngineError::Protocol(ProtocolError::InvalidSlot(target_slot)));
+    }
+    if dev.take_rf_disconnect() || !query_rf_connected(dev)? {
+        return Err(EngineError::HeadsetUnavailable);
+    }
+    let mut audio = query_live_audio(dev)?;
+    let supported = validate_onboard_capabilities(&audio)?;
+    if target_slot > supported {
+        return Err(EngineError::UnsupportedSlot {
+            slot: target_slot,
+            supported,
+        });
+    }
+    if audio.playback_eq_index == target_slot {
+        dev.discard_eq_notifications();
+        return Ok((audio, false));
+    }
+
+    audio.playback_eq_index = target_slot;
+    let cmd = build_set_generic_audio_settings(&audio);
+    dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
+
+    for _ in 0..5 {
+        if !poll_delay.is_zero() {
+            thread::sleep(poll_delay);
+        }
+        match query_live_audio(dev) {
+            Ok(readback) if readback.playback_eq_index == target_slot => {
+                dev.discard_eq_notifications();
+                return Ok((readback, true));
+            }
+            Err(EngineError::HeadsetUnavailable) => return Err(EngineError::HeadsetUnavailable),
+            Err(EngineError::Hid(HidError::Disconnected)) => {
+                return Err(EngineError::Hid(HidError::Disconnected));
+            }
+            _ => {}
+        }
+    }
+    Err(EngineError::VerificationFailed(format!(
+        "Expected active playback_eq_index={target_slot} after switch"
+    )))
+}
+
+/// Write 10-band gains to a single onboard slot (`66 01`) only if bands differ or `force_write`
+/// is true, verifying the readback on that exact slot. Caller must ensure backup & validation first.
+pub(crate) fn write_onboard_slot_bands_with_delay<T: HidTransport>(
+    dev: &mut T,
+    target_slot: u8,
+    desired_bands: &[WireEqBand; 10],
+    with_depop: bool,
+    force_write: bool,
+    poll_delay: Duration,
+) -> Result<(OnboardEqSlot, bool), EngineError> {
+    let current = query_validated_onboard_eq(dev, target_slot)?;
+    if !force_write && current.bands == *desired_bands {
+        return Ok((current, false));
+    }
+    let cmd = build_set_onboard_eq(target_slot, desired_bands, with_depop)?;
+    dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
+
+    for _ in 0..6 {
+        if !poll_delay.is_zero() {
+            thread::sleep(poll_delay);
+        }
+        match query_validated_onboard_eq(dev, target_slot) {
+            Ok(readback) if readback.bands == *desired_bands => {
+                return Ok((readback, true));
+            }
+            Err(EngineError::Hid(HidError::Disconnected)) => {
+                return Err(EngineError::Hid(HidError::Disconnected));
+            }
+            _ => {}
+        }
+    }
+    Err(EngineError::VerificationFailed(format!(
+        "Slot {target_slot} readback did not match written EQ bands"
+    )))
+}
+
+pub fn query_prompt_sound<T: HidTransport>(dev: &mut T) -> Option<PromptSoundMode> {
     let req = build_get_prompt_sound();
     dev.transact(&req, RESP_PROMPT_SOUND, SUB_PROMPT_SOUND_GET, 450)
         .ok()
         .and_then(|raw| parse_prompt_sound(&raw).ok())
 }
 
-pub fn set_prompt_sound(dev: &mut HidDevice, mode: PromptSoundMode) -> Result<(), EngineError> {
+pub fn set_prompt_sound<T: HidTransport>(
+    dev: &mut T,
+    mode: PromptSoundMode,
+) -> Result<(), EngineError> {
     let cmd = build_set_prompt_sound(mode);
     dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
     Ok(())
 }
 
-pub fn query_led_brightness(dev: &mut HidDevice) -> Option<u8> {
+pub fn query_led_brightness<T: HidTransport>(dev: &mut T) -> Option<u8> {
     let req = build_get_led_brightness(0);
     dev.transact(&req, RESP_LED_BRIGHTNESS, SUB_LED_BRIGHTNESS_GET, 450)
         .ok()
@@ -439,7 +592,10 @@ pub fn apply_station_lighting(
 }
 
 /// Inspect the current headset state without modifying anything.
-pub fn inspect_headset(dev: &mut HidDevice, target_slot: u8) -> Result<HeadsetSnapshot, EngineError> {
+pub fn inspect_headset<T: HidTransport>(
+    dev: &mut T,
+    target_slot: u8,
+) -> Result<HeadsetSnapshot, EngineError> {
     let info = query_device_info(dev)?;
     let led_brightness = query_led_brightness(dev);
     let rf_connected = query_rf_connected(dev)?;
@@ -449,6 +605,7 @@ pub fn inspect_headset(dev: &mut HidDevice, target_slot: u8) -> Result<HeadsetSn
             rf_connected: false,
             audio_settings: None,
             active_slot: None,
+            all_slots: [None, None, None],
             battery: None,
             prompt_mode: None,
             led_brightness,
@@ -456,12 +613,23 @@ pub fn inspect_headset(dev: &mut HidDevice, target_slot: u8) -> Result<HeadsetSn
     }
 
     let audio_settings = query_generic_audio(dev)?;
-    let read_slot_idx = if audio_settings.playback_eq_index >= 1 {
+    let supported = audio_settings
+        .playback_total_onboard_eq
+        .min(ONBOARD_EQ_SLOT_COUNT as u8);
+    let mut all_slots = [None, None, None];
+    for idx in 1..=supported {
+        if let Ok(slot) = query_validated_onboard_eq(dev, idx) {
+            all_slots[idx as usize - 1] = Some(slot);
+        }
+    }
+    let read_slot_idx = if (1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&audio_settings.playback_eq_index) {
         audio_settings.playback_eq_index
     } else {
-        target_slot
+        target_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8)
     };
-    let active_slot = query_onboard_eq(dev, read_slot_idx).ok();
+    let active_slot = all_slots[read_slot_idx as usize - 1]
+        .clone()
+        .or_else(|| query_onboard_eq(dev, read_slot_idx).ok());
     let battery = query_battery(dev);
     let prompt_mode = query_prompt_sound(dev);
 
@@ -470,6 +638,7 @@ pub fn inspect_headset(dev: &mut HidDevice, target_slot: u8) -> Result<HeadsetSn
         rf_connected: true,
         audio_settings: Some(audio_settings),
         active_slot,
+        all_slots,
         battery,
         prompt_mode,
         led_brightness,
@@ -477,21 +646,23 @@ pub fn inspect_headset(dev: &mut HidDevice, target_slot: u8) -> Result<HeadsetSn
 }
 
 /// Ensure the configured preset is stored in `config.onboard_slot` and selected as the active
-/// onboard hardware playback EQ. Preserves all other headset settings (volume, mute, sidetone, chatmix).
-pub fn apply_preset(
-    dev: &mut HidDevice,
+/// onboard hardware playback EQ. Validates all supported slots and captures a per-device backup
+/// before the first overwrite. Preserves all other headset settings (volume, mute, sidetone, chatmix).
+pub fn apply_preset<T: HidTransport>(
+    dev: &mut T,
     cfg: &Config,
     force_write: bool,
 ) -> Result<ApplyOutcome, EngineError> {
     let info = query_device_info(dev)?;
-    apply_preset_with_device_info(dev, cfg, force_write, info)
+    apply_preset_with_backup_dir(dev, cfg, force_write, info, &Config::backup_dir())
 }
 
-pub fn apply_preset_with_device_info(
-    dev: &mut HidDevice,
+pub fn apply_preset_with_backup_dir<T: HidTransport>(
+    dev: &mut T,
     cfg: &Config,
     force_write: bool,
     info: DeviceInfo,
+    backup_dir: &Path,
 ) -> Result<ApplyOutcome, EngineError> {
     if info.mcu_fw < MIN_HW_EQ_MCU_FW {
         return Err(EngineError::UnsupportedFirmware {
@@ -509,6 +680,7 @@ pub fn apply_preset_with_device_info(
                 rf_connected: false,
                 audio_settings: None,
                 active_slot: None,
+                all_slots: [None, None, None],
                 battery: None,
                 prompt_mode: None,
                 led_brightness,
@@ -519,68 +691,54 @@ pub fn apply_preset_with_device_info(
         });
     }
 
-    let target_slot = cfg.onboard_slot.clamp(1, 3);
-    let desired_bands = gains_to_wire_bands(&cfg.effective_gains());
+    let mut audio = query_live_audio(dev)?;
+    let supported = validate_onboard_capabilities(&audio)?;
+    let target_slot = cfg.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+    if target_slot > supported {
+        return Err(EngineError::UnsupportedSlot {
+            slot: target_slot,
+            supported,
+        });
+    }
 
-    // 1. Check current bands stored in target onboard slot; only write if different or forced.
-    let current_slot = query_onboard_eq(dev, target_slot)?;
+    // Read and validate all supported slots before making any write decision.
+    let mut validated = Vec::with_capacity(supported as usize);
+    let mut all_slots = [None, None, None];
+    for idx in 1..=supported {
+        let slot = query_validated_onboard_eq(dev, idx)?;
+        all_slots[idx as usize - 1] = Some(slot.clone());
+        validated.push(slot);
+    }
+
+    let desired_bands = gains_to_wire_bands(&cfg.effective_gains());
+    let current_target = &validated[target_slot as usize - 1];
     let mut bands_written = false;
 
-    if force_write || current_slot.bands != desired_bands {
-        let cmd = build_set_onboard_eq(target_slot, &desired_bands, cfg.with_depop)?;
-        dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
-
-        // Wait for the headset's Airoha MCU/flash to commit the updated EQ slot.
-        let mut verified = false;
-        for _ in 0..6 {
-            thread::sleep(Duration::from_millis(150));
-            if let Ok(readback) = query_onboard_eq(dev, target_slot)
-                && readback.bands == desired_bands
-            {
-                verified = true;
-                break;
-            }
-        }
-        if !verified {
-            return Err(EngineError::VerificationFailed(format!(
-                "Slot {target_slot} readback did not match written EQ bands"
-            )));
-        }
-        bands_written = true;
+    if force_write || current_target.bands != desired_bands {
+        // Capture a per-device backup of all original curves before the first overwrite.
+        crate::profiles::ensure_backup_before_write(
+            backup_dir,
+            &info,
+            audio.playback_eq_index,
+            supported,
+            &validated,
+        )?;
+        let (updated_slot, written) = write_onboard_slot_bands_with_delay(
+            dev,
+            target_slot,
+            &desired_bands,
+            cfg.with_depop,
+            force_write,
+            Duration::from_millis(150),
+        )?;
+        all_slots[target_slot as usize - 1] = Some(updated_slot);
+        bands_written = written;
     }
 
-    // 2. Ensure target onboard EQ slot is active while preserving all other headset settings.
-    let mut audio = query_live_audio(dev)?;
-    let mut slot_switched = false;
+    let (confirmed_audio, slot_switched) = select_onboard_slot(dev, target_slot)?;
+    audio = confirmed_audio;
 
-    if audio.playback_eq_index != target_slot {
-        audio.playback_eq_index = target_slot;
-        let cmd = build_set_generic_audio_settings(&audio);
-        dev.write_and_wait_ack(&cmd, HID_TIMEOUT_MS)?;
-
-        let mut verified_audio = None;
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(120));
-            match query_live_audio(dev) {
-                Ok(a) if a.playback_eq_index == target_slot => {
-                    verified_audio = Some(a);
-                    break;
-                }
-                Err(EngineError::HeadsetUnavailable) => {
-                    return Err(EngineError::HeadsetUnavailable);
-                }
-                _ => {}
-            }
-        }
-        audio = verified_audio.ok_or_else(|| {
-            EngineError::VerificationFailed(format!(
-                "Expected active playback_eq_index={target_slot} after switch"
-            ))
-        })?;
-        slot_switched = true;
-    }
-
-    // 3. Sync notification prompt sound mode (Tone vs Voice) if it differs from config.
+    // Sync notification prompt sound mode (Tone vs Voice) if it differs from config.
     let mut prompt_updated = false;
     let current_prompt = query_prompt_sound(dev);
     let prompt_mode = if force_write || current_prompt != Some(cfg.prompt_mode) {
@@ -594,7 +752,7 @@ pub fn apply_preset_with_device_info(
         current_prompt
     };
 
-    let active_slot = query_onboard_eq(dev, target_slot).ok();
+    let active_slot = all_slots[target_slot as usize - 1].clone();
     let battery = query_battery(dev);
 
     Ok(ApplyOutcome {
@@ -603,6 +761,7 @@ pub fn apply_preset_with_device_info(
             rf_connected: true,
             audio_settings: Some(audio),
             active_slot,
+            all_slots,
             battery,
             prompt_mode,
             led_brightness,
@@ -768,6 +927,8 @@ mod tests {
         fn discard_audio_notifications(&mut self) {
             self.audio_notifications_discarded += 1;
         }
+
+        fn discard_eq_notifications(&mut self) {}
 
         fn take_rf_disconnect(&mut self) -> bool {
             std::mem::take(&mut self.rf_disconnect_pending)

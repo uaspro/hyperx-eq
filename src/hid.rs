@@ -91,6 +91,8 @@ pub trait HidTransport {
 
     fn discard_audio_notifications(&mut self);
 
+    fn discard_eq_notifications(&mut self);
+
     fn take_rf_disconnect(&mut self) -> bool;
 }
 
@@ -237,6 +239,12 @@ impl HidDevice {
 
     pub fn discard_microphone_notifications(&mut self) {
         discard_audio_notifications_from(&mut self.pending_notifications, false);
+    }
+
+    /// Coalesce rapid `PlaybackEqChanged` notifications once a fresh `61 02` read confirms the slot.
+    pub fn discard_eq_notifications(&mut self) {
+        self.pending_notifications
+            .retain(|n| !matches!(n, Notification::PlaybackEqChanged { .. }));
     }
 
     /// Write a 64-byte Universal command payload (automatically prepending report ID 0x00
@@ -510,6 +518,10 @@ impl HidTransport for HidDevice {
 
     fn discard_audio_notifications(&mut self) {
         HidDevice::discard_audio_notifications(self)
+    }
+
+    fn discard_eq_notifications(&mut self) {
+        HidDevice::discard_eq_notifications(self)
     }
 
     fn take_rf_disconnect(&mut self) -> bool {

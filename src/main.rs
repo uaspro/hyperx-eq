@@ -5,6 +5,7 @@ mod engine;
 mod hid;
 mod ipc;
 mod log;
+mod profiles;
 mod protocol;
 mod startup;
 mod station;
@@ -12,11 +13,12 @@ mod tray;
 mod ui;
 
 use config::{Config, import_preset_from_ngenuity, ngenuity_preferences_path};
-use engine::{apply_preset, apply_station_lighting, inspect_headset};
+use engine::{apply_preset, apply_station_lighting, inspect_headset, select_onboard_slot};
 use hid::HidDevice;
-use ipc::{IpcRequest, send_request};
+use ipc::{IpcRequest, IpcResponse, send_request};
 use protocol::{
-    ONBOARD_EQ_FREQUENCIES, PromptSoundMode, format_chat_mix_raw, playback_volume_raw_to_percent,
+    ONBOARD_EQ_FREQUENCIES, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, format_chat_mix_raw,
+    playback_volume_raw_to_percent,
 };
 use startup::{
     acquire_single_instance, harden_process_priority, install_startup, is_startup_enabled,
@@ -63,6 +65,17 @@ fn main() -> ExitCode {
         Some("--force-apply") | Some("force-apply") => cmd_apply(true),
         Some("--enable") | Some("enable") => cmd_set_enabled(true),
         Some("--disable") | Some("disable") => cmd_set_enabled(false),
+        Some("--slot") | Some("slot") => {
+            let slot = args.get(1).and_then(|s| s.parse::<u8>().ok());
+            match slot {
+                Some(s) if (1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&s) => cmd_select_slot(s),
+                _ => {
+                    eprintln!("Usage: hyperx-eq --slot <1|2|3>");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("--restore-backup") | Some("restore-backup") => cmd_restore_backup(),
         Some("--prompt-mode") | Some("prompt-mode") => {
             let mode = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("voice") => PromptSoundMode::Voice,
@@ -178,7 +191,7 @@ fn cmd_set_enabled(enabled: bool) -> ExitCode {
     // Prefer updating via running daemon so there is no HID handle contention
     if send_request(
         &IpcRequest::UpdateConfig {
-            config: cfg.clone(),
+            config: Box::new(cfg.clone()),
             force: false,
         },
         1500,
@@ -210,7 +223,7 @@ fn cmd_set_prompt_mode(mode: PromptSoundMode) -> ExitCode {
     }
     if send_request(
         &IpcRequest::UpdateConfig {
-            config: cfg.clone(),
+            config: Box::new(cfg.clone()),
             force: false,
         },
         1500,
@@ -238,7 +251,7 @@ fn cmd_set_lights(enabled: bool) -> ExitCode {
     }
     if send_request(
         &IpcRequest::UpdateConfig {
-            config: cfg.clone(),
+            config: Box::new(cfg.clone()),
             force: false,
         },
         1500,
@@ -286,7 +299,16 @@ fn cmd_status() -> ExitCode {
         "EQ Enabled:       {}",
         if cfg.enabled { "yes" } else { "no (flat hardware bypass)" }
     );
-    println!("Preset:           {} (target slot {})", cfg.preset_name, cfg.onboard_slot);
+    println!(
+        "Preset:           {} (slot {}, {})",
+        cfg.slot_name(cfg.onboard_slot),
+        cfg.onboard_slot,
+        if cfg.lock_active_profile {
+            "locked"
+        } else {
+            "follow station"
+        }
+    );
     println!(
         "Windows startup:  {}",
         if is_startup_enabled() { "enabled" } else { "disabled" }
@@ -316,7 +338,7 @@ fn cmd_status() -> ExitCode {
                     if bat.charging { " (charging)" } else { "" }
                 );
             }
-            if let Some(audio) = snap.audio_settings {
+            if let Some(ref audio) = snap.audio_settings {
                 println!(
                     "Volume:           {}%{}",
                     playback_volume_raw_to_percent(audio.playback_level),
@@ -338,8 +360,42 @@ fn cmd_status() -> ExitCode {
             if let Some(br) = snap.led_brightness {
                 println!("Station LEDs:     {}% brightness", br);
             }
+            if let Ok(fp) = profiles::device_fingerprint(&snap.info.serial)
+                && let Ok(Some(backup)) = profiles::load_backup_for_fingerprint(
+                    &Config::backup_dir(),
+                    &fp,
+                    ONBOARD_EQ_SLOT_COUNT as u8,
+                )
+            {
+                println!(
+                    "Onboard Backup:   saved ({} slots, tag {})",
+                    backup.slot_count,
+                    profiles::device_tag(&backup.device_fingerprint)
+                );
+            }
+            let active_idx = snap
+                .audio_settings
+                .as_ref()
+                .map(|a| a.playback_eq_index)
+                .unwrap_or(cfg.onboard_slot);
+            for (i, maybe_slot) in snap.all_slots.iter().enumerate() {
+                let idx = i as u8 + 1;
+                let marker = if idx == active_idx { " [active]" } else { "" };
+                let label = cfg.slot_name(idx);
+                if let Some(slot) = maybe_slot {
+                    let summary: Vec<String> = slot
+                        .bands
+                        .iter()
+                        .enumerate()
+                        .map(|(b_i, b)| format!("{}Hz:{:+.1}", ONBOARD_EQ_FREQUENCIES[b_i], b.gain_db()))
+                        .collect();
+                    println!("Slot {idx} ({label}){marker}: {}", summary.join("  "));
+                } else {
+                    println!("Slot {idx} ({label}){marker}: unavailable");
+                }
+            }
             if let Some(slot) = snap.active_slot {
-                println!("Slot {} bands:", slot.eq_index);
+                println!("Active slot {} bands:", slot.eq_index);
                 for (i, band) in slot.bands.iter().enumerate() {
                     println!(
                         "  Band {:2}: {:5} Hz -> {:+5.1} dB (filter 0x{:02X})",
@@ -387,13 +443,13 @@ fn cmd_apply(force_write: bool) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             println!(
-                "Preset `{}` (enabled={}) active on onboard slot {} (serial={}, bands_written={}, slot_switched={})",
+                "Preset `{}` (enabled={}) active on onboard slot {} (bands_written={}, slot_switched={}, prompt_updated={})",
                 cfg.preset_name,
                 cfg.enabled,
                 cfg.onboard_slot,
-                outcome.snapshot.info.serial,
                 outcome.bands_written,
-                outcome.slot_switched
+                outcome.slot_switched,
+                outcome.prompt_updated
             );
             if let Some(slot) = outcome.snapshot.active_slot {
                 let summary: Vec<String> = slot
@@ -473,20 +529,129 @@ fn cmd_uninstall_startup() -> ExitCode {
     }
 }
 
+fn cmd_select_slot(slot: u8) -> ExitCode {
+    if let Ok(resp) = send_request(&IpcRequest::SelectSlot { slot }, 5000) {
+        return match resp {
+            IpcResponse::State(_) | IpcResponse::Ok(_) => {
+                println!("Selected onboard EQ slot {slot} (via background daemon).");
+                ExitCode::SUCCESS
+            }
+            IpcResponse::Error(e) => {
+                eprintln!("Failed to select slot {slot}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let mut cfg = match Config::load_or_create() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Config error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut dev = match HidDevice::open_alpha2() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match select_onboard_slot(&mut dev, slot) {
+        Ok((_, switched)) => {
+            let hw_gains = engine::query_validated_onboard_eq(&mut dev, slot)
+                .ok()
+                .map(|s| s.gains_db());
+            cfg.select_active_slot(slot, hw_gains);
+            let _ = cfg.save();
+            println!(
+                "Onboard EQ slot {slot} active (slot_switched={switched}, bands_written=false)."
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Failed to select slot {slot}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_restore_backup() -> ExitCode {
+    if let Ok(resp) = send_request(&IpcRequest::RestoreOnboardBackup, 8000) {
+        return match resp {
+            IpcResponse::State(_) | IpcResponse::Ok(_) => {
+                println!("Restored original onboard EQ backup (via background daemon).");
+                ExitCode::SUCCESS
+            }
+            IpcResponse::Error(e) => {
+                eprintln!("Backup restore failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let mut cfg = match Config::load_or_create() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Config error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut dev = match HidDevice::open_alpha2() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let info = match engine::query_device_info(&mut dev) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("Failed to query headset: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut controller = profiles::ProfileSyncController::new();
+    match controller.restore_backup(&mut dev, &mut cfg, &info, &Config::backup_dir()) {
+        Ok(outcome) => {
+            let _ = cfg.save();
+            println!(
+                "Restored onboard EQ backup (slots_written={}, active_slot={}).",
+                outcome.slots_written, outcome.audio.playback_eq_index
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Backup restore failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_import_ngenuity(preset_name: &str) -> ExitCode {
     let pref_path = ngenuity_preferences_path();
     match import_preset_from_ngenuity(&pref_path, preset_name) {
         Ok(gains) => {
             let mut cfg = Config::load_or_create().unwrap_or_default();
-            cfg.preset_name = preset_name.to_string();
-            cfg.gains_db = gains;
+            let slot = cfg.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+            cfg.set_slot_curve(slot, preset_name, gains);
             cfg.enabled = true;
             if let Err(e) = cfg.save() {
                 eprintln!("Failed to save config: {e}");
                 return ExitCode::FAILURE;
             }
+            let _ = send_request(
+                &IpcRequest::WriteSlot {
+                    slot,
+                    name: preset_name.to_string(),
+                    gains_db: gains,
+                    activate: true,
+                    force: false,
+                },
+                3000,
+            );
             println!(
-                "Imported `{preset_name}` from {} into {}",
+                "Imported `{preset_name}` from {} into Slot {slot} ({})",
                 pref_path.display(),
                 Config::config_path().display()
             );
@@ -514,6 +679,8 @@ fn print_help() {
            hyperx-eq --apply               Detect headset and apply configured EQ preset once\n\
            hyperx-eq --force-apply         Rewrite onboard EQ slot even if bands already match\n\
            hyperx-eq --enable / --disable  Enable EQ or switch to flat 0.0 dB hardware bypass\n\
+           hyperx-eq --slot <1|2|3>        Switch active onboard EQ slot without rewriting flash\n\
+           hyperx-eq --restore-backup      Restore this headset's original pre-overwrite onboard EQ backup\n\
            hyperx-eq --prompt-mode <tone|voice>  Switch headset prompt sound mode\n\
            hyperx-eq --lights <on|off>     Enable or fully disable all base station lights\n\
            hyperx-eq --restart-station     Restart the base station's USB devices, like replugging it (admin)\n\

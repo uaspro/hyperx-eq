@@ -3,7 +3,8 @@
 
 use crate::protocol::{
     CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB,
-    MicrophoneSettings, PromptSoundMode, STATION_BUTTON_COUNT, chat_mix_step_to_raw,
+    MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, STATION_BUTTON_COUNT,
+    chat_mix_step_to_raw,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -296,6 +297,59 @@ impl ChatMixFocusConfig {
     }
 }
 
+/// Default per-slot indicator colors (sRGB) for slots 1..=3.
+pub const DEFAULT_SLOT_COLORS: [[u8; 3]; ONBOARD_EQ_SLOT_COUNT] = [
+    [255, 46, 77], // Slot 1: HyperX Red
+    [0, 220, 255], // Slot 2: Cyan
+    [255, 165, 0], // Slot 3: Amber
+];
+
+/// Configuration for one onboard hardware EQ slot (1..=3).
+///
+/// `gains_db: None` indicates the slot has not been explicitly configured by the user yet;
+/// the app reads and displays the headset's real curve without flashing defaults over it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProfileSlotConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gains_db: Option<[f32; 10]>,
+    #[serde(default = "default_slot_color")]
+    pub color: [u8; 3],
+}
+
+fn default_slot_color() -> [u8; 3] {
+    DEFAULT_SLOT_COLORS[0]
+}
+
+impl ProfileSlotConfig {
+    pub fn default_for(slot: u8) -> Self {
+        let idx = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+        Self {
+            name: format!("Slot {}", idx + 1),
+            gains_db: None,
+            color: DEFAULT_SLOT_COLORS[idx],
+        }
+    }
+
+    pub fn display_name(&self, slot: u8) -> String {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            format!("Slot {}", slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8))
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
+pub fn default_profile_slots() -> [ProfileSlotConfig; ONBOARD_EQ_SLOT_COUNT] {
+    [
+        ProfileSlotConfig::default_for(1),
+        ProfileSlotConfig::default_for(2),
+        ProfileSlotConfig::default_for(3),
+    ]
+}
+
 /// The three fixed quick settings start empty until the user saves live values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MicrophonePresets {
@@ -312,21 +366,25 @@ pub struct Config {
     pub enabled: bool,
     /// Human-readable name of the active equalizer preset.
     pub preset_name: String,
-    /// Target onboard EQ slot on the HyperX Cloud Alpha 2 Wireless (1..=3).
+    /// Active onboard EQ slot on the HyperX Cloud Alpha 2 Wireless (1..=3).
     #[serde(default = "default_onboard_slot")]
     pub onboard_slot: u8,
+    /// When false (default), physical station wheel profile changes are followed.
+    /// When true, the daemon restores `onboard_slot` if the physical slot changes.
+    #[serde(default)]
+    pub lock_active_profile: bool,
     /// Whether to request hardware depop ramp when updating onboard EQ bands.
     #[serde(default = "default_with_depop")]
     pub with_depop: bool,
     /// 10-band gains in dB (clamped to ±8.0 dB, 0.1 dB hardware resolution) for:
     /// [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] Hz.
     pub gains_db: [f32; 10],
-    /// User-saved custom presets.
-    #[serde(default)]
-    pub custom_presets: Vec<SavedPreset>,
     /// Headset notification sound mode (Tone / Beep vs Voice).
     #[serde(default)]
     pub prompt_mode: PromptSoundMode,
+    /// User-saved custom presets.
+    #[serde(default)]
+    pub custom_presets: Vec<SavedPreset>,
     /// Base station LED lighting configuration (volume control circle + 6 individual buttons).
     #[serde(default)]
     pub lighting: StationLightingConfig,
@@ -335,6 +393,10 @@ pub struct Config {
     pub chat_mix: ChatMixFocusConfig,
     #[serde(default)]
     pub microphone_presets: MicrophonePresets,
+    /// Per-slot names, optional desired curves, and indicator colors for onboard slots 1..=3.
+    /// Absent in legacy single-slot configs (migrated to `onboard_slot` without cloning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_slots: Option<[ProfileSlotConfig; ONBOARD_EQ_SLOT_COUNT]>,
 }
 
 fn default_enabled() -> bool {
@@ -355,13 +417,15 @@ impl Default for Config {
             enabled: default_enabled(),
             preset_name: DEFAULT_PRESET_NAME.to_string(),
             onboard_slot: default_onboard_slot(),
+            lock_active_profile: false,
             with_depop: default_with_depop(),
             gains_db: DEFAULT_PRESET_GAINS,
-            custom_presets: Vec::new(),
             prompt_mode: PromptSoundMode::Tone,
+            custom_presets: Vec::new(),
             lighting: StationLightingConfig::default(),
             chat_mix: ChatMixFocusConfig::default(),
             microphone_presets: MicrophonePresets::default(),
+            profile_slots: Some(default_profile_slots()),
         }
     }
 }
@@ -374,6 +438,164 @@ impl Config {
         } else {
             [0.0; 10]
         }
+    }
+
+    /// Return the effective configuration for onboard slot `1..=3`.
+    /// For unmigrated legacy configs (`profile_slots == None`), maps legacy top-level
+    /// `preset_name`/`gains_db` ONLY onto `self.onboard_slot` and leaves the other slots unmanaged.
+    pub fn slot_config(&self, slot: u8) -> ProfileSlotConfig {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let idx = clamped as usize - 1;
+        if let Some(slots) = &self.profile_slots {
+            let mut s = slots[idx].clone();
+            if s.name.trim().is_empty() {
+                s.name = format!("Slot {clamped}");
+            }
+            return s;
+        }
+        let mut s = ProfileSlotConfig::default_for(clamped);
+        if clamped == self.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) {
+            if !self.preset_name.trim().is_empty() {
+                s.name = self.preset_name.trim().to_owned();
+            }
+            s.gains_db = Some(self.gains_db);
+        }
+        s
+    }
+
+    /// Ensure `profile_slots` is initialized, migrating a legacy single-slot config onto its
+    /// corresponding `onboard_slot` without cloning to the other two slots.
+    pub fn ensure_profile_slots_mut(&mut self) -> &mut [ProfileSlotConfig; ONBOARD_EQ_SLOT_COUNT] {
+        if self.profile_slots.is_none() {
+            let mut slots = default_profile_slots();
+            let active = self.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+            let idx = active as usize - 1;
+            if !self.preset_name.trim().is_empty() {
+                slots[idx].name = self.preset_name.trim().to_owned();
+            }
+            slots[idx].gains_db = Some(self.gains_db);
+            self.profile_slots = Some(slots);
+        }
+        self.profile_slots.as_mut().unwrap()
+    }
+
+    pub fn slot_name(&self, slot: u8) -> String {
+        self.slot_config(slot).display_name(slot)
+    }
+
+    pub fn slot_color(&self, slot: u8) -> [u8; 3] {
+        self.slot_config(slot).color
+    }
+
+    pub fn slot_desired_gains(&self, slot: u8) -> Option<[f32; 10]> {
+        self.slot_config(slot).gains_db
+    }
+
+    pub fn set_slot_name(&mut self, slot: u8, name: impl Into<String>) {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let trimmed = name.into().trim().to_owned();
+        let effective = if trimmed.is_empty() {
+            format!("Slot {clamped}")
+        } else {
+            trimmed
+        };
+        self.ensure_profile_slots_mut()[clamped as usize - 1].name = effective.clone();
+        if clamped == self.onboard_slot {
+            self.preset_name = effective;
+        }
+    }
+
+    pub fn set_slot_color(&mut self, slot: u8, color: [u8; 3]) {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        self.ensure_profile_slots_mut()[clamped as usize - 1].color = color;
+    }
+
+    /// Store a desired curve and label for a specific onboard slot without touching the others.
+    pub fn set_slot_curve(&mut self, slot: u8, name: impl Into<String>, gains_db: [f32; 10]) {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let gains = gains_db.map(|g| g.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+        let name = name.into();
+        let display_name = {
+            let entry = &mut self.ensure_profile_slots_mut()[clamped as usize - 1];
+            if !name.trim().is_empty() {
+                entry.name = name.trim().to_owned();
+            }
+            entry.gains_db = Some(gains);
+            entry.display_name(clamped)
+        };
+        if clamped == self.onboard_slot {
+            self.preset_name = display_name;
+            self.gains_db = gains;
+        }
+    }
+
+    /// Mirror top-level `preset_name` and `gains_db` into the active `profile_slots` entry.
+    pub fn sync_active_slot_from_top_level(&mut self) {
+        let active = self.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let name = self.preset_name.clone();
+        let gains = self.gains_db;
+        self.set_slot_curve(active, name, gains);
+    }
+
+    /// Switch the active slot in config and load its stored curve (or `hardware_gains` fallback)
+    /// into top-level `preset_name` and `gains_db` without modifying other slots.
+    pub fn select_active_slot(&mut self, slot: u8, hardware_gains: Option<[f32; 10]>) {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        self.ensure_profile_slots_mut();
+        self.onboard_slot = clamped;
+        let current = self.slot_config(clamped);
+        let effective_gains = current
+            .gains_db
+            .or(hardware_gains)
+            .unwrap_or(DEFAULT_PRESET_GAINS);
+        let default_label = format!("Slot {clamped}");
+        let name = if current.name.trim().is_empty() || current.name.trim() == default_label {
+            self.matching_preset_name(&effective_gains)
+                .unwrap_or(default_label)
+        } else {
+            current.name.trim().to_owned()
+        };
+        self.preset_name = name;
+        self.gains_db = effective_gains.map(|g| g.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+    }
+
+    /// Adopt hardware-read gains for a slot that has no local desired override yet.
+    /// Preserves any user-edited slot name and never writes defaults over hardware.
+    pub fn adopt_hardware_slot_if_unmanaged(&mut self, slot: u8, hardware_gains: [f32; 10]) {
+        let clamped = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let gains = hardware_gains.map(|g| g.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+        let matched = self.matching_preset_name(&gains);
+        let default_label = format!("Slot {clamped}");
+        let entry = &mut self.ensure_profile_slots_mut()[clamped as usize - 1];
+        if entry.gains_db.is_none() {
+            entry.gains_db = Some(gains);
+            if (entry.name.trim().is_empty() || entry.name.trim() == default_label)
+                && let Some(preset) = matched
+            {
+                entry.name = preset;
+            }
+        }
+        if clamped == self.onboard_slot {
+            let active = self.slot_config(clamped);
+            self.preset_name = active.display_name(clamped);
+            if let Some(g) = active.gains_db {
+                self.gains_db = g;
+            }
+        }
+    }
+
+    /// Find a custom or built-in preset whose gains match `gains` within 0.05 dB on every band.
+    pub fn matching_preset_name(&self, gains: &[f32; 10]) -> Option<String> {
+        let matches = |candidate: &[f32; 10]| {
+            (0..10).all(|i| (candidate[i] - gains[i]).abs() < 0.05)
+        };
+        if let Some(custom) = self.custom_presets.iter().find(|p| matches(&p.gains_db)) {
+            return Some(custom.name.clone());
+        }
+        BUILTIN_PRESETS
+            .iter()
+            .find(|p| matches(&p.gains_db))
+            .map(|p| p.name.to_owned())
     }
 
     /// Look up the saved gains for a preset name (checking custom overrides first, then built-ins).
@@ -433,22 +655,53 @@ impl Config {
         Self::config_dir().join("config.toml")
     }
 
+    pub fn backup_dir() -> PathBuf {
+        Self::config_dir().join("backups")
+    }
+
+    pub fn from_toml_str(text: &str) -> Result<Self, String> {
+        let mut cfg: Config =
+            toml::from_str(text).map_err(|e| format!("Failed to parse config: {e}"))?;
+        if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&cfg.onboard_slot) {
+            cfg.onboard_slot = 1;
+        }
+        for g in &mut cfg.gains_db {
+            *g = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        }
+        // Migrate legacy single-slot config onto its corresponding slot without cloning to others.
+        let migrated = cfg.profile_slots.is_none();
+        let slots = cfg.ensure_profile_slots_mut();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.name.trim().is_empty() {
+                slot.name = format!("Slot {}", i + 1);
+            }
+            if let Some(gains) = &mut slot.gains_db {
+                for g in gains.iter_mut() {
+                    *g = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                }
+            }
+        }
+        if !migrated {
+            let active = cfg.slot_config(cfg.onboard_slot);
+            if let Some(gains) = active.gains_db {
+                cfg.gains_db = gains;
+            }
+            if !active.name.trim().is_empty() && cfg.preset_name.trim().is_empty() {
+                cfg.preset_name = active.display_name(cfg.onboard_slot);
+            }
+        }
+        cfg.lighting.brightness = cfg.lighting.brightness.min(100);
+        cfg.chat_mix = cfg.chat_mix.sanitized();
+        Ok(cfg)
+    }
+
     pub fn load_or_create() -> Result<Self, String> {
         let path = Self::config_path();
         if path.exists() {
             let text = fs::read_to_string(&path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let mut cfg: Config = toml::from_str(&text)
-                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
-            if !(1..=3).contains(&cfg.onboard_slot) {
-                cfg.onboard_slot = 1;
-            }
-            for g in &mut cfg.gains_db {
-                *g = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-            }
-            cfg.lighting.brightness = cfg.lighting.brightness.min(100);
-            cfg.chat_mix = cfg.chat_mix.sanitized();
-            Ok(cfg)
+            Self::from_toml_str(&text)
+                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
         } else {
             let cfg = Config::default();
             cfg.save()?;
@@ -825,5 +1078,52 @@ mod tests {
             cfg.preset_name, "Late night",
             "EQ names are independent of mic slots"
         );
+    }
+
+    #[test]
+    fn legacy_single_slot_config_migrates_only_to_its_slot_without_cloning() {
+        let legacy = r#"
+            enabled = true
+            preset_name = "My Legacy Curve"
+            onboard_slot = 2
+            gains_db = [5.0, 3.0, 1.0, 0.0, -1.0, 0.0, 1.5, 2.5, 3.0, 4.0]
+
+            [[custom_presets]]
+            name = "My Legacy Curve"
+            gains_db = [5.0, 3.0, 1.0, 0.0, -1.0, 0.0, 1.5, 2.5, 3.0, 4.0]
+        "#;
+        let cfg = Config::from_toml_str(legacy).unwrap();
+        assert!(!cfg.lock_active_profile, "Follow mode must be default");
+        assert_eq!(cfg.onboard_slot, 2);
+        assert_eq!(cfg.slot_name(2), "My Legacy Curve");
+        assert_eq!(
+            cfg.slot_desired_gains(2),
+            Some([5.0, 3.0, 1.0, 0.0, -1.0, 0.0, 1.5, 2.5, 3.0, 4.0])
+        );
+        // Slots 1 and 3 must stay unmanaged (None), never cloned from slot 2!
+        assert_eq!(cfg.slot_desired_gains(1), None);
+        assert_eq!(cfg.slot_desired_gains(3), None);
+        assert_eq!(cfg.slot_name(1), "Slot 1");
+        assert_eq!(cfg.slot_name(3), "Slot 3");
+        assert_eq!(cfg.custom_presets.len(), 1);
+
+        // Fresh default config starts with all three slots unmanaged so real curves are not overwritten.
+        let fresh = Config::default();
+        assert!(!fresh.lock_active_profile);
+        assert_eq!(fresh.slot_desired_gains(1), None);
+        assert_eq!(fresh.slot_desired_gains(2), None);
+        assert_eq!(fresh.slot_desired_gains(3), None);
+
+        // Round-trip three distinct slots with custom names, colors, and lock preference.
+        let mut multi = cfg;
+        multi.set_slot_curve(1, "Music", [4.0, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 2.0, 2.5, 3.0]);
+        multi.set_slot_curve(3, "Cinema", [5.0, 4.0, 2.0, 0.5, -0.5, 0.0, 0.5, 1.0, 1.0, 0.5]);
+        multi.set_slot_color(2, [165, 0, 255]);
+        multi.lock_active_profile = true;
+        let serialized = toml::to_string_pretty(&multi).unwrap();
+        let reloaded = Config::from_toml_str(&serialized).unwrap();
+        assert_eq!(reloaded, multi);
+        assert_eq!(reloaded.slot_color(2), [165, 0, 255]);
+        assert!(reloaded.lock_active_profile);
     }
 }

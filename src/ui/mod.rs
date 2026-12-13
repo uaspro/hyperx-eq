@@ -20,8 +20,10 @@ mod widgets;
 
 use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
 use crate::engine::{AudioChange, MicrophoneChange};
-use crate::ipc::{ConnectionState, DaemonState, IpcRequest, IpcResponse, send_request};
-use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN};
+use crate::ipc::{
+    ConnectionState, DaemonState, IpcRequest, IpcResponse, SlotSyncStatus, send_request,
+};
+use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN, ONBOARD_EQ_SLOT_COUNT};
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
 use lighting::Zone;
@@ -67,7 +69,16 @@ const PAGES: [Page; 4] = [
 
 enum WorkerCommand {
     PollState,
-    ApplyConfig(Config),
+    ApplyConfig(Box<Config>),
+    SelectSlot(u8),
+    WriteSlot {
+        slot: u8,
+        name: String,
+        gains_db: [f32; 10],
+        activate: bool,
+        force: bool,
+    },
+    RestoreOnboardBackup,
     SetAudio(AudioChange),
     SetMicrophone {
         change: MicrophoneChange,
@@ -102,6 +113,7 @@ impl AudioField {
 enum Origin {
     Poll,
     Apply,
+    Profile,
     Audio(AudioField),
     Import,
     Other,
@@ -117,9 +129,10 @@ enum WorkerEvent {
     StationRestarted(Result<String, String>),
 }
 
-/// The undoable part of the equalizer page.
+/// The undoable part of the equalizer page, scoped to the slot being edited.
 #[derive(Clone, PartialEq)]
 struct EqSnapshot {
+    slot: u8,
     preset_name: String,
     gains_db: [f32; 10],
     custom_presets: Vec<SavedPreset>,
@@ -128,6 +141,7 @@ struct EqSnapshot {
 impl EqSnapshot {
     fn of(cfg: &Config) -> Self {
         Self {
+            slot: cfg.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8),
             preset_name: cfg.preset_name.clone(),
             gains_db: cfg.gains_db,
             custom_presets: cfg.custom_presets.clone(),
@@ -135,9 +149,8 @@ impl EqSnapshot {
     }
 
     fn restore(self, cfg: &mut Config) {
-        cfg.preset_name = self.preset_name;
-        cfg.gains_db = self.gains_db;
         cfg.custom_presets = self.custom_presets;
+        cfg.set_slot_curve(self.slot, &self.preset_name, self.gains_db);
     }
 }
 
@@ -179,7 +192,10 @@ struct StudioApp {
 
     // Sync with the daemon
     dirty_since: Option<f64>,
+    dirty_slot: Option<u8>,
     pending_applies: usize,
+    profile_in_flight: usize,
+    last_slot_select: f64,
     /// An edit the daemon never received; it is sent again once the daemon is back.
     unsent: bool,
     confirm_since: Option<f64>,
@@ -206,7 +222,7 @@ struct StudioApp {
     now_unix_override: Option<u64>,
 
     // Editing
-    eq_history: History<EqSnapshot>,
+    eq_history: [History<EqSnapshot>; ONBOARD_EQ_SLOT_COUNT],
     light_history: History<StationLightingConfig>,
     pending_step: Option<HistoryStep>,
     edit_tag: Option<usize>,
@@ -220,6 +236,8 @@ struct StudioApp {
     import_name: String,
     restarting_station: bool,
     editing_mix_focus: bool,
+    editing_slot_settings: bool,
+    confirm_restore_backup: bool,
     zone: Zone,
 
     toast: Option<Toast>,
@@ -279,6 +297,7 @@ fn initial_state() -> DaemonState {
         last_message: String::new(),
         last_sync_unix_seconds: None,
         station_reads: 0,
+        onboard_profiles: None,
     }
 }
 
@@ -306,7 +325,10 @@ impl StudioApp {
             battery: Spring::default(),
             mix: Spring::at(0.5),
             dirty_since: None,
+            dirty_slot: None,
             pending_applies: 0,
+            profile_in_flight: 0,
+            last_slot_select: f64::NEG_INFINITY,
             unsent: false,
             confirm_since: None,
             saved_at: None,
@@ -329,7 +351,7 @@ impl StudioApp {
             notice: ("", ""),
             #[cfg(test)]
             now_unix_override: None,
-            eq_history: History::default(),
+            eq_history: std::array::from_fn(|_| History::default()),
             light_history: History::default(),
             pending_step: None,
             edit_tag: None,
@@ -343,6 +365,8 @@ impl StudioApp {
             import_name: String::new(),
             restarting_station: false,
             editing_mix_focus: false,
+            editing_slot_settings: false,
+            confirm_restore_backup: false,
             zone: Zone::Knob,
             toast: None,
         }
@@ -473,12 +497,115 @@ impl StudioApp {
         self.cancel_microphone_edits();
     }
 
+    pub(super) fn active_eq_history(&self) -> &History<EqSnapshot> {
+        let idx = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+        &self.eq_history[idx]
+    }
+
+    fn active_eq_history_mut(&mut self) -> &mut History<EqSnapshot> {
+        let idx = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+        &mut self.eq_history[idx]
+    }
+
+    pub(super) fn slot_status(&self, slot: u8) -> SlotSyncStatus {
+        let idx = slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+        let Some(profiles) = &self.state.onboard_profiles else {
+            return SlotSyncStatus::Unknown;
+        };
+        let hw = &profiles.slots[idx];
+        if matches!(hw.status, SlotSyncStatus::Invalid | SlotSyncStatus::Unsupported) {
+            return hw.status;
+        }
+        if self.dirty_slot == Some(slot) && (self.dirty_since.is_some() || self.unsent) {
+            return SlotSyncStatus::Pending;
+        }
+        hw.status
+    }
+
+    pub(super) fn can_edit_active_slot(&self) -> bool {
+        let active = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        !matches!(
+            self.slot_status(active),
+            SlotSyncStatus::Invalid | SlotSyncStatus::Unsupported
+        )
+    }
+
+    /// Select an onboard profile slot (`1..=3`). Distinct from writing: changes active index only.
+    /// Any unsent debounced edit for the old slot is flushed strictly to that old slot first.
+    pub(super) fn select_profile_slot(&mut self, target_slot: u8) {
+        let target = target_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let current = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        if target == current {
+            return;
+        }
+        if matches!(
+            self.slot_status(target),
+            SlotSyncStatus::Unsupported | SlotSyncStatus::Invalid
+        ) {
+            return;
+        }
+
+        // Flush any unsent debounced curve edit to its intended old slot (activate = false)
+        // so it can never be applied to the newly selected slot.
+        if self.dirty_since.is_some()
+            && let Some(old_slot) = self.dirty_slot.take()
+        {
+            self.dirty_since = None;
+            let gains = self
+                .state
+                .config
+                .slot_desired_gains(old_slot)
+                .unwrap_or(self.state.config.gains_db);
+            let name = self.state.config.slot_name(old_slot);
+            self.profile_in_flight += 1;
+            self.send(WorkerCommand::WriteSlot {
+                slot: old_slot,
+                name,
+                gains_db: gains,
+                activate: false,
+                force: false,
+            });
+        }
+
+        let hw_gains = self
+            .state
+            .onboard_profiles
+            .as_ref()
+            .and_then(|p| p.slots[target as usize - 1].hardware_gains_db);
+        self.state.config.select_active_slot(target, hw_gains);
+        if !self.state.config.enabled {
+            self.state.config.enabled = true;
+        }
+        self.confirm_restore_backup = false;
+        self.curve.start_wave();
+
+        if self.connected() {
+            self.last_slot_select = self.now;
+            self.profile_in_flight += 1;
+            self.confirm_since = Some(self.now);
+            self.send(WorkerCommand::SelectSlot(target));
+        }
+    }
+
+    pub(super) fn restore_onboard_backup(&mut self) {
+        if !self.connected() {
+            return;
+        }
+        self.confirm_restore_backup = false;
+        self.dirty_since = None;
+        self.dirty_slot = None;
+        self.profile_in_flight += 1;
+        self.confirm_since = Some(self.now);
+        self.send(WorkerCommand::RestoreOnboardBackup);
+    }
+
     fn flush(&mut self) {
         self.dirty_since = None;
+        self.dirty_slot = None;
         self.unsent = false;
         self.pending_applies += 1;
         self.confirm_since = Some(self.now);
-        self.send(WorkerCommand::ApplyConfig(self.state.config.clone()));
+        self.send(WorkerCommand::ApplyConfig(Box::new(self.state.config.clone())));
     }
 
     /// Software replug of the base station; Windows asks for admin rights first.
@@ -507,6 +634,9 @@ impl StudioApp {
             match origin {
                 Some(Origin::Apply) => {
                     self.pending_applies = self.pending_applies.saturating_sub(1);
+                }
+                Some(Origin::Profile) => {
+                    self.profile_in_flight = self.profile_in_flight.saturating_sub(1);
                 }
                 Some(Origin::Audio(AudioField::Volume)) => {
                     self.gain_in_flight = self.gain_in_flight.saturating_sub(1);
@@ -540,6 +670,13 @@ impl StudioApp {
                             self.last_poll = self.now;
                             self.send(WorkerCommand::PollState);
                         }
+                    } else if origin == Origin::Profile {
+                        self.last_slot_select = f64::NEG_INFINITY;
+                        if !self.poll_in_flight {
+                            self.poll_in_flight = true;
+                            self.last_poll = self.now;
+                            self.send(WorkerCommand::PollState);
+                        }
                     }
                     self.push_toast(text, true, false);
                 }
@@ -548,6 +685,14 @@ impl StudioApp {
                     self.confirm_since = None;
                     match origin {
                         Origin::Apply => self.unsent = true,
+                        Origin::Profile => {
+                            self.last_slot_select = f64::NEG_INFINITY;
+                            self.push_toast(
+                                "The background service is not responding".to_owned(),
+                                true,
+                                false,
+                            );
+                        }
                         Origin::Audio(field) => {
                             self.clear_audio_field_guard(field);
                             self.push_toast(
@@ -572,14 +717,69 @@ impl StudioApp {
         self.service_down = false;
         let local_edit_pending = self.dirty_since.is_some()
             || self.pending_applies > 0
+            || self.profile_in_flight > 0
             || self.unsent
-            || self.now - self.last_local_edit < LOCAL_EDIT_GRACE;
+            || self.now - self.last_local_edit < LOCAL_EDIT_GRACE
+            || self.now - self.last_slot_select < LOCAL_EDIT_GRACE;
         let confirmed = !new.syncing && new.config == self.state.config;
+
+        // Detect a confirmed physical wheel switch in Follow mode. Even if the user had an
+        // unsaved debounced edit on the old slot, keep that edit strictly bound to the old slot
+        // and display the newly selected slot's real curve without leaking across slots.
+        let physical_slot_changed = origin == Origin::Poll
+            && !self.state.config.lock_active_profile
+            && self.profile_in_flight == 0
+            && self.now - self.last_slot_select >= LOCAL_EDIT_GRACE
+            && new
+                .onboard_profiles
+                .as_ref()
+                .and_then(|p| p.confirmed_active_slot)
+                .is_some_and(|hw_slot| {
+                    hw_slot != self.state.config.onboard_slot && new.config.onboard_slot == hw_slot
+                });
+
         if origin == Origin::Import {
             let before = EqSnapshot::of(&self.state.config);
             if before != EqSnapshot::of(&new.config) {
                 self.record_eq(before);
             }
+        } else if origin == Origin::Profile {
+            // Authoritative profile op reply (SelectSlot / WriteSlot / RestoreBackup).
+            if self.profile_in_flight == 0 {
+                self.last_slot_select = f64::NEG_INFINITY;
+            }
+            if !new.syncing && self.confirm_since.take().is_some() && self.connected() {
+                self.saved_at = Some(self.now);
+                self.curve.start_pulse();
+            }
+        } else if physical_slot_changed {
+            if self.dirty_since.is_some()
+                && let Some(old_slot) = self.dirty_slot.take()
+                && old_slot != new.config.onboard_slot
+            {
+                let old_gains = self
+                    .state
+                    .config
+                    .slot_desired_gains(old_slot)
+                    .unwrap_or(self.state.config.gains_db);
+                let old_name = self.state.config.slot_name(old_slot);
+                new.config.set_slot_curve(old_slot, &old_name, old_gains);
+                self.dirty_since = None;
+                self.unsent = false;
+                self.profile_in_flight += 1;
+                self.send(WorkerCommand::WriteSlot {
+                    slot: old_slot,
+                    name: old_name,
+                    gains_db: old_gains,
+                    activate: false,
+                    force: false,
+                });
+            } else {
+                self.dirty_since = None;
+                self.dirty_slot = None;
+            }
+            self.last_local_edit = f64::NEG_INFINITY;
+            self.curve.start_wave();
         } else if local_edit_pending {
             std::mem::swap(&mut new.config, &mut self.state.config);
         }
@@ -637,7 +837,8 @@ impl StudioApp {
 
     fn record_eq(&mut self, before: EqSnapshot) {
         let source = self.edit_source(None);
-        self.eq_history.record(before, source);
+        let idx = before.slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+        self.eq_history[idx].record(before, source);
     }
 
     fn edit_source(&self, gesture: Option<u64>) -> EditSource {
@@ -810,23 +1011,36 @@ impl StudioApp {
     /// Record undo steps for whatever this frame changed and schedule the sync.
     fn commit_changes(&mut self, ctx: &egui::Context, before: Config) {
         if self.state.config != before {
-            let held = ctx.input(|i| i.pointer.any_down());
-            let in_gesture = held || ctx.input(|i| i.pointer.any_released());
-            let source = self.edit_source(in_gesture.then_some(self.gesture));
-            let eq_before = EqSnapshot::of(&before);
-            if eq_before != EqSnapshot::of(&self.state.config) {
-                self.eq_history.record(eq_before, source);
-                self.expire_undo_toast();
+            let slot_switched_in_frame = self.state.config.onboard_slot != before.onboard_slot;
+            if !slot_switched_in_frame
+                && (self.state.config.gains_db != before.gains_db
+                    || self.state.config.preset_name != before.preset_name)
+            {
+                self.state.config.sync_active_slot_from_top_level();
             }
-            if before.lighting != self.state.config.lighting {
-                self.light_history.record(before.lighting, source);
-                self.expire_undo_toast();
-            }
-            self.last_local_edit = self.now;
-            if held || self.edit_tag.is_some() {
-                self.dirty_since = Some(self.now);
-            } else {
-                self.flush();
+
+            if !slot_switched_in_frame {
+                let held = ctx.input(|i| i.pointer.any_down());
+                let in_gesture = held || ctx.input(|i| i.pointer.any_released());
+                let source = self.edit_source(in_gesture.then_some(self.gesture));
+                let eq_before = EqSnapshot::of(&before);
+                if eq_before != EqSnapshot::of(&self.state.config) {
+                    let idx =
+                        eq_before.slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8) as usize - 1;
+                    self.eq_history[idx].record(eq_before, source);
+                    self.expire_undo_toast();
+                }
+                if before.lighting != self.state.config.lighting {
+                    self.light_history.record(before.lighting, source);
+                    self.expire_undo_toast();
+                }
+                self.last_local_edit = self.now;
+                if held || self.edit_tag.is_some() {
+                    self.dirty_since = Some(self.now);
+                    self.dirty_slot = Some(self.state.config.onboard_slot);
+                } else {
+                    self.flush();
+                }
             }
         }
         self.edit_tag = None;
@@ -856,23 +1070,22 @@ impl StudioApp {
     }
 
     fn apply_history(&mut self, step: HistoryStep) {
-        let cfg = &mut self.state.config;
         let changed = match self.page {
             Page::Equalizer => {
-                let current = EqSnapshot::of(cfg);
+                let current = EqSnapshot::of(&self.state.config);
                 let target = match step {
-                    HistoryStep::Undo => self.eq_history.undo(current),
-                    HistoryStep::Redo => self.eq_history.redo(current),
+                    HistoryStep::Undo => self.active_eq_history_mut().undo(current),
+                    HistoryStep::Redo => self.active_eq_history_mut().redo(current),
                 };
-                target.map(|t| t.restore(cfg)).is_some()
+                target.map(|t| t.restore(&mut self.state.config)).is_some()
             }
             Page::Lights => {
-                let current = cfg.lighting.clone();
+                let current = self.state.config.lighting.clone();
                 let target = match step {
                     HistoryStep::Undo => self.light_history.undo(current),
                     HistoryStep::Redo => self.light_history.redo(current),
                 };
-                target.map(|t| cfg.lighting = t).is_some()
+                target.map(|t| self.state.config.lighting = t).is_some()
             }
             Page::Headset | Page::Microphone => false,
         };
@@ -1366,6 +1579,26 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 },
                 Origin::Apply,
             ),
+            WorkerCommand::SelectSlot(slot) => (IpcRequest::SelectSlot { slot }, Origin::Profile),
+            WorkerCommand::WriteSlot {
+                slot,
+                name,
+                gains_db,
+                activate,
+                force,
+            } => (
+                IpcRequest::WriteSlot {
+                    slot,
+                    name,
+                    gains_db,
+                    activate,
+                    force,
+                },
+                Origin::Profile,
+            ),
+            WorkerCommand::RestoreOnboardBackup => {
+                (IpcRequest::RestoreOnboardBackup, Origin::Profile)
+            }
             WorkerCommand::SetAudio(change) => (
                 IpcRequest::SetAudio {
                     change,
@@ -1442,6 +1675,10 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
                 {
                     "Restart the background service to use this audio control".to_owned()
+                } else if origin == Origin::Profile
+                    && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
+                {
+                    "Restart the background service to manage all three onboard profiles".to_owned()
                 } else {
                     text
                 };

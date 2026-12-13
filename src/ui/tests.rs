@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::config::{BUILTIN_PRESETS, DEFAULT_PRESET_NAME};
-use crate::ipc::{BatteryInfoDto, MicrophoneState};
+use crate::ipc::{
+    ActiveProfileCue, BatteryInfoDto, HardwareSlotState, MicrophoneState, OnboardBackupInfo,
+    OnboardProfilesState, SlotSyncStatus,
+};
 use crate::protocol::{MicrophoneSettings, PromptSoundMode};
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
@@ -16,10 +19,16 @@ struct Rig {
 
 fn daemon_state() -> DaemonState {
     let mut config = Config::default();
+    let slot2_gains = BUILTIN_PRESETS[3].gains_db; // FPS Footsteps
+    let slot3_gains = BUILTIN_PRESETS[4].gains_db; // Warm Immersion
+    config.set_slot_curve(1, DEFAULT_PRESET_NAME, config.gains_db);
+    config.set_slot_curve(2, "FPS Footsteps", slot2_gains);
+    config.set_slot_curve(3, "Warm Immersion", slot3_gains);
     config.custom_presets.push(SavedPreset {
         name: "Late night".to_owned(),
         gains_db: [-4.0, -3.0, -1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, -2.0],
     });
+    let slot1_color = config.slot_color(1);
     DaemonState {
         connection: ConnectionState::Active,
         serial: Some("TEST0001".to_owned()),
@@ -49,6 +58,43 @@ fn daemon_state() -> DaemonState {
         last_message: String::new(),
         last_sync_unix_seconds: Some(1_700_000_000),
         station_reads: 1,
+        onboard_profiles: Some(OnboardProfilesState {
+            supported_slots: 3,
+            confirmed_active_slot: Some(1),
+            active_cue: Some(ActiveProfileCue {
+                slot: 1,
+                color: slot1_color,
+                change_seq: 1,
+            }),
+            slots: [
+                HardwareSlotState {
+                    index: 1,
+                    status: SlotSyncStatus::Synced,
+                    hardware_gains_db: Some([0.0; 10]),
+                    error: None,
+                },
+                HardwareSlotState {
+                    index: 2,
+                    status: SlotSyncStatus::Synced,
+                    hardware_gains_db: Some(slot2_gains),
+                    error: None,
+                },
+                HardwareSlotState {
+                    index: 3,
+                    status: SlotSyncStatus::Synced,
+                    hardware_gains_db: Some(slot3_gains),
+                    error: None,
+                },
+            ],
+            ready_to_write: true,
+            backup: Some(OnboardBackupInfo {
+                device_tag: "abcdef012345".to_owned(),
+                captured_unix_seconds: 1_700_000_000,
+                active_slot: 1,
+                slot_count: 3,
+            }),
+            write_block_reason: None,
+        }),
     }
 }
 
@@ -90,7 +136,7 @@ impl Rig {
         self.cmds
             .try_iter()
             .filter_map(|c| match c {
-                WorkerCommand::ApplyConfig(c) => Some(c),
+                WorkerCommand::ApplyConfig(c) => Some(*c),
                 _ => None,
             })
             .collect()
@@ -124,6 +170,20 @@ impl Rig {
             .filter_map(|c| match c {
                 WorkerCommand::SetMicrophone { change, session } => Some((change, session)),
                 _ => None,
+            })
+            .collect()
+    }
+
+    fn profile_cmds(&self) -> Vec<WorkerCommand> {
+        self.cmds
+            .try_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    WorkerCommand::SelectSlot(_)
+                        | WorkerCommand::WriteSlot { .. }
+                        | WorkerCommand::RestoreOnboardBackup
+                )
             })
             .collect()
     }
@@ -474,6 +534,13 @@ fn all_controls_fit_the_smallest_window() {
             }
         };
         check_layout(&rig, page);
+        if page == "Equalizer" {
+            rig.click("Slot settings");
+            rig.frames(5);
+            check_layout(&rig, "Equalizer (slot settings open)");
+            rig.click("Done");
+            rig.frames(5);
+        }
         if page == "Microphone" {
             rig.reply(daemon_state(), Origin::Poll);
             rig.frames(30);
@@ -997,4 +1064,158 @@ fn a_daemon_without_microphone_state_leaves_controls_disabled() {
         assert!(disabled[0].is_disabled(), "{label}");
     }
     assert!(rig.microphone_sent().is_empty());
+}
+
+#[test]
+fn onboard_profile_slots_select_distinct_from_write_customize_and_restore_backup() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.applied();
+
+    // Clicking Slot 2 sends SelectSlot(2) ONLY (distinct from ApplyConfig/WriteSlot).
+    rig.click("Slot 2");
+    let cmds = rig.profile_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(cmds[0], WorkerCommand::SelectSlot(2)));
+    assert_eq!(rig.config().onboard_slot, 2);
+    assert_eq!(rig.config().gains_db, BUILTIN_PRESETS[3].gains_db);
+
+    // Clicking Slot 2 again while already active sends nothing.
+    rig.click("Slot 2");
+    assert!(rig.profile_cmds().is_empty());
+
+    // Confirm daemon switched to Slot 2.
+    let mut slot2_state = daemon_state();
+    slot2_state.config.select_active_slot(2, Some(BUILTIN_PRESETS[3].gains_db));
+    slot2_state.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
+    rig.reply(slot2_state, Origin::Profile);
+
+    // Toggle Lock active profile and pick a custom indicator color in Slot settings.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Lock active profile")
+        .click();
+    rig.frames(3);
+    assert!(rig.applied().pop().unwrap().lock_active_profile);
+
+    rig.click("Slot settings");
+    rig.frames(3);
+    rig.click("Slot color Violet");
+    rig.frames(3);
+    let sent = rig.applied().pop().unwrap();
+    assert_eq!(sent.slot_color(2), [165, 0, 255]);
+    assert_eq!(sent.slot_color(1), crate::config::DEFAULT_SLOT_COLORS[0]);
+
+    // Deliberate 2-step backup restore requires explicit confirmation.
+    rig.click("Restore backup");
+    rig.frames(2);
+    assert!(rig.profile_cmds().is_empty());
+    rig.click("Confirm restore");
+    rig.frames(2);
+    let restore_cmds = rig.profile_cmds();
+    assert_eq!(restore_cmds.len(), 1);
+    assert!(matches!(restore_cmds[0], WorkerCommand::RestoreOnboardBackup));
+}
+
+#[test]
+fn unsaved_edit_flushes_to_original_slot_on_physical_wheel_switch_and_undo_is_slot_scoped() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let slot1_before = rig.config().gains_db;
+    let slot2_curve = BUILTIN_PRESETS[3].gains_db;
+
+    // Start a debounced wheel edit on Slot 1 (32 Hz) without waiting for debounce to flush.
+    let pos = to_rect(rig.harness.get_by_label("32 Hz").raw_bounds()).center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(1);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(1);
+    assert_eq!(rig.config().gains_db[0], 0.5);
+    assert_eq!(rig.harness.state().dirty_slot, Some(1));
+
+    // Before debounce finishes, physical station wheel switches to Slot 2!
+    let mut wheel_to_2 = daemon_state();
+    wheel_to_2.config.select_active_slot(2, Some(slot2_curve));
+    wheel_to_2.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
+    rig.reply(wheel_to_2, Origin::Poll);
+    rig.frames(3);
+
+    // Slot 1's unsaved edit must flush strictly to Slot 1 (activate=false) and NEVER leak to Slot 2!
+    let cmds = rig.profile_cmds();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        WorkerCommand::WriteSlot {
+            slot: 1,
+            activate: false,
+            gains_db,
+            ..
+        } if (gains_db[0] - 0.5).abs() < 0.01
+    )));
+    assert_eq!(rig.config().onboard_slot, 2);
+    assert_eq!(rig.config().gains_db, slot2_curve);
+
+    // Undo on Slot 2 is empty (cannot corrupt Slot 2 with Slot 1's undo snapshot!).
+    assert!(!rig.harness.state().active_eq_history().can_undo());
+
+    // Switching back to Slot 1 preserves Slot 1's undo history cleanly.
+    rig.click("Slot 1");
+    assert!(rig.harness.state().active_eq_history().can_undo());
+    rig.click("Undo (Ctrl+Z)");
+    assert_eq!(rig.config().gains_db, slot1_before);
+}
+
+#[test]
+fn invalid_slot_blocks_editing_and_reduced_motion_supports_slot_selection() {
+    let mut state = daemon_state();
+    let profiles = state.onboard_profiles.as_mut().unwrap();
+    profiles.slots[2].status = SlotSyncStatus::Invalid;
+    profiles.slots[2].error = Some("Slot 3 validation failed".to_owned());
+    profiles.ready_to_write = false;
+    profiles.write_block_reason = Some("Slot 3 validation failed".to_owned());
+
+    let (cmd_tx, cmds) = mpsc::channel();
+    let (_events, evt_rx) = mpsc::channel();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::from(MIN_SIZE))
+        .with_step_dt(1.0 / 30.0)
+        .build_eframe(move |cc| StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, true));
+    for _ in 0..10 {
+        harness.step();
+    }
+    let _: Vec<_> = cmds.try_iter().collect();
+
+    // Invalid Slot 3 button is disabled and clicking it sends nothing.
+    assert!(harness.get_by_label("Slot 3").is_disabled());
+    harness.get_by_label("Slot 3").click();
+    harness.step();
+    assert!(cmds.try_iter().next().is_none());
+
+    // Valid Slot 2 can still be selected under reduced motion.
+    harness.get_by_label("Slot 2").click();
+    harness.step();
+    assert!(cmds.try_iter().any(|c| matches!(c, WorkerCommand::SelectSlot(2))));
+}
+
+#[test]
+fn older_daemon_without_onboard_profiles_shows_unknown_and_disables_backup_restore() {
+    let mut json = serde_json::to_value(daemon_state()).unwrap();
+    json.as_object_mut().unwrap().remove("onboard_profiles");
+    let legacy: DaemonState = serde_json::from_value(json).unwrap();
+    assert!(legacy.onboard_profiles.is_none());
+
+    let mut rig = Rig::new(MIN_SIZE, legacy);
+    assert_eq!(rig.harness.state().slot_status(1), SlotSyncStatus::Unknown);
+    assert_eq!(rig.harness.state().slot_status(2), SlotSyncStatus::Unknown);
+    assert_eq!(rig.harness.state().slot_status(3), SlotSyncStatus::Unknown);
+
+    rig.click("Slot settings");
+    rig.frames(3);
+    assert!(rig.harness.get_by_label("Restore backup").is_disabled());
 }

@@ -133,11 +133,22 @@ impl StudioApp {
                 "Serial number",
                 self.state.serial.as_deref().unwrap_or("-"),
             );
-            info_row(
-                ui,
-                "Onboard EQ slot",
-                &self.state.config.onboard_slot.to_string(),
+            let slot_idx = self
+                .state
+                .onboard_profiles
+                .as_ref()
+                .and_then(|p| p.confirmed_active_slot)
+                .unwrap_or(self.state.config.onboard_slot);
+            let slot_summary = format!(
+                "Slot {slot_idx} · {} ({})",
+                self.state.config.slot_name(slot_idx),
+                if self.state.config.lock_active_profile {
+                    "Locked"
+                } else {
+                    "Follow"
+                }
             );
+            info_row(ui, "Onboard EQ slot", &slot_summary);
         });
     }
 
