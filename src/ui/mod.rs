@@ -18,12 +18,15 @@ mod tests;
 mod theme;
 mod widgets;
 
+use crate::buttons::{StationButtonTable, StationGesture};
 use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
 use crate::engine::{AudioChange, MicrophoneChange};
 use crate::ipc::{
     ConnectionState, DaemonState, IpcRequest, IpcResponse, SlotSyncStatus, send_request,
 };
-use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN, ONBOARD_EQ_SLOT_COUNT};
+use crate::protocol::{
+    CHAT_MIX_MAX, CHAT_MIX_MIN, GENERAL_KEY_RECORD_LEN, ONBOARD_EQ_SLOT_COUNT,
+};
 use crate::shortcuts::ShortcutAction;
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
@@ -88,6 +91,15 @@ enum WorkerCommand {
     SetStartup(bool),
     ImportNgenuity(String),
     ShowBatteryCue,
+    WriteStationButtons(Vec<[u8; GENERAL_KEY_RECORD_LEN]>),
+    RestoreStationKey {
+        key: u8,
+        factory: bool,
+    },
+    RestoreAllStationKeys {
+        factory: bool,
+    },
+    RefreshStationButtons,
     RestartStation,
     StartDaemon,
 }
@@ -116,6 +128,7 @@ enum Origin {
     Poll,
     Apply,
     Profile,
+    Buttons,
     Audio(AudioField),
     Indicator,
     Import,
@@ -198,6 +211,7 @@ struct StudioApp {
     dirty_slot: Option<u8>,
     pending_applies: usize,
     profile_in_flight: usize,
+    buttons_in_flight: usize,
     last_slot_select: f64,
     /// An edit the daemon never received; it is sent again once the daemon is back.
     unsent: bool,
@@ -241,6 +255,10 @@ struct StudioApp {
     editing_mix_focus: bool,
     editing_slot_settings: bool,
     confirm_restore_backup: bool,
+    button_draft: Option<StationButtonTable>,
+    selected_gesture: StationGesture,
+    confirm_restore_buttons: bool,
+    last_button_notice: Option<&'static str>,
     zone: Zone,
     station_mode: StationMode,
     lights_tab: LightsTab,
@@ -307,6 +325,7 @@ fn initial_state() -> DaemonState {
         station_reads: 0,
         onboard_profiles: None,
         shortcuts: None,
+        station_buttons: None,
     }
 }
 
@@ -337,6 +356,7 @@ impl StudioApp {
             dirty_slot: None,
             pending_applies: 0,
             profile_in_flight: 0,
+            buttons_in_flight: 0,
             last_slot_select: f64::NEG_INFINITY,
             unsent: false,
             confirm_since: None,
@@ -376,6 +396,10 @@ impl StudioApp {
             editing_mix_focus: false,
             editing_slot_settings: false,
             confirm_restore_backup: false,
+            button_draft: None,
+            selected_gesture: StationGesture::Tap,
+            confirm_restore_buttons: false,
+            last_button_notice: None,
             zone: Zone::Knob,
             station_mode: StationMode::Lighting,
             lights_tab: LightsTab::Effects,
@@ -419,6 +443,94 @@ impl StudioApp {
 
     fn connected(&self) -> bool {
         !self.service_down && self.state.connection.audio_is_live()
+    }
+
+    pub(super) fn station_connected(&self) -> bool {
+        !self.service_down
+            && matches!(
+                self.state.connection,
+                ConnectionState::Active
+                    | ConnectionState::Bypassed
+                    | ConnectionState::HeadsetSleeping
+            )
+    }
+
+    pub(super) fn confirmed_button_table(&self) -> Option<StationButtonTable> {
+        self.state
+            .station_buttons
+            .as_ref()
+            .filter(|b| b.supported && !b.records.is_empty())
+            .map(|b| StationButtonTable::from_raw_records(b.records.clone()))
+    }
+
+    pub(super) fn effective_button_table(&self) -> Option<StationButtonTable> {
+        self.button_draft
+            .clone()
+            .or_else(|| self.confirmed_button_table())
+    }
+
+    pub(super) fn has_button_draft_changes(&self) -> bool {
+        match (&self.button_draft, self.confirmed_button_table()) {
+            (Some(draft), Some(confirmed)) => *draft != confirmed,
+            _ => false,
+        }
+    }
+
+    pub(super) fn apply_button_draft(&mut self) {
+        if !self.station_connected() || self.buttons_in_flight > 0 {
+            return;
+        }
+        let Some(draft) = self.button_draft.clone() else {
+            return;
+        };
+        if let Err(e) = draft.validate() {
+            self.push_toast(e.to_string(), true, false);
+            return;
+        }
+        self.confirm_restore_buttons = false;
+        self.buttons_in_flight += 1;
+        self.confirm_since = Some(self.now);
+        self.last_button_notice = Some("Station keys saved to hardware");
+        self.send(WorkerCommand::WriteStationButtons(draft.to_raw_records()));
+    }
+
+    pub(super) fn restore_station_key(&mut self, key: u8, factory: bool) {
+        if !self.station_connected() || self.buttons_in_flight > 0 {
+            return;
+        }
+        self.confirm_restore_buttons = false;
+        self.buttons_in_flight += 1;
+        self.confirm_since = Some(self.now);
+        self.last_button_notice = Some(if factory {
+            "Station key restored to factory default"
+        } else {
+            "Station key restored from original backup"
+        });
+        self.send(WorkerCommand::RestoreStationKey { key, factory });
+    }
+
+    pub(super) fn restore_all_station_keys(&mut self, factory: bool) {
+        if !self.station_connected() || self.buttons_in_flight > 0 {
+            return;
+        }
+        self.confirm_restore_buttons = false;
+        self.buttons_in_flight += 1;
+        self.confirm_since = Some(self.now);
+        self.last_button_notice = Some(if factory {
+            "All 6 station keys restored to factory defaults"
+        } else {
+            "All 6 station keys restored from original backup"
+        });
+        self.send(WorkerCommand::RestoreAllStationKeys { factory });
+    }
+
+    pub(super) fn refresh_station_buttons(&mut self) {
+        if !self.station_connected() || self.buttons_in_flight > 0 {
+            return;
+        }
+        self.buttons_in_flight += 1;
+        self.last_button_notice = None;
+        self.send(WorkerCommand::RefreshStationButtons);
     }
 
     fn has_synced(&self) -> bool {
@@ -652,6 +764,9 @@ impl StudioApp {
                 Some(Origin::Profile) => {
                     self.profile_in_flight = self.profile_in_flight.saturating_sub(1);
                 }
+                Some(Origin::Buttons) => {
+                    self.buttons_in_flight = self.buttons_in_flight.saturating_sub(1);
+                }
                 Some(Origin::Audio(AudioField::Volume)) => {
                     self.gain_in_flight = self.gain_in_flight.saturating_sub(1);
                 }
@@ -691,6 +806,13 @@ impl StudioApp {
                             self.last_poll = self.now;
                             self.send(WorkerCommand::PollState);
                         }
+                    } else if origin == Origin::Buttons {
+                        self.last_button_notice = None;
+                        if !self.poll_in_flight {
+                            self.poll_in_flight = true;
+                            self.last_poll = self.now;
+                            self.send(WorkerCommand::PollState);
+                        }
                     }
                     self.push_toast(text, true, false);
                 }
@@ -709,6 +831,14 @@ impl StudioApp {
                         }
                         Origin::Audio(field) => {
                             self.clear_audio_field_guard(field);
+                            self.push_toast(
+                                "The background service is not responding".to_owned(),
+                                true,
+                                false,
+                            );
+                        }
+                        Origin::Buttons => {
+                            self.last_button_notice = None;
                             self.push_toast(
                                 "The background service is not responding".to_owned(),
                                 true,
@@ -835,6 +965,18 @@ impl StudioApp {
                 && self.now - self.last_mute_edit < LOCAL_EDIT_GRACE
             {
                 new.playback_muted = self.state.playback_muted;
+            }
+        }
+        if new.serial != self.state.serial || new.station_buttons.is_none() {
+            self.button_draft = None;
+            self.confirm_restore_buttons = false;
+        }
+        if origin == Origin::Buttons {
+            self.button_draft = None;
+            self.confirm_restore_buttons = false;
+            self.confirm_since = None;
+            if let Some(msg) = self.last_button_notice.take() {
+                self.toast(msg);
             }
         }
         self.state = new;
@@ -1648,6 +1790,19 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
             }
             WorkerCommand::ShowBatteryCue => (IpcRequest::ShowBatteryCue, Origin::Indicator),
+            WorkerCommand::WriteStationButtons(records) => {
+                (IpcRequest::WriteStationButtons { records }, Origin::Buttons)
+            }
+            WorkerCommand::RestoreStationKey { key, factory } => (
+                IpcRequest::RestoreStationKey { key, factory },
+                Origin::Buttons,
+            ),
+            WorkerCommand::RestoreAllStationKeys { factory } => {
+                (IpcRequest::RestoreAllStationKeys { factory }, Origin::Buttons)
+            }
+            WorkerCommand::RefreshStationButtons => {
+                (IpcRequest::RefreshStationButtons, Origin::Buttons)
+            }
             WorkerCommand::RestartStation => {
                 let deadline = std::time::Instant::now() + crate::station::RECOVERY_WAIT_LIMIT;
                 let outcome = crate::station::run_recovery(
@@ -1689,7 +1844,12 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 continue;
             }
         };
-        let evt = match send_request(&req, 2000) {
+        let timeout_ms = if matches!(origin, Origin::Buttons | Origin::Profile) {
+            6000
+        } else {
+            2000
+        };
+        let evt = match send_request(&req, timeout_ms) {
             Ok(IpcResponse::State(s)) => WorkerEvent::State(s, origin),
             Ok(IpcResponse::Ok(text)) => {
                 let _ = tx.send(WorkerEvent::Notice(text));
@@ -1712,6 +1872,10 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
                 {
                     "Restart the background service to use station indicators".to_owned()
+                } else if origin == Origin::Buttons
+                    && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
+                {
+                    "Restart the background service to remap station keys".to_owned()
                 } else {
                     text
                 };

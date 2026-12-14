@@ -1,10 +1,12 @@
 //! Zero-overhead local Windows Named Pipe IPC between the background tray daemon (sole HID owner)
 //! and the on-demand GPU UI window (`hyperx-eq --ui`).
 
+use crate::buttons::ButtonBackupInfo;
 use crate::config::Config;
 use crate::engine::AudioChange;
 use crate::protocol::{
-    BatteryInfo, MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode,
+    BatteryInfo, GENERAL_KEY_RECORD_LEN, MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT,
+    PromptSoundMode,
 };
 use crate::shortcuts::ShortcutsRuntimeState;
 use crate::startup::to_wide;
@@ -75,6 +77,21 @@ pub struct DaemonState {
     /// Live PC global shortcut registration state (absent with an older daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcuts: Option<ShortcutsRuntimeState>,
+    /// Confirmed onboard station button table (`K1`–`K6`) and per-device backup info.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_buttons: Option<StationButtonsState>,
+}
+
+/// Confirmed hardware button assignments read from the Cloud Alpha 2 Wireless base station.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StationButtonsState {
+    pub supported: bool,
+    #[serde(default)]
+    pub records: Vec<[u8; GENERAL_KEY_RECORD_LEN]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<ButtonBackupInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +240,16 @@ pub enum IpcRequest {
     RefreshProfiles,
     /// Briefly display the current confirmed headset battery charge on the base station ring.
     ShowBatteryCue,
+    /// Write the full station button assignment table (`0x20 0x01`/`0x20 0x02`) with backup + readback.
+    WriteStationButtons {
+        records: Vec<[u8; GENERAL_KEY_RECORD_LEN]>,
+    },
+    /// Restore a single station key (`1..=6`) from per-device backup or factory defaults.
+    RestoreStationKey { key: u8, factory: bool },
+    /// Restore all six station keys from per-device backup or factory defaults (never global MCU reset).
+    RestoreAllStationKeys { factory: bool },
+    /// Re-read the confirmed station button table from hardware without writing anything.
+    RefreshStationButtons,
     /// Close (`true`) or reopen the station so Windows can restart it.
     PauseStation { paused: bool },
     SetStartup { enabled: bool },

@@ -1,10 +1,14 @@
 //! Drives the real window contents headlessly, with the daemon replaced by plain channels.
 
 use super::*;
+use crate::buttons::{
+    ButtonBackupInfo, FACTORY_STATION_RECORDS, HidKeyboardKey, MediaDacAction, StationAction,
+    StationButtonTable, StationGesture,
+};
 use crate::config::{BUILTIN_PRESETS, DEFAULT_PRESET_NAME};
 use crate::ipc::{
     ActiveProfileCue, BatteryInfoDto, HardwareSlotState, MicrophoneState, OnboardBackupInfo,
-    OnboardProfilesState, SlotSyncStatus,
+    OnboardProfilesState, SlotSyncStatus, StationButtonsState,
 };
 use crate::protocol::{MicrophoneSettings, PromptSoundMode};
 use crate::shortcuts::ShortcutsRuntimeState;
@@ -97,6 +101,16 @@ fn daemon_state() -> DaemonState {
             write_block_reason: None,
         }),
         shortcuts: Some(ShortcutsRuntimeState::default()),
+        station_buttons: Some(StationButtonsState {
+            supported: true,
+            records: FACTORY_STATION_RECORDS.to_vec(),
+            backup: Some(ButtonBackupInfo {
+                device_tag: "abcdef012345".to_owned(),
+                captured_unix_seconds: 1_700_000_000,
+                record_count: 18,
+            }),
+            error: None,
+        }),
     }
 }
 
@@ -516,6 +530,7 @@ fn all_controls_fit_the_smallest_window() {
                         || name.starts_with("Bind ")
                         || name.starts_with("Clear ")
                         || name.starts_with("Enable ")
+                        || name.starts_with("Assign ")
                     {
                         continue;
                     }
@@ -1386,7 +1401,7 @@ fn reduced_motion_preserves_smart_indicators_and_local_preview() {
 }
 
 #[test]
-fn actions_mode_shows_six_physical_keys_disables_unverified_remap_and_configures_global_shortcuts() {
+fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_global_shortcuts() {
     use crate::shortcuts::{ShortcutAction, ShortcutKey};
 
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
@@ -1394,22 +1409,115 @@ fn actions_mode_shows_six_physical_keys_disables_unverified_remap_and_configures
     rig.frames(10);
     rig.applied();
 
-    // Switch Lights page to Actions mode: K1..K6 stay selectable while hardware remap stays disabled.
+    // Switch Lights page to Actions mode: live onboard K1..K6 editor starts synced (Apply/Cancel disabled).
     rig.click("Actions");
     rig.frames(5);
-    assert!(rig.harness.get_by_label("Remap key").is_disabled());
-    assert!(rig.harness.get_by_label("Restore key").is_disabled());
-    assert!(rig.harness.get_by_label("Restore all 6").is_disabled());
+    assert!(rig.harness.get_by_label("Apply").is_disabled());
+    assert!(rig.harness.get_by_label("Cancel").is_disabled());
+    assert!(!rig.harness.get_by_label("Restore Key 1").is_disabled());
+    assert!(
+        !rig.harness
+            .get_by_label("Restore all 6 station keys")
+            .is_disabled()
+    );
 
-    // Clicking physical station buttons selects them without sending any hardware write.
-    rig.click("Game/Chat button");
-    assert_eq!(rig.harness.state().zone, Zone::Button(1));
-    rig.click("Sidetone button");
-    assert_eq!(rig.harness.state().zone, Zone::Button(2));
-    assert!(rig.applied().is_empty());
+    // Select K4 (bottom-left; factory Tap = Playback mute), stage draft Mic mute, confirm zero IPC yet.
+    rig.click("Mute button");
+    assert_eq!(rig.harness.state().zone, Zone::Button(3));
+    rig.click("Assign Mic mute");
+    assert!(rig.harness.state().has_button_draft_changes());
+    assert!(!rig.harness.get_by_label("Apply").is_disabled());
+    assert!(!rig.harness.get_by_label("Cancel").is_disabled());
+    assert!(
+        !rig.cmds
+            .try_iter()
+            .any(|c| matches!(c, WorkerCommand::WriteStationButtons(_))),
+        "staging a draft key action must not write to hardware until Apply"
+    );
+
+    // Cancel discards uncommitted draft cleanly without sending IPC.
+    rig.click("Cancel");
+    assert!(!rig.harness.state().has_button_draft_changes());
+    assert!(rig.harness.get_by_label("Apply").is_disabled());
+
+    // Edit K1 Hold gesture to Key F13 (leaving K1 Tap/Double and K2..K6 completely untouched) and Apply.
+    rig.click("Mic gain button");
+    assert_eq!(rig.harness.state().zone, Zone::Button(0));
+    rig.click("Hold");
+    assert_eq!(rig.harness.state().selected_gesture, StationGesture::Hold);
+    rig.click("Assign Key F13");
+    assert!(rig.harness.state().has_button_draft_changes());
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+
+    rig.click("Apply");
+    let written_records = rig
+        .cmds
+        .try_iter()
+        .find_map(|c| match c {
+            WorkerCommand::WriteStationButtons(records) => Some(records),
+            _ => None,
+        })
+        .expect("Apply must dispatch WriteStationButtons");
+    let written = StationButtonTable::from_raw_records(written_records.clone());
+    assert_eq!(written.records.len(), 18);
+    assert_eq!(
+        written.get(1, StationGesture::Hold).unwrap().action(),
+        StationAction::Keyboard(HidKeyboardKey(0x68))
+    );
+    assert_eq!(
+        written.get(1, StationGesture::Tap).unwrap().action(),
+        StationAction::MediaDac(MediaDacAction::MicGainPage),
+        "other gestures on the edited key must remain untouched"
+    );
+    assert_eq!(
+        written.get(4, StationGesture::Tap).unwrap().action(),
+        StationAction::MediaDac(MediaDacAction::PlaybackMute),
+        "other station keys must remain untouched"
+    );
+
+    // Daemon confirms write -> draft clears cleanly.
+    let mut updated = daemon_state();
+    updated.station_buttons.as_mut().unwrap().records = written_records;
+    rig.reply(updated, Origin::Buttons);
+    assert!(!rig.harness.state().has_button_draft_changes());
+
+    // Assign Mic mute to K1 Tap -> explicit opt-in HX-04 indicator sync chip appears and links K1.
+    rig.click("Tap");
+    rig.click("Assign Mic mute");
+    assert_eq!(rig.config().lighting.indicators.mic_mute_key, 4);
+    rig.click("Link Mic LED");
+    assert_eq!(rig.config().lighting.indicators.mic_mute_key, 1);
+    rig.click("Cancel");
+
+    // Restore single key sends RestoreStationKey (uses backup when present -> factory=false).
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+    rig.click("Restore Key 1");
+    assert!(rig.cmds.try_iter().any(|c| matches!(
+        c,
+        WorkerCommand::RestoreStationKey {
+            key: 1,
+            factory: false
+        }
+    )));
+    rig.reply(daemon_state(), Origin::Buttons);
+
+    // Restore all 6 uses 2-step confirmation before dispatching RestoreAllStationKeys.
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+    rig.click("Restore all 6 station keys");
+    assert!(
+        !rig.cmds
+            .try_iter()
+            .any(|c| matches!(c, WorkerCommand::RestoreAllStationKeys { .. }))
+    );
+    rig.click("Confirm restore all 6 keys");
+    assert!(rig.cmds.try_iter().any(|c| matches!(
+        c,
+        WorkerCommand::RestoreAllStationKeys { factory: false }
+    )));
+    rig.reply(daemon_state(), Origin::Buttons);
 
     // Open PC Global shortcuts tab. Starts disabled by default.
-    rig.click("Configure PC shortcuts");
+    rig.click("Shortcuts");
     rig.frames(5);
     assert!(!rig.config().shortcuts.enabled);
     assert!(rig.harness.get_by_label("Clear all shortcuts").is_disabled());
@@ -1527,9 +1635,11 @@ fn actions_mode_shows_six_physical_keys_disables_unverified_remap_and_configures
 fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_reduced_motion() {
     let mut json = serde_json::to_value(daemon_state()).unwrap();
     json.as_object_mut().unwrap().remove("shortcuts");
+    json.as_object_mut().unwrap().remove("station_buttons");
     let mut legacy: DaemonState = serde_json::from_value(json).unwrap();
     legacy.mcu_fw = Some(24000); // Below MIN_HW_EQ_MCU_FW (24870)
     assert!(legacy.shortcuts.is_none());
+    assert!(legacy.station_buttons.is_none());
 
     let (cmd_tx, cmds) = mpsc::channel();
     let (_events, evt_rx) = mpsc::channel();
@@ -1545,10 +1655,12 @@ fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_re
     harness.get_by_label("Actions").click();
     harness.step();
 
-    // Hardware remap remains strictly disabled on unsupported firmware and sends zero commands.
-    assert!(harness.get_by_label("Remap key").is_disabled());
-    assert!(harness.get_by_label("Restore key").is_disabled());
-    assert!(harness.get_by_label("Restore all 6").is_disabled());
+    // Hardware remap remains strictly disabled on unsupported firmware / older daemon and sends zero commands.
+    assert!(harness.get_by_label("Apply").is_disabled());
+    assert!(harness.get_by_label("Cancel").is_disabled());
+    assert!(harness.get_by_label("Restore Key 1").is_disabled());
+    assert!(harness.get_by_label("Restore all 6 station keys").is_disabled());
+    assert!(harness.get_by_label("Assign Mic mute").is_disabled());
 
     // Shortcuts tab surfaces older-daemon notice without claiming shortcuts are active.
     harness.get_by_label("Shortcuts").click();

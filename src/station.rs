@@ -438,6 +438,7 @@ mod tests {
             station_reads,
             onboard_profiles: None,
             shortcuts: None,
+            station_buttons: None,
         }
     }
 

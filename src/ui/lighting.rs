@@ -5,8 +5,9 @@ use super::theme::{self, icon, mix};
 use super::widgets::{self, Kind};
 use super::{StudioApp, WorkerCommand};
 use crate::buttons::{
-    ActionHostDependency, CENTER_MIC_CONTROL_NOTE, HardwareRemapStatus, STATION_KEYS,
-    hardware_remap_status, station_key_info,
+    ALL_CONSUMER_ACTIONS, ActionHostDependency, CENTER_MIC_CONTROL_NOTE, CURATED_KEYBOARD_KEYS,
+    CURATED_MEDIADAC_ACTIONS, HardwareRemapStatus, HidKeyboardKey, STANDARD_GESTURES, STATION_KEYS,
+    StationAction, StationButtonTable, StationGesture, hardware_remap_status, station_key_info,
 };
 use crate::config::{RingLightMode, StationLightingConfig, StationLightingMode};
 use crate::indicators::{
@@ -139,7 +140,25 @@ impl StudioApp {
                         self.toast_undo("Default lighting restored");
                     }
                 } else {
-                    mode_badge(ui, "Remap blocked", theme::AMBER, Color32::from_rgb(46, 36, 22));
+                    let (badge_label, badge_fg, badge_bg) = if self.has_button_draft_changes() {
+                        ("Unsaved edits", theme::AMBER, Color32::from_rgb(46, 36, 22))
+                    } else if self.buttons_in_flight > 0 {
+                        ("Syncing keys", theme::ACCENT, Color32::from_rgb(54, 22, 32))
+                    } else if !self.station_connected() {
+                        ("Offline", theme::TEXT_MUTED, theme::RAISED)
+                    } else if matches!(
+                        hardware_remap_status(self.state.mcu_fw),
+                        HardwareRemapStatus::UnsupportedFirmware { .. }
+                    ) {
+                        ("Unsupported FW", theme::AMBER, Color32::from_rgb(46, 36, 22))
+                    } else if self.confirmed_button_table().is_some() {
+                        ("Onboard ready", theme::GREEN, Color32::from_rgb(20, 44, 34))
+                    } else if self.state.station_buttons.is_none() {
+                        ("Restart service", theme::AMBER, Color32::from_rgb(46, 36, 22))
+                    } else {
+                        ("Read failed", theme::AMBER, Color32::from_rgb(46, 36, 22))
+                    };
+                    mode_badge(ui, badge_label, badge_fg, badge_bg);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mode_rect = ui
@@ -165,6 +184,7 @@ impl StudioApp {
                             }
                         } else {
                             self.capturing_shortcut = None;
+                            self.confirm_restore_buttons = false;
                         }
                     }
                     if self.station_mode == StationMode::Lighting {
@@ -286,15 +306,52 @@ impl StudioApp {
 
         // Top preview banner (strictly inside the top 38px margin above the knob and 6 buttons).
         if self.station_mode == StationMode::Actions {
-            let text = match hardware_remap_status(self.state.mcu_fw) {
-                HardwareRemapStatus::UnsupportedFirmware {
-                    mcu_fw,
-                    minimum_mcu_fw,
-                } => format!(
-                    "Firmware {mcu_fw} below minimum {minimum_mcu_fw} · factory onboard keys"
-                ),
-                HardwareRemapStatus::Blocked { .. } => {
-                    "Factory onboard keys · hardware remap blocked (protocol unverified)".to_owned()
+            let (text, color) = if self.has_button_draft_changes() {
+                (
+                    "Unsaved key edits · click Apply to write to base station".to_owned(),
+                    theme::AMBER,
+                )
+            } else if !self.station_connected() {
+                (
+                    "Base station offline · connect station to inspect or edit onboard keys"
+                        .to_owned(),
+                    theme::TEXT_MUTED,
+                )
+            } else {
+                match hardware_remap_status(self.state.mcu_fw) {
+                    HardwareRemapStatus::UnsupportedFirmware {
+                        mcu_fw,
+                        minimum_mcu_fw,
+                    } => (
+                        format!(
+                            "Firmware {mcu_fw} below minimum {minimum_mcu_fw} · onboard keys read-only"
+                        ),
+                        theme::AMBER,
+                    ),
+                    HardwareRemapStatus::StationDisconnected => (
+                        "Connect base station to inspect or edit onboard keys".to_owned(),
+                        theme::TEXT_MUTED,
+                    ),
+                    HardwareRemapStatus::Supported => {
+                        if self.confirmed_button_table().is_some() {
+                            (
+                                "Onboard keys (Tap · Double · Hold) · edits apply when saved"
+                                    .to_owned(),
+                                theme::TEXT_SOFT,
+                            )
+                        } else if self.state.station_buttons.is_none() {
+                            (
+                                "Restart background service to read or edit onboard keys".to_owned(),
+                                theme::AMBER,
+                            )
+                        } else {
+                            (
+                                "Could not read onboard station keys · retry in inspector"
+                                    .to_owned(),
+                                theme::AMBER,
+                            )
+                        }
+                    }
                 }
             };
             painter.text(
@@ -302,7 +359,7 @@ impl StudioApp {
                 Align2::CENTER_CENTER,
                 text,
                 theme::body(11.5),
-                theme::AMBER,
+                color,
             );
         } else if let Some(ref preview) = active_preview {
             let banner = Rect::from_min_max(
@@ -471,12 +528,28 @@ impl StudioApp {
             compose_button_colors(&lights, steady_audio, None)
         };
 
+        let confirmed_buttons = self.confirmed_button_table();
+        let display_buttons = self.effective_button_table();
+
         let gap = 12.0;
         let left = stage.left() + stage.width() * 0.5;
         let w = ((stage.right() - 22.0 - left) - gap * 2.0) / 3.0;
         let h = w.min((stage.height() - 80.0 - gap) / 2.0).min(116.0);
         let top = stage.center().y + 4.0 - h - gap * 0.5;
         for (i, (glyph, name)) in BUTTONS.iter().enumerate() {
+            let key_num = (i + 1) as u8;
+            let face_label = display_buttons
+                .as_ref()
+                .map(|t| t.button_face_label(key_num))
+                .unwrap_or_else(|| (*name).to_owned());
+            let key_has_draft = self.station_mode == StationMode::Actions
+                && self.button_draft.as_ref().is_some_and(|draft| {
+                    confirmed_buttons.as_ref().is_some_and(|conf| {
+                        STANDARD_GESTURES
+                            .into_iter()
+                            .any(|g| draft.get(key_num, g) != conf.get(key_num, g))
+                    })
+                });
             let r = Rect::from_min_size(
                 Pos2::new(
                     left + (i % 3) as f32 * (w + gap),
@@ -496,6 +569,7 @@ impl StudioApp {
             });
             if resp.clicked() {
                 self.zone = Zone::Button(i);
+                self.confirm_restore_buttons = false;
                 if self.station_mode == StationMode::Lighting
                     && self.lights_tab == LightsTab::Indicators
                 {
@@ -533,7 +607,7 @@ impl StudioApp {
                 Stroke::new(2.0_f32, theme::alpha(theme::TEXT, sel)),
                 StrokeKind::Outside,
             );
-            // Position tag (`K1`..`K6`) stays accurate even if key bindings change later.
+            // Position tag (`K1`..`K6`) stays accurate even when key bindings change.
             painter.text(
                 r.left_top() + Vec2::new(8.0, 8.0),
                 Align2::LEFT_TOP,
@@ -541,6 +615,9 @@ impl StudioApp {
                 theme::body(10.0),
                 theme::TEXT_MUTED,
             );
+            if key_has_draft {
+                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 3.5, theme::AMBER);
+            }
             painter.text(
                 r.center() - Vec2::new(0.0, 9.0),
                 Align2::CENTER_CENTER,
@@ -551,7 +628,7 @@ impl StudioApp {
             painter.text(
                 r.center() + Vec2::new(0.0, 16.0),
                 Align2::CENTER_CENTER,
-                *name,
+                face_label,
                 theme::body(11.5),
                 mix(theme::TEXT_SOFT, theme::TEXT, sel),
             );
@@ -615,124 +692,348 @@ impl StudioApp {
 
     fn draw_station_key_tab(&mut self, ui: &mut Ui) {
         let remap_status = hardware_remap_status(self.state.mcu_fw);
-        let blocked_tip = remap_status.summary();
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 5.0;
 
-        match self.zone {
-            Zone::Knob => {
-                widgets::heading(ui, "Volume rotary knob");
-                mode_badge(
-                    ui,
-                    ActionHostDependency::OnboardHardware.badge(),
-                    theme::GREEN,
-                    Color32::from_rgb(20, 44, 34),
-                );
-                ui.add_space(4.0);
-                widgets::note(
-                    ui,
-                    "Adjusts headset volume or active parameter on hardware. Select K1–K6 on the station to inspect button defaults.",
-                );
+        let Zone::Button(idx) = self.zone else {
+            widgets::heading(ui, "Volume rotary knob");
+            mode_badge(
+                ui,
+                ActionHostDependency::OnboardHardware.badge(),
+                theme::GREEN,
+                Color32::from_rgb(20, 44, 34),
+            );
+            ui.add_space(6.0);
+            widgets::note(
+                ui,
+                "Adjusts headset volume or active parameter on hardware. Select K1–K6 on the station to remap Tap, Double, and Hold actions.",
+            );
+            ui.add_space(10.0);
+            if widgets::button(ui, Some(icon::GAME), "Edit Key 1–6", Kind::Primary).clicked() {
+                self.zone = Zone::Button(0);
             }
-            Zone::Button(idx) => {
-                let key_num = (idx.min(STATION_BUTTON_COUNT - 1) + 1) as u8;
-                let info = station_key_info(key_num).unwrap_or(&STATION_KEYS[0]);
-                widgets::heading(ui, &format!("Key {} · {}", info.number, info.position));
-                mode_badge(
-                    ui,
-                    ActionHostDependency::OnboardHardware.badge(),
-                    theme::GREEN,
-                    Color32::from_rgb(20, 44, 34),
-                );
-                ui.add_space(4.0);
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                if widgets::button(ui, Some(icon::INFO), "Configure PC shortcuts", Kind::Quiet)
+                    .clicked()
+                {
+                    self.actions_tab = ActionsTab::Shortcuts;
+                }
+            });
+            return;
+        };
 
-                widgets::section(ui, "Factory onboard action");
-                ui.label(
-                    egui::RichText::new(format!("Tap: {}", info.factory_tap))
-                        .font(theme::strong(12.0))
-                        .color(theme::TEXT),
-                );
-                let hold_text = match info.factory_hold {
-                    Some(h) => format!("Hold: {h}"),
-                    None => "Hold: None".to_owned(),
+        let key_num = (idx.min(STATION_BUTTON_COUNT - 1) + 1) as u8;
+        let info = station_key_info(key_num).unwrap_or(&STATION_KEYS[0]);
+        let confirmed = self.confirmed_button_table();
+        let effective = self.effective_button_table();
+        let has_backup = self
+            .state
+            .station_buttons
+            .as_ref()
+            .and_then(|b| b.backup.as_ref())
+            .is_some();
+        let read_error = self
+            .state
+            .station_buttons
+            .as_ref()
+            .and_then(|b| b.error.clone());
+        let has_draft = self.has_button_draft_changes();
+        let can_edit = self.station_connected()
+            && remap_status.is_supported()
+            && confirmed.is_some()
+            && self.buttons_in_flight == 0;
+
+        // Header: Key N · Position + status tag
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Key {} · {}", info.number, info.position))
+                    .font(theme::strong(15.0))
+                    .color(theme::TEXT),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (tag, col) = if self.buttons_in_flight > 0 {
+                    ("Saving…", theme::ACCENT)
+                } else if has_draft {
+                    ("Draft", theme::AMBER)
+                } else if can_edit {
+                    ("Synced", theme::GREEN)
+                } else if !self.station_connected() {
+                    ("Offline", theme::TEXT_MUTED)
+                } else if !remap_status.is_supported() {
+                    ("Unsupported", theme::AMBER)
+                } else {
+                    ("Unavailable", theme::AMBER)
                 };
-                ui.label(
-                    egui::RichText::new(hold_text)
-                        .font(theme::body(11.5))
-                        .color(theme::TEXT_SOFT),
-                );
+                ui.label(egui::RichText::new(tag).font(theme::strong(11.0)).color(col));
+            });
+        });
 
-                // Show whether HX-04 Smart RGB indicators currently target this physical key.
-                let ind = &self.state.config.lighting.indicators;
-                let mut linked = Vec::new();
-                if ind.mic_mute_key == info.number {
-                    linked.push("Mic mute");
-                }
-                if ind.sidetone_key == info.number {
-                    linked.push("Sidetone");
-                }
-                if !linked.is_empty() {
+        // Host dependency badge + optional HX-04 indicator sync link
+        let suggested_mic = effective.as_ref().and_then(|t| t.suggested_mic_mute_key());
+        let suggested_side = effective.as_ref().and_then(|t| t.suggested_sidetone_key());
+        ui.horizontal(|ui| {
+            mode_badge(
+                ui,
+                ActionHostDependency::OnboardHardware.badge(),
+                theme::GREEN,
+                Color32::from_rgb(20, 44, 34),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ind = &mut self.state.config.lighting.indicators;
+                if suggested_mic == Some(key_num) && ind.mic_mute_key != key_num {
+                    if compact_chip(ui, "Link Mic LED", true, false) {
+                        ind.mic_mute_key = key_num;
+                        self.toast(format!("Mic mute indicator linked to K{key_num}"));
+                    }
+                } else if suggested_side == Some(key_num) && ind.sidetone_key != key_num {
+                    if compact_chip(ui, "Link Sidetone LED", true, false) {
+                        ind.sidetone_key = key_num;
+                        self.toast(format!("Sidetone indicator linked to K{key_num}"));
+                    }
+                } else if ind.mic_mute_key == key_num {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Indicator target: {} (K{})",
-                            linked.join(", "),
-                            info.number
-                        ))
-                        .font(theme::body(11.0))
-                        .color(theme::TEXT_MUTED),
+                        egui::RichText::new("Mic LED")
+                            .font(theme::body(10.5))
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else if ind.sidetone_key == key_num {
+                    ui.label(
+                        egui::RichText::new("Sidetone LED")
+                            .font(theme::body(10.5))
+                            .color(theme::TEXT_MUTED),
                     );
                 }
-            }
+            });
+        });
+
+        // Gesture selector (Tap | Double | Hold)
+        let gest_rect = ui
+            .allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover())
+            .0;
+        let gestures = [("", "Tap"), ("", "Double"), ("", "Hold")];
+        let gest_idx = match self.selected_gesture {
+            StationGesture::Tap => 0,
+            StationGesture::DoubleTap => 1,
+            StationGesture::Hold => 2,
+            StationGesture::Other(_) => 0,
+        };
+        if let Some(next_idx) = widgets::segmented(
+            ui,
+            gest_rect,
+            "station-gesture",
+            &gestures,
+            gest_idx,
+        ) {
+            self.selected_gesture = match next_idx {
+                0 => StationGesture::Tap,
+                1 => StationGesture::DoubleTap,
+                _ => StationGesture::Hold,
+            };
         }
 
-        ui.add_space(4.0);
+        // Confirmed vs Draft binding summary box
+        let factory_table = StationButtonTable::factory_default();
+        let confirmed_action = confirmed
+            .as_ref()
+            .and_then(|t| t.get(key_num, self.selected_gesture))
+            .map(|r| r.action())
+            .unwrap_or_else(|| {
+                factory_table
+                    .get(key_num, self.selected_gesture)
+                    .map(|r| r.action())
+                    .unwrap_or(StationAction::None)
+            });
+        let effective_action = effective
+            .as_ref()
+            .and_then(|t| t.get(key_num, self.selected_gesture))
+            .map(|r| r.action())
+            .unwrap_or(confirmed_action);
+
         egui::Frame::new()
             .fill(theme::WELL)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(8))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(icon::WARNING)
-                            .font(theme::icons(12.5))
-                            .color(theme::AMBER),
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            self.selected_gesture.label(),
+                            confirmed_action.label()
+                        ))
+                        .font(theme::strong(11.5))
+                        .color(theme::TEXT),
                     );
-                    ui.label(
-                        egui::RichText::new("Hardware remapping unavailable")
-                            .font(theme::strong(12.0))
-                            .color(theme::AMBER),
-                    );
+                    if effective_action != confirmed_action {
+                        ui.label(
+                            egui::RichText::new(format!("→ {}", effective_action.short_label()))
+                                .font(theme::strong(11.5))
+                                .color(theme::AMBER),
+                        );
+                    }
                 });
-                ui.label(
-                    egui::RichText::new(&blocked_tip)
-                        .font(theme::body(11.0))
-                        .color(theme::TEXT_SOFT),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "No speculative HID writes are sent; factory bindings stay untouched.",
-                    )
-                    .font(theme::body(10.5))
-                    .color(theme::TEXT_MUTED),
-                );
+                let sub = if !self.station_connected() {
+                    "Connect the base station to read or edit onboard keys.".to_owned()
+                } else if !remap_status.is_supported() {
+                    remap_status.summary()
+                } else if self.state.station_buttons.is_none() {
+                    "Restart the background service to read or edit onboard keys.".to_owned()
+                } else if let Some(err) = read_error.as_deref() {
+                    format!("Read error: {err}")
+                } else if matches!(effective_action, StationAction::Unknown { .. }) {
+                    "Unrecognized firmware action — preserved unless you pick a new one.".to_owned()
+                } else if matches!(effective_action, StationAction::Keyboard(HidKeyboardKey(0x68..=0x73))) {
+                    "Tip: bind this key in Shortcuts to trigger any PC action.".to_owned()
+                } else if has_backup {
+                    "Original backup saved · other keys and gestures stay intact.".to_owned()
+                } else {
+                    "Original keys are backed up automatically before first write.".to_owned()
+                };
+                let sub_col = if read_error.is_some() || !remap_status.is_supported() {
+                    theme::AMBER
+                } else {
+                    theme::TEXT_MUTED
+                };
+                ui.label(egui::RichText::new(sub).font(theme::body(10.5)).color(sub_col));
+                if self.station_connected()
+                    && remap_status.is_supported()
+                    && confirmed.is_none()
+                    && self.state.station_buttons.is_some()
+                    && compact_chip(ui, "Retry read", self.buttons_in_flight == 0, false)
+                {
+                    self.refresh_station_buttons();
+                }
             });
 
+        // Bounded ScrollArea action picker (keeps 920×640 completely non-overlapping).
+        let footer_h = 74.0;
+        let list_h = (ui.available_height() - footer_h).max(56.0);
+        let mut chosen_action: Option<StationAction> = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("station-key-actions", key_num, self.selected_gesture))
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_enabled_ui(can_edit, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    widgets::section(ui, "Headset & station");
+                    if action_option_row(
+                        ui,
+                        StationAction::None.label().as_str(),
+                        effective_action == StationAction::None,
+                    ) {
+                        chosen_action = Some(StationAction::None);
+                    }
+                    for &dac in CURATED_MEDIADAC_ACTIONS {
+                        let act = StationAction::MediaDac(dac);
+                        if action_option_row(ui, dac.label(), effective_action == act) {
+                            chosen_action = Some(act);
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    widgets::section(ui, "Media keys");
+                    for &cons in ALL_CONSUMER_ACTIONS {
+                        let act = StationAction::Consumer(cons);
+                        if action_option_row(ui, cons.label(), effective_action == act) {
+                            chosen_action = Some(act);
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    widgets::section(ui, "Keyboard (F13–F24 & keys)");
+                    for &(code, _) in CURATED_KEYBOARD_KEYS {
+                        let key = HidKeyboardKey(code);
+                        let act = StationAction::Keyboard(key);
+                        if action_option_row(ui, &key.label(), effective_action == act) {
+                            chosen_action = Some(act);
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    widgets::section(ui, "Other");
+                    if action_option_row(
+                        ui,
+                        "Disabled",
+                        effective_action == StationAction::Disabled,
+                    ) {
+                        chosen_action = Some(StationAction::Disabled);
+                    }
+                });
+            });
+
+        if let Some(new_action) = chosen_action
+            && let Some(ref conf) = confirmed
+        {
+            let mut draft = self.button_draft.clone().unwrap_or_else(|| conf.clone());
+            if draft
+                .set(key_num, self.selected_gesture, new_action)
+                .is_ok()
+            {
+                if draft == *conf {
+                    self.button_draft = None;
+                } else {
+                    self.button_draft = Some(draft);
+                }
+                self.confirm_restore_buttons = false;
+            }
+        }
+
+        // Fixed 2-row action footer below the bounded ScrollArea: Apply/Cancel, then Restore controls.
+        let restore_factory = !has_backup;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let apply_enabled = can_edit && has_draft;
+            ui.add_enabled_ui(apply_enabled, |ui| {
+                if widgets::button(ui, Some(icon::CHECK), "Apply", Kind::Primary).clicked() {
+                    self.apply_button_draft();
+                }
+            });
+            let cancel_enabled = has_draft && self.buttons_in_flight == 0;
+            ui.add_enabled_ui(cancel_enabled, |ui| {
+                if widgets::button(ui, Some(icon::CLOSE), "Cancel", Kind::Quiet).clicked() {
+                    self.button_draft = None;
+                    self.confirm_restore_buttons = false;
+                }
+            });
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for label in ["Remap key", "Restore key", "Restore all 6"] {
-                let _ = compact_chip(ui, label, false, false);
+            if compact_chip_accessible(
+                ui,
+                "Restore key",
+                &format!("Restore Key {key_num}"),
+                can_edit,
+                false,
+            ) {
+                self.restore_station_key(key_num, restore_factory);
             }
-        })
-        .response
-        .on_hover_text(&blocked_tip);
-
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if widgets::button(ui, Some(icon::INFO), "Configure PC shortcuts", Kind::Primary)
-                .clicked()
-            {
-                self.actions_tab = ActionsTab::Shortcuts;
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.confirm_restore_buttons {
+                    if compact_chip_accessible(
+                        ui,
+                        "Confirm restore",
+                        "Confirm restore all 6 keys",
+                        can_edit,
+                        true,
+                    ) {
+                        self.restore_all_station_keys(restore_factory);
+                    }
+                    if compact_chip_accessible(ui, "Keep", "Cancel restore all", true, false) {
+                        self.confirm_restore_buttons = false;
+                    }
+                } else if compact_chip_accessible(
+                    ui,
+                    "Restore all 6",
+                    "Restore all 6 station keys",
+                    can_edit,
+                    false,
+                ) {
+                    self.confirm_restore_buttons = true;
+                }
+            });
         });
     }
 
@@ -1132,6 +1433,7 @@ impl StudioApp {
             }
         }
 
+        let confirmed_buttons = self.confirmed_button_table();
         ui.add_enabled_ui(smart_enabled, |ui| {
             let ind = &mut self.state.config.lighting.indicators;
             if compact_option_row(
@@ -1207,20 +1509,34 @@ impl StudioApp {
                         .color(theme::TEXT_MUTED),
                 );
                 let mic_key = ind.mic_mute_key.clamp(1, STATION_BUTTON_COUNT as u8);
+                let mic_assigned = confirmed_buttons
+                    .as_ref()
+                    .map(|t| t.button_face_label(mic_key))
+                    .unwrap_or_else(|| format!("Key {mic_key}"));
+                let mic_tip = format!(
+                    "Key {mic_key} ({mic_assigned}) — cycle physical key 1–6 for Mic mute indicator"
+                );
                 if key_cycle_button(
                     ui,
                     &format!("Mic: Key {mic_key}"),
                     "Mic mute indicator key",
-                    "Cycle physical key 1–6 used for Mic mute (position-based for remap safety)",
+                    &mic_tip,
                 ) {
                     ind.mic_mute_key = (mic_key % STATION_BUTTON_COUNT as u8) + 1;
                 }
                 let side_key = ind.sidetone_key.clamp(1, STATION_BUTTON_COUNT as u8);
+                let side_assigned = confirmed_buttons
+                    .as_ref()
+                    .map(|t| t.button_face_label(side_key))
+                    .unwrap_or_else(|| format!("Key {side_key}"));
+                let side_tip = format!(
+                    "Key {side_key} ({side_assigned}) — cycle physical key 1–6 for Sidetone indicator"
+                );
                 if key_cycle_button(
                     ui,
                     &format!("Sidetone: Key {side_key}"),
                     "Sidetone indicator key",
-                    "Cycle physical key 1–6 used for Sidetone (position-based for remap safety)",
+                    &side_tip,
                 ) {
                     ind.sidetone_key = (side_key % STATION_BUTTON_COUNT as u8) + 1;
                 }
@@ -1605,7 +1921,12 @@ fn effect_tile(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| {
-        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, label)
+        WidgetInfo::selected(
+            WidgetType::RadioButton,
+            ui.is_enabled(),
+            selected,
+            format!("Assign {label}"),
+        )
     });
     let sel = ui.ctx().animate_bool_responsive(resp.id, selected);
     let hover = ui
@@ -1683,6 +2004,56 @@ fn shortcut_bind_button(ui: &mut Ui, display: &str, accessible: &str, capturing:
         fg,
     );
     widgets::focus_ring(ui, &resp, rect, 8);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn action_option_row(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::RadioButton,
+            ui.is_enabled(),
+            selected,
+            format!("Assign {label}"),
+        )
+    });
+    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    let fill = if selected {
+        mix(theme::ACCENT_FILL, theme::ACCENT, hover * 0.4)
+    } else {
+        mix(theme::WELL, theme::HOVER, hover)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    let fg = if selected {
+        Color32::WHITE
+    } else if ui.is_enabled() {
+        theme::TEXT_SOFT
+    } else {
+        theme::TEXT_MUTED
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        if selected {
+            theme::strong(11.5)
+        } else {
+            theme::body(11.5)
+        },
+        fg,
+    );
+    if selected {
+        ui.painter().text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            icon::CHECK,
+            theme::icons(11.0),
+            Color32::WHITE,
+        );
+    }
+    widgets::focus_ring(ui, &resp, rect, 7);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }

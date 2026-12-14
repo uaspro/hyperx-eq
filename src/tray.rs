@@ -1,6 +1,11 @@
 //! Native Win32 system tray icon, USB hotplug & power-resume listener, local IPC server,
 //! and zero-CPU HID monitor (sole HID owner).
 
+use crate::buttons::{
+    ButtonProtocolError, StationButtonTable, hardware_remap_status, load_button_backup,
+    read_station_assignments, restore_all_station_keys, restore_station_key,
+    write_station_assignments,
+};
 use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
@@ -12,13 +17,13 @@ use crate::hid::{HidDevice, HidError, WaitEvent};
 use crate::indicators::{CueKind, IndicatorController, allows_cue};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
-    OnboardProfilesState, serve_pipe, wake_pipe_for_shutdown,
+    OnboardProfilesState, StationButtonsState, serve_pipe, wake_pipe_for_shutdown,
 };
 use crate::profiles::{PendingSlotWrite, ProfileSyncController};
 use crate::protocol::{
-    BatteryInfo, CHAT_MIX_CENTER, CHAT_MIX_MAX, CHAT_MIX_MIN, GenericAudioSettings,
-    MicrophoneSettings, Notification, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, format_chat_mix_raw,
-    playback_volume_raw_to_percent,
+    BatteryInfo, CHAT_MIX_CENTER, CHAT_MIX_MAX, CHAT_MIX_MIN, GENERAL_KEY_RECORD_LEN,
+    GenericAudioSettings, MicrophoneSettings, Notification, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode,
+    STATION_BUTTON_COUNT, format_chat_mix_raw, playback_volume_raw_to_percent,
 };
 use crate::shortcuts::{
     HotkeyManager, ShortcutAction, ShortcutsRuntimeState, Win32HotkeyBackend,
@@ -96,6 +101,7 @@ const IDM_SLOT_3: usize = 1012;
 const IDM_LOCK_PROFILE: usize = 1013;
 const IDM_SHOW_BATTERY: usize = 1014;
 const PROFILE_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
+const BUTTON_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayColor {
@@ -133,6 +139,8 @@ struct SharedState {
     pending_profile: Mutex<Option<PendingProfileOp>>,
     next_battery_cue_id: AtomicU64,
     pending_battery_cue: Mutex<Option<PendingBatteryCue>>,
+    next_button_id: AtomicU64,
+    pending_button: Mutex<Option<PendingButtonOp>>,
     /// Deferred per-slot curve edits (preserved across headset sleep until applied to that slot).
     deferred_slot_writes: Mutex<[Option<PendingSlotWrite>; ONBOARD_EQ_SLOT_COUNT]>,
     /// Explicit slot selection requested via `UpdateConfig` when `onboard_slot` changed.
@@ -181,6 +189,28 @@ struct PendingAudio {
 
 struct PendingBatteryCue {
     id: u64,
+    start_before: Instant,
+    reply: mpsc::Sender<IpcResponse>,
+}
+
+#[derive(Debug, Clone)]
+enum ButtonOp {
+    Write {
+        records: Vec<[u8; GENERAL_KEY_RECORD_LEN]>,
+    },
+    RestoreKey {
+        key: u8,
+        factory: bool,
+    },
+    RestoreAll {
+        factory: bool,
+    },
+    Refresh,
+}
+
+struct PendingButtonOp {
+    id: u64,
+    op: ButtonOp,
     start_before: Instant,
     reply: mpsc::Sender<IpcResponse>,
 }
@@ -268,6 +298,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         station_reads: 0,
         onboard_profiles: Some(OnboardProfilesState::unknown()),
         shortcuts: Some(ShortcutsRuntimeState::default()),
+        station_buttons: None,
     };
 
     let shared = Arc::new(SharedState {
@@ -281,6 +312,8 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         pending_profile: Mutex::new(None),
         next_battery_cue_id: AtomicU64::new(1),
         pending_battery_cue: Mutex::new(None),
+        next_button_id: AtomicU64::new(1),
+        pending_button: Mutex::new(None),
         deferred_slot_writes: Mutex::new([None, None, None]),
         explicit_select_slot: Mutex::new(None),
         resumed_at: Mutex::new(None),
@@ -432,6 +465,7 @@ fn handle_ipc_request(
                     station_reads: 0,
                     onboard_profiles: None,
                     shortcuts: None,
+                    station_buttons: None,
                 });
             st.startup_enabled = is_startup_enabled();
             IpcResponse::State(Box::new(st))
@@ -510,6 +544,16 @@ fn handle_ipc_request(
         IpcRequest::RestoreOnboardBackup => request_profile_op(shared, ProfileOp::RestoreBackup),
         IpcRequest::RefreshProfiles => request_profile_op(shared, ProfileOp::Refresh),
         IpcRequest::ShowBatteryCue => request_battery_cue(shared),
+        IpcRequest::WriteStationButtons { records } => {
+            request_button_op(shared, ButtonOp::Write { records })
+        }
+        IpcRequest::RestoreStationKey { key, factory } => {
+            request_button_op(shared, ButtonOp::RestoreKey { key, factory })
+        }
+        IpcRequest::RestoreAllStationKeys { factory } => {
+            request_button_op(shared, ButtonOp::RestoreAll { factory })
+        }
+        IpcRequest::RefreshStationButtons => request_button_op(shared, ButtonOp::Refresh),
         IpcRequest::SetPlaybackVolume { percent } => {
             request_audio_change(shared, AudioChange::PlaybackVolume { percent }, None)
         }
@@ -846,6 +890,119 @@ fn reject_pending_battery_cue(shared: &SharedState, message: &str) {
     }
 }
 
+fn reject_pending_button(shared: &SharedState, message: &str) {
+    if let Some(pending) = shared.pending_button.lock().unwrap().take() {
+        let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
+    }
+}
+
+fn station_is_connected(conn: ConnectionState) -> bool {
+    matches!(
+        conn,
+        ConnectionState::Active | ConnectionState::Bypassed | ConnectionState::HeadsetSleeping
+    )
+}
+
+fn request_button_op(shared: &SharedState, op: ButtonOp) -> IpcResponse {
+    if shared.paused_until.lock().unwrap().is_some() {
+        return IpcResponse::Error("The base station is restarting".to_owned());
+    }
+    match &op {
+        ButtonOp::Write { records } => {
+            if let Err(e) = StationButtonTable::from_raw_records(records.clone()).validate() {
+                return IpcResponse::Error(e.to_string());
+            }
+        }
+        ButtonOp::RestoreKey { key, .. } => {
+            if !(1..=STATION_BUTTON_COUNT as u8).contains(key) {
+                return IpcResponse::Error(format!(
+                    "Invalid station key number: {key} (expected 1..=6)"
+                ));
+            }
+        }
+        ButtonOp::RestoreAll { .. } | ButtonOp::Refresh => {}
+    }
+    {
+        let st = shared.daemon_state.lock().unwrap();
+        if !station_is_connected(st.connection) {
+            return IpcResponse::Error(
+                "Connect the base station to manage onboard station keys".to_owned(),
+            );
+        }
+        if !matches!(op, ButtonOp::Refresh) {
+            let status = hardware_remap_status(st.mcu_fw);
+            if !status.is_supported() {
+                return IpcResponse::Error(status.summary());
+            }
+        }
+    }
+
+    let id = shared.next_button_id.fetch_add(1, Ordering::Relaxed);
+    let (reply, result) = mpsc::channel();
+    let replaced = shared.pending_button.lock().unwrap().replace(PendingButtonOp {
+        id,
+        op,
+        start_before: Instant::now() + AUDIO_START_LIMIT,
+        reply,
+    });
+    if let Some(old) = replaced {
+        let _ = old.reply.send(IpcResponse::Error(
+            "Superseded by a newer station button request".to_owned(),
+        ));
+    }
+    shared.wake();
+    match result.recv_timeout(BUTTON_OP_REPLY_LIMIT) {
+        Ok(resp) => resp,
+        Err(_) => {
+            let mut slot = shared.pending_button.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+            }
+            IpcResponse::Error(
+                "The app could not confirm the station button change".to_owned(),
+            )
+        }
+    }
+}
+
+fn read_station_buttons_state(
+    dev: &mut HidDevice,
+    info: &crate::protocol::DeviceInfo,
+    backup_dir: &std::path::Path,
+) -> Result<StationButtonsState, ButtonProtocolError> {
+    let status = hardware_remap_status(Some(info.mcu_fw));
+    if !status.is_supported() {
+        return Ok(StationButtonsState {
+            supported: false,
+            records: Vec::new(),
+            backup: None,
+            error: Some(status.summary()),
+        });
+    }
+    let backup = load_button_backup(backup_dir, &info.serial)
+        .ok()
+        .flatten()
+        .map(|b| b.info());
+    match read_station_assignments(dev, Some(info.mcu_fw)) {
+        Ok(table) => Ok(StationButtonsState {
+            supported: true,
+            records: table.to_raw_records(),
+            backup,
+            error: None,
+        }),
+        Err(ButtonProtocolError::Disconnected) => Err(ButtonProtocolError::Disconnected),
+        Err(e) => {
+            log_warn!("Failed to read station button assignments: {e}");
+            Ok(StationButtonsState {
+                supported: true,
+                records: Vec::new(),
+                backup,
+                error: Some(e.to_string()),
+            })
+        }
+    }
+}
+
 fn request_battery_cue(shared: &SharedState) -> IpcResponse {
     if shared.paused_until.lock().unwrap().is_some() {
         return IpcResponse::Error("The base station is restarting".to_owned());
@@ -913,6 +1070,7 @@ fn invalidate_live_audio(shared: &SharedState, message: &str) {
     reject_pending_audio(shared, message);
     reject_pending_profile(shared, message);
     reject_pending_battery_cue(shared, message);
+    reject_pending_button(shared, message);
 }
 
 fn unix_now() -> u64 {
@@ -996,6 +1154,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let mut last_brightness: Option<u8> = None;
     let mut last_synced_config: Option<Config> = None;
     let mut last_device_info: Option<crate::protocol::DeviceInfo> = None;
+    let mut station_buttons_loaded = false;
     let mut failures: u32 = 0;
     let mut station_timeouts: u32 = 0;
 
@@ -1041,11 +1200,13 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             indicators.on_usb_disconnected();
             last_device_info = None;
             last_synced_config = None;
+            station_buttons_loaded = false;
             failures = 0;
             station_timeouts = 0;
             let mut st = shared.daemon_state.lock().unwrap();
             st.last_message = "Base station restart in progress".to_owned();
             st.onboard_profiles = Some(controller.state_snapshot(&cfg, false));
+            st.station_buttons = None;
             drop(st);
             shared.released.store(true, Ordering::Release);
             unsafe { WaitForSingleObject(wake_event, 1_000) };
@@ -1068,9 +1229,11 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             indicators.on_usb_disconnected();
             last_device_info = None;
             last_synced_config = None;
+            station_buttons_loaded = false;
             let mut st = shared.daemon_state.lock().unwrap();
             st.last_message = "Waiting for the base station".to_owned();
             st.onboard_profiles = Some(controller.state_snapshot(&cfg, false));
+            st.station_buttons = None;
             drop(st);
             unsafe { WaitForSingleObject(wake_event, settle_left.as_millis() as u32) };
             continue;
@@ -1089,11 +1252,17 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     indicators.on_usb_disconnected();
                     last_device_info = None;
                     last_synced_config = None;
+                    station_buttons_loaded = false;
                 }
                 Err(HidError::NotFound) => {
                     reject_pending_audio(&shared, "Headset base station not detected");
                     reject_pending_profile(&shared, "Headset base station not detected");
                     reject_pending_battery_cue(&shared, "Headset base station not detected");
+                    reject_pending_button(&shared, "Headset base station not detected");
+                    station_buttons_loaded = false;
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.station_buttons = None;
+                    }
                     indicators.on_usb_disconnected();
                     let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
@@ -1122,6 +1291,11 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     reject_pending_audio(&shared, &msg);
                     reject_pending_profile(&shared, &msg);
                     reject_pending_battery_cue(&shared, &msg);
+                    reject_pending_button(&shared, &msg);
+                    station_buttons_loaded = false;
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.station_buttons = None;
+                    }
                     indicators.on_usb_disconnected();
                     let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
@@ -1174,11 +1348,33 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     st.prompt_mode = None;
                     st.led_brightness = None;
                     st.last_sync_unix_seconds = None;
+                    st.station_buttons = None;
                     st.connection = ConnectionState::Reconnecting;
+                    station_buttons_loaded = false;
                 }
                 st.serial = Some(info.serial.clone());
                 st.mcu_fw = Some(info.mcu_fw);
                 st.headset_fw = Some(info.headset_fw);
+            }
+
+            // Read onboard station button assignments once per USB connection (read-only; never auto-writes).
+            if !station_buttons_loaded {
+                match read_station_buttons_state(dev, &info, &backup_dir) {
+                    Ok(btn_state) => {
+                        if let Ok(mut st) = shared.daemon_state.lock() {
+                            st.station_buttons = Some(btn_state);
+                        }
+                        station_buttons_loaded = true;
+                    }
+                    Err(ButtonProtocolError::Disconnected) => {
+                        invalidate_live_audio(&shared, "The base station disconnected");
+                        return Err(EngineError::Hid(HidError::Disconnected));
+                    }
+                    Err(e) => {
+                        log_warn!("Initial station button read failed: {e}");
+                        station_buttons_loaded = true;
+                    }
+                }
             }
 
             let mut handled_audio = false;
@@ -1400,6 +1596,104 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 }
             }
 
+            // Handle explicit station button IPC commands (Write, RestoreKey, RestoreAll, Refresh).
+            // These live on the USB base station MCU and work even while the headset is sleeping.
+            let pending_button = shared.pending_button.lock().unwrap().take();
+            if let Some(pending_button) = pending_button {
+                if Instant::now() >= pending_button.start_before
+                    || shared.resumed_at.lock().unwrap().is_some()
+                    || shared.paused_until.lock().unwrap().is_some()
+                {
+                    let _ = pending_button.reply.send(IpcResponse::Error(
+                        "The base station was not available for the button change".to_owned(),
+                    ));
+                } else {
+                    let op_res = match pending_button.op {
+                        ButtonOp::Write { records } => {
+                            let table = StationButtonTable::from_raw_records(records);
+                            write_station_assignments(
+                                dev,
+                                Some(info.mcu_fw),
+                                &backup_dir,
+                                &info.serial,
+                                &table,
+                            )
+                            .map(|(confirmed, backup)| (confirmed, Some(backup)))
+                        }
+                        ButtonOp::RestoreKey { key, factory } => restore_station_key(
+                            dev,
+                            Some(info.mcu_fw),
+                            &backup_dir,
+                            &info.serial,
+                            key,
+                            factory,
+                        )
+                        .map(|(confirmed, backup)| (confirmed, Some(backup))),
+                        ButtonOp::RestoreAll { factory } => restore_all_station_keys(
+                            dev,
+                            Some(info.mcu_fw),
+                            &backup_dir,
+                            &info.serial,
+                            factory,
+                        )
+                        .map(|(confirmed, backup)| (confirmed, Some(backup))),
+                        ButtonOp::Refresh => {
+                            let backup = load_button_backup(&backup_dir, &info.serial)
+                                .ok()
+                                .flatten()
+                                .map(|b| b.info());
+                            read_station_assignments(dev, Some(info.mcu_fw))
+                                .map(|table| (table, backup))
+                        }
+                    };
+                    match op_res {
+                        Ok((table, backup)) => {
+                            let snapshot = {
+                                let mut st = shared.daemon_state.lock().unwrap();
+                                st.station_buttons = Some(StationButtonsState {
+                                    supported: true,
+                                    records: table.to_raw_records(),
+                                    backup,
+                                    error: None,
+                                });
+                                st.last_sync_unix_seconds = Some(unix_now());
+                                st.clone()
+                            };
+                            station_buttons_loaded = true;
+                            let _ = pending_button
+                                .reply
+                                .send(IpcResponse::State(Box::new(snapshot)));
+                            if !force
+                                && explicit_select.is_none()
+                                && !controller.has_pending_writes()
+                                && last_synced_config.as_ref() == Some(&cfg)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Err(ButtonProtocolError::Disconnected) => {
+                            invalidate_live_audio(&shared, "The base station disconnected");
+                            let _ = pending_button.reply.send(IpcResponse::Error(
+                                "The base station disconnected".to_owned(),
+                            ));
+                            return Err(EngineError::Hid(HidError::Disconnected));
+                        }
+                        Err(e) => {
+                            log_warn!("Station button operation failed: {e}");
+                            if let Ok(mut st) = shared.daemon_state.lock()
+                                && let Some(btns) = &mut st.station_buttons
+                            {
+                                btns.error = Some(e.to_string());
+                            }
+                            let _ = pending_button
+                                .reply
+                                .send(IpcResponse::Error(e.to_string()));
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+
             // Handle on-demand Battery check cue request from the app or tray.
             let pending_bat = shared.pending_battery_cue.lock().unwrap().take();
             if let Some(pending_bat) = pending_bat {
@@ -1552,6 +1846,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_device_info = None;
                     last_battery = None;
                     last_synced_config = None;
+                    station_buttons_loaded = false;
                     continue;
                 }
                 next_wait
@@ -1565,12 +1860,17 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 last_device_info = None;
                 last_battery = None;
                 last_synced_config = None;
+                station_buttons_loaded = false;
+                if let Ok(mut st) = shared.daemon_state.lock() {
+                    st.station_buttons = None;
+                }
                 continue;
             }
             Err(e) => {
                 reject_pending_audio(&shared, &e.to_string());
                 reject_pending_profile(&shared, &e.to_string());
                 reject_pending_battery_cue(&shared, &e.to_string());
+                reject_pending_button(&shared, &e.to_string());
                 failures += 1;
                 let delay = retry_delay(failures);
                 // A query that gets no answer is not a lost device: reopening the handle and
@@ -1581,6 +1881,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     indicators.on_usb_disconnected();
                     last_device_info = None;
                     last_synced_config = None;
+                    station_buttons_loaded = false;
                 }
                 if failures <= 5 || failures.is_multiple_of(10) {
                     log_warn!(
@@ -2008,6 +2309,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     reject_pending_audio(&shared, "The background service is stopping");
     reject_pending_profile(&shared, "The background service is stopping");
     reject_pending_battery_cue(&shared, "The background service is stopping");
+    reject_pending_button(&shared, "The background service is stopping");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3142,6 +3444,7 @@ mod tests {
                 station_reads: 1,
                 onboard_profiles: Some(OnboardProfilesState::unknown()),
                 shortcuts: Some(ShortcutsRuntimeState::default()),
+                station_buttons: None,
             }),
             stop_flag: Arc::new(AtomicBool::new(false)),
             force_reapply: AtomicBool::new(false),
@@ -3151,6 +3454,8 @@ mod tests {
             pending_profile: Mutex::new(None),
             next_battery_cue_id: AtomicU64::new(1),
             pending_battery_cue: Mutex::new(None),
+            next_button_id: AtomicU64::new(1),
+            pending_button: Mutex::new(None),
             deferred_slot_writes: Mutex::new([None, None, None]),
             explicit_select_slot: Mutex::new(None),
             resumed_at: Mutex::new(None),
@@ -3580,5 +3885,64 @@ mod tests {
         assert!(next.shortcuts.enabled);
 
         unsafe { CloseHandle(live.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn station_button_ipc_validates_firmware_and_payload_allows_sleeping_headset_and_cancels_on_disconnect() {
+        // Disconnected station rejects without queuing.
+        let offline = make_shared(ConnectionState::Disconnected);
+        let resp = request_button_op(&offline, ButtonOp::Refresh);
+        assert!(matches!(resp, IpcResponse::Error(_)));
+        assert!(offline.pending_button.lock().unwrap().is_none());
+        unsafe { CloseHandle(offline.wake_event as HANDLE) };
+
+        // Unsupported MCU firmware rejects write/restore before queuing.
+        let old_fw = make_shared(ConnectionState::Active);
+        old_fw.daemon_state.lock().unwrap().mcu_fw = Some(24000);
+        let resp = request_button_op(
+            &old_fw,
+            ButtonOp::Write {
+                records: crate::buttons::FACTORY_STATION_RECORDS.to_vec(),
+            },
+        );
+        assert!(matches!(resp, IpcResponse::Error(ref m) if m.contains("24000")));
+        assert!(old_fw.pending_button.lock().unwrap().is_none());
+        unsafe { CloseHandle(old_fw.wake_event as HANDLE) };
+
+        // Invalid payload & key bounds fail before queuing.
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        let bad_empty = request_button_op(&sleeping, ButtonOp::Write { records: Vec::new() });
+        assert!(matches!(bad_empty, IpcResponse::Error(_)));
+        let bad_key = request_button_op(
+            &sleeping,
+            ButtonOp::RestoreKey {
+                key: 7,
+                factory: false,
+            },
+        );
+        assert!(matches!(bad_key, IpcResponse::Error(_)));
+        assert!(sleeping.pending_button.lock().unwrap().is_none());
+
+        // Station keys live on the USB base station, so HeadsetSleeping accepts a valid request
+        // and cancels it cleanly on disconnect without replaying later.
+        let worker_shared = Arc::clone(&sleeping);
+        let handle = thread::spawn(move || {
+            handle_ipc_request(
+                &worker_shared,
+                0,
+                IpcRequest::RestoreStationKey {
+                    key: 4,
+                    factory: true,
+                },
+            )
+        });
+        while sleeping.pending_button.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        invalidate_live_audio(&sleeping, "The base station disconnected");
+        let resp = handle.join().unwrap();
+        assert!(matches!(resp, IpcResponse::Error(ref m) if m.contains("disconnected")));
+        assert!(sleeping.pending_button.lock().unwrap().is_none());
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
     }
 }

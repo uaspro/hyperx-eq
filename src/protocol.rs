@@ -37,6 +37,19 @@ pub const CMD_DEVICE_INFO: u8 = 0x10;
 pub const RESP_DEVICE_INFO: u8 = 0x11;
 pub const SUB_DEVICE_INFO_GET: u8 = 0x01;
 
+pub const CMD_GENERAL_KEY: u8 = 0x20;
+pub const RESP_GENERAL_KEY: u8 = 0x21;
+pub const SUB_GENERAL_KEY_SETUP: u8 = 0x01;
+pub const SUB_GENERAL_KEY_DATA: u8 = 0x02;
+pub const SUB_GENERAL_KEY_GET_PAGES: u8 = 0x03;
+pub const SUB_GENERAL_KEY_GET_DATA: u8 = 0x04;
+
+/// General-key table parameters verified on Cloud Alpha 2 Wireless (`03F0:08BE`, `FF13:FF00`).
+pub const GENERAL_KEY_DEFS_PER_PAGE: usize = 15;
+pub const GENERAL_KEY_PROFILE_DEFAULT: u8 = 0;
+pub const GENERAL_KEY_LAYER_BASE: u8 = 1;
+pub const GENERAL_KEY_RECORD_LEN: usize = 4;
+
 pub const CMD_LED_BRIGHTNESS: u8 = 0x40;
 pub const RESP_LED_BRIGHTNESS: u8 = 0x41;
 pub const SUB_LED_BRIGHTNESS_SET: u8 = 0x01;
@@ -111,6 +124,9 @@ pub enum ProtocolError {
     InvalidBandGain { band: usize, byte0: u8, byte1: u8 },
     InvalidChatMixRaw(u8),
     InvalidChatMixStep(i8),
+    InvalidGeneralKeyCount(usize),
+    GeneralKeyPageMismatch { expected: u8, actual: u8 },
+    GeneralKeyStatusError { sub_id: u8, status: u8 },
 }
 
 impl fmt::Display for ProtocolError {
@@ -154,6 +170,18 @@ impl fmt::Display for ProtocolError {
             Self::InvalidChatMixStep(s) => write!(
                 f,
                 "Invalid game/chat balance step: {s} (expected {CHAT_MIX_STEP_MIN}..={CHAT_MIX_STEP_MAX})"
+            ),
+            Self::InvalidGeneralKeyCount(n) => write!(
+                f,
+                "Invalid general-key definition count: {n} (expected 1..=255)"
+            ),
+            Self::GeneralKeyPageMismatch { expected, actual } => write!(
+                f,
+                "General-key page mismatch: requested page {expected}, got page {actual}"
+            ),
+            Self::GeneralKeyStatusError { sub_id, status } => write!(
+                f,
+                "General-key command 0x20/0x{sub_id:02X} returned non-zero status 0x{status:02X}"
             ),
         }
     }
@@ -394,6 +422,167 @@ pub enum Notification {
     PlaybackEqChanged { eq_index: u8 },
     MicrophoneChanged,
     Other { sub_id: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneralKeyPagesInfo {
+    pub reported_pages: u8,
+    pub total_assignments: u8,
+}
+
+impl GeneralKeyPagesInfo {
+    /// Cloud Alpha 2 Wireless MCU can report `reported_pages = 0` alongside
+    /// `total_assignments = 18 (0x12)` for its 2-page 6-key × 3-gesture table.
+    pub fn effective_pages(self) -> u8 {
+        let from_count = self
+            .total_assignments
+            .div_ceil(GENERAL_KEY_DEFS_PER_PAGE as u8);
+        self.reported_pages.max(from_count)
+    }
+}
+
+pub fn build_get_general_key_pages(profile: u8, layer: u8) -> [u8; REPORT_LEN] {
+    let mut buf = [0u8; REPORT_LEN];
+    buf[0] = CMD_GENERAL_KEY;
+    buf[1] = SUB_GENERAL_KEY_GET_PAGES;
+    buf[2] = profile;
+    buf[3] = layer;
+    buf
+}
+
+pub fn parse_general_key_pages(raw: &[u8]) -> Result<GeneralKeyPagesInfo, ProtocolError> {
+    if raw.len() < 4 {
+        return Err(ProtocolError::ShortReport {
+            expected: 4,
+            actual: raw.len(),
+        });
+    }
+    if raw[0] != RESP_GENERAL_KEY || raw[1] != SUB_GENERAL_KEY_GET_PAGES {
+        return Err(ProtocolError::UnexpectedHeader {
+            expected: (RESP_GENERAL_KEY, SUB_GENERAL_KEY_GET_PAGES),
+            actual: (raw[0], raw[1]),
+        });
+    }
+    Ok(GeneralKeyPagesInfo {
+        reported_pages: raw[2],
+        total_assignments: raw[3],
+    })
+}
+
+pub fn build_get_general_key_page(profile: u8, page: u8) -> [u8; REPORT_LEN] {
+    let mut buf = [0u8; REPORT_LEN];
+    buf[0] = CMD_GENERAL_KEY;
+    buf[1] = SUB_GENERAL_KEY_GET_DATA;
+    buf[2] = profile;
+    buf[3] = page;
+    buf
+}
+
+pub fn parse_general_key_page(
+    raw: &[u8],
+    expected_page: u8,
+    record_count: usize,
+) -> Result<Vec<[u8; GENERAL_KEY_RECORD_LEN]>, ProtocolError> {
+    let count = record_count.min(GENERAL_KEY_DEFS_PER_PAGE);
+    let needed = 4 + count * GENERAL_KEY_RECORD_LEN;
+    if raw.len() < needed {
+        return Err(ProtocolError::ShortReport {
+            expected: needed,
+            actual: raw.len(),
+        });
+    }
+    if raw[0] != RESP_GENERAL_KEY || raw[1] != SUB_GENERAL_KEY_GET_DATA {
+        return Err(ProtocolError::UnexpectedHeader {
+            expected: (RESP_GENERAL_KEY, SUB_GENERAL_KEY_GET_DATA),
+            actual: (raw[0], raw[1]),
+        });
+    }
+    if raw[2] != expected_page {
+        return Err(ProtocolError::GeneralKeyPageMismatch {
+            expected: expected_page,
+            actual: raw[2],
+        });
+    }
+    if raw[3] != 0 {
+        return Err(ProtocolError::GeneralKeyStatusError {
+            sub_id: SUB_GENERAL_KEY_GET_DATA,
+            status: raw[3],
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 4 + i * GENERAL_KEY_RECORD_LEN;
+        out.push([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+    }
+    Ok(out)
+}
+
+pub fn build_set_general_key_setup(
+    profile: u16,
+    layer: u8,
+    total_records: usize,
+) -> Result<[u8; REPORT_LEN], ProtocolError> {
+    if total_records == 0 || total_records > u8::MAX as usize {
+        return Err(ProtocolError::InvalidGeneralKeyCount(total_records));
+    }
+    let total_pages = total_records.div_ceil(GENERAL_KEY_DEFS_PER_PAGE) as u8;
+    let [prof_lo, prof_hi] = profile.to_le_bytes();
+    let mut buf = [0u8; REPORT_LEN];
+    buf[0] = CMD_GENERAL_KEY;
+    buf[1] = SUB_GENERAL_KEY_SETUP;
+    buf[2] = prof_lo;
+    buf[3] = prof_hi;
+    buf[4] = total_pages;
+    buf[5] = layer;
+    buf[6] = total_records as u8;
+    Ok(buf)
+}
+
+pub fn build_set_general_key_page(
+    page: u8,
+    records: &[[u8; GENERAL_KEY_RECORD_LEN]],
+) -> [u8; REPORT_LEN] {
+    let mut buf = [0u8; REPORT_LEN];
+    buf[0] = CMD_GENERAL_KEY;
+    buf[1] = SUB_GENERAL_KEY_DATA;
+    buf[2] = page;
+    buf[3] = 0x00;
+    for (i, rec) in records.iter().take(GENERAL_KEY_DEFS_PER_PAGE).enumerate() {
+        let off = 4 + i * GENERAL_KEY_RECORD_LEN;
+        buf[off..off + GENERAL_KEY_RECORD_LEN].copy_from_slice(rec);
+    }
+    buf
+}
+
+pub fn parse_set_general_key_page_ack(
+    raw: &[u8],
+    expected_page: u8,
+) -> Result<(), ProtocolError> {
+    if raw.len() < 4 {
+        return Err(ProtocolError::ShortReport {
+            expected: 4,
+            actual: raw.len(),
+        });
+    }
+    if raw[0] != RESP_GENERAL_KEY || raw[1] != SUB_GENERAL_KEY_DATA {
+        return Err(ProtocolError::UnexpectedHeader {
+            expected: (RESP_GENERAL_KEY, SUB_GENERAL_KEY_DATA),
+            actual: (raw[0], raw[1]),
+        });
+    }
+    if raw[2] != expected_page {
+        return Err(ProtocolError::GeneralKeyPageMismatch {
+            expected: expected_page,
+            actual: raw[2],
+        });
+    }
+    if raw[3] != 0 {
+        return Err(ProtocolError::GeneralKeyStatusError {
+            sub_id: SUB_GENERAL_KEY_DATA,
+            status: raw[3],
+        });
+    }
+    Ok(())
 }
 
 pub fn build_get_device_info() -> [u8; REPORT_LEN] {
@@ -1312,6 +1501,70 @@ mod tests {
                 Err(ProtocolError::InvalidChatMixStep(invalid_step))
             );
         }
+    }
+
+    #[test]
+    fn parse_real_captured_general_key_pages_and_build_write_sequence() {
+        // Sanitized hardware captures from Cloud Alpha 2 Wireless (VID_03F0&PID_08BE, FF13:FF00),
+        // observed 2026-12-14 on factory default station bindings (18 records across 2 pages).
+        let pages_reply = hex_to_bytes(
+            "21 03 00 12 00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        );
+        let page0_reply = hex_to_bytes(
+            "21 04 00 00 05 01 20 00 05 01 00 01 05 01 00 03 \
+             05 02 30 00 05 02 00 01 05 02 3f 03 05 03 40 00 \
+             05 03 00 01 05 03 43 03 05 04 13 00 05 04 00 01 \
+             05 04 00 03 05 05 50 00 05 05 00 01 05 05 00 03",
+        );
+        let page1_reply = hex_to_bytes(
+            "21 04 01 00 03 06 cd 00 03 06 b5 01 03 06 b6 03 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        );
+
+        let info = parse_general_key_pages(&pages_reply).unwrap();
+        assert_eq!(info.reported_pages, 0);
+        assert_eq!(info.total_assignments, 18);
+        assert_eq!(info.effective_pages(), 2);
+
+        let p0 = parse_general_key_page(&page0_reply, 0, 15).unwrap();
+        let p1 = parse_general_key_page(&page1_reply, 1, 3).unwrap();
+        assert_eq!(p0.len(), 15);
+        assert_eq!(p1.len(), 3);
+        assert_eq!(p0[0], [0x05, 0x01, 0x20, 0x00]); // K1 Tap: Mic gain page
+        assert_eq!(p0[5], [0x05, 0x02, 0x3F, 0x03]); // K2 Hold: Center Game/Chat
+        assert_eq!(p0[8], [0x05, 0x03, 0x43, 0x03]); // K3 Hold: Toggle sidetone
+        assert_eq!(p0[9], [0x05, 0x04, 0x13, 0x00]); // K4 Tap: Playback mute
+        assert_eq!(p1[0], [0x03, 0x06, 0xCD, 0x00]); // K6 Tap: Play/Pause
+        assert_eq!(p1[1], [0x03, 0x06, 0xB5, 0x01]); // K6 Double: Next Track
+        assert_eq!(p1[2], [0x03, 0x06, 0xB6, 0x03]); // K6 Hold: Prev Track
+
+        // Build setup + page 0 + page 1 write reports and verify header/payload bytes.
+        let setup = build_set_general_key_setup(0, GENERAL_KEY_LAYER_BASE, 18).unwrap();
+        assert_eq!(&setup[0..7], &[0x20, 0x01, 0x00, 0x00, 0x02, 0x01, 0x12]);
+        let write0 = build_set_general_key_page(0, &p0);
+        assert_eq!(&write0[0..4], &[0x20, 0x02, 0x00, 0x00]);
+        assert_eq!(&write0[4..64], &page0_reply[4..64]);
+        let write1 = build_set_general_key_page(1, &p1);
+        assert_eq!(&write1[0..4], &[0x20, 0x02, 0x01, 0x00]);
+        assert_eq!(&write1[4..16], &page1_reply[4..16]);
+
+        // Captured 21 02 page acknowledgement validation.
+        let ack0 = [0x21, 0x02, 0x00, 0x00];
+        assert!(parse_set_general_key_page_ack(&ack0, 0).is_ok());
+        assert!(matches!(
+            parse_set_general_key_page_ack(&ack0, 1),
+            Err(ProtocolError::GeneralKeyPageMismatch { expected: 1, actual: 0 })
+        ));
+        let err_ack = [0x21, 0x02, 0x00, 0x05];
+        assert!(matches!(
+            parse_set_general_key_page_ack(&err_ack, 0),
+            Err(ProtocolError::GeneralKeyStatusError { sub_id: 0x02, status: 0x05 })
+        ));
     }
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
