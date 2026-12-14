@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, headset gain, presets, station lights, and headset status">
+  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, EQ slots, headset and microphone, station lights, key actions, and Stealth alerts">
 </p>
 
 ## Why switch?
@@ -31,30 +31,44 @@ Your EQ is saved to the headset's own DSP chip, and sound goes straight through 
 </td>
 <td width="50%" valign="top">
 
-### 💡 Lights fully off, if you want
-One switch turns the whole base station dark: the volume ring and all six buttons (or run `--lights off`). You can also pick a color and effect for each light. Turning the volume briefly shows the level on the volume ring, and you can keep that even with all lights off. Your choice is applied again every time the station reconnects.
+### 🎚️ Easy to use
+Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-in preset. Keep three sounds in the headset's EQ slots and switch between them with the wheel on the base station. The Gain slider next to the curve sets the headset's own hardware volume.
 
 </td>
 </tr>
 <tr>
+<td valign="top">
+
+### 💡 Your station, your way
+Pick a color and effect for the volume ring and each of the six keys. **Stealth** keeps the station dark until something needs you: a muted mic, low battery, or a volume or game/chat change. **Off** keeps it fully dark. Press ▶ next to any alert to try it on the station.
+
+</td>
+<td valign="top">
+
+### ⌨️ Keys that do what you want
+Give each station key its own tap, double-tap, and hold action: mic, game/chat mix, sound, media, or a keyboard key. Pick it from a grid of icons. It's saved in the base station, so it works even when the app is closed.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🎙️ Everything at a glance
+Battery, volume, and game/chat balance, plus microphone mute, gain, and sidetone, all on one page. Optional PC shortcuts switch EQ slots, the mix, or your mic from anywhere.
+
+</td>
 <td valign="top">
 
 ### 🪶 Featherweight
 One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window frees all its GPU memory. Nothing else to install: no services, no drivers, no .NET runtime.
 
 </td>
-<td valign="top">
-
-### 🛡️ Built to be reliable
-Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
-
-</td>
 </tr>
 <tr>
 <td valign="top">
 
-### 🎚️ Easy to use
-Drag a point on the curve, scroll to fine-tune, undo and redo, pick a built-in preset, or turn the EQ off with one click to compare. The Gain slider next to the curve sets the headset's own hardware volume.
+### 🛡️ Built to be reliable
+Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
 
 </td>
 <td valign="top">
@@ -81,7 +95,7 @@ HyperX EQ programs the headset once over USB, then gets out of the way. Your PC 
 
 The installer is not code-signed, so Windows SmartScreen may warn about an unknown publisher: choose **More info**, then **Run anyway**. To update, run a newer installer; to remove the app, use **Settings > Apps**. Your settings are kept either way.
 
-Prefer no installer? `hyperx-eq.exe` from the same page is the portable version. Put it in a permanent folder before you turn on **Start with Windows** in the **Headset** tab.
+Prefer no installer? `hyperx-eq.exe` from the same page is the portable version. Put it in a permanent folder before you turn on **Start with Windows** in **Settings**.
 
 <details>
 <summary><b>Build and install from source</b></summary>
@@ -100,7 +114,7 @@ This compiles the app, adds **HyperX EQ** to the Start Menu, enables Windows sta
 
 ## Requirements
 
-- HyperX **Cloud Alpha 2 Wireless** with base station firmware `24870` or newer (the app shows yours under **Headset**)
+- HyperX **Cloud Alpha 2 Wireless** with base station firmware `24870` or newer (the app shows yours under **Settings**)
 - Windows 10 or 11 (x64)
 
 <details>
@@ -116,11 +130,15 @@ $app = "$env:LOCALAPPDATA\hyperx-eq\hyperx-eq.exe"
 & $app --apply                              # Apply the EQ once (skips the write if already applied)
 & $app --force-apply                        # Rewrite the EQ even if it already matches
 & $app --enable / --disable                 # Turn the EQ on, or bypass it (flat 0 dB)
-& $app --lights on | off                    # Turn all base station lights on or fully off
+& $app --slot 1 | 2 | 3                     # Switch the active EQ slot
+& $app --restore-backup                     # Put back the EQ slots the headset had before this app
+& $app --lights on | stealth | off          # Station lights on, dark until an alert, or fully off
+& $app --restart-station                    # Restart an unresponsive base station (run as admin)
 & $app --prompt-mode tone | voice           # Headset notifications: beeps or spoken messages
 & $app --import-ngenuity "<Preset Name>"    # Import a 10-band preset from NGENUITY
 & $app --install-startup                    # Start with Windows
 & $app --uninstall-startup                  # Don't start with Windows
+& $app --version                            # Show the app version
 ```
 
 </details>
@@ -136,8 +154,9 @@ onboard_slot = 1
 gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]   # 32 Hz to 16 kHz, ±8 dB
 
 [lighting]
-all_lights_enabled = false   # turns off every light on the base station
-volume_display = true        # with lights off, still show the volume on the ring for 2 s
+all_lights_enabled = true    # false turns off every light on the base station
+stealth_mode = false         # true keeps the station dark until an alert lights it
+volume_display = true        # while dark, still show volume changes on the ring for 2 s
 ```
 
 The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were.
@@ -161,7 +180,7 @@ The app talks to the headset over HyperX's USB HID protocol (`VID_03F0&PID_08BE`
 
 This is an unofficial, independent project. It is not affiliated with, endorsed by, or supported by HyperX or HP Inc. **HyperX**, **Cloud Alpha**, and **NGENUITY** are trademarks of HP Inc.
 
-The app writes equalizer and lighting settings to your headset's onboard memory over USB. It is provided "as is", without warranty of any kind. Use it at your own risk.
+The app writes equalizer, lighting, and key settings to the onboard memory of your headset and base station over USB. It is provided "as is", without warranty of any kind. Use it at your own risk.
 
 ## License
 
