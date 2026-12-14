@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Physical separation notice between the 6 base station keys and the headset mic control.
 pub const CENTER_MIC_CONTROL_NOTE: &str =
-    "The headset mic mute/monitoring control is separate from the 6 base station keys (K1–K6).";
+    "Each key has a Tap, Double and Hold action. The mic control on the headset is separate.";
 
 /// Wire function types observed on Cloud Alpha 2 Wireless (`0x20` / `0x21`).
 pub const FUNC_TYPE_KEYBOARD: u8 = 0x02;
@@ -82,8 +82,8 @@ pub enum ActionHostDependency {
 impl ActionHostDependency {
     pub fn badge(self) -> &'static str {
         match self {
-            Self::OnboardHardware => "Onboard · works with app closed",
-            Self::RequiresAppTray => "Requires HyperX EQ tray",
+            Self::OnboardHardware => "Saved in the base station. Works without the app.",
+            Self::RequiresAppTray => "Works anywhere while HyperX EQ runs in the tray.",
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::ipc::{
 };
 use crate::protocol::{MicrophoneSettings, PromptSoundMode};
 use crate::shortcuts::ShortcutsRuntimeState;
-use eframe::egui::accesskit::Role;
+use eframe::egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -221,6 +221,27 @@ fn to_rect(bounds: Option<egui::accesskit::Rect>) -> Rect {
 }
 
 const DEFAULT_SIZE: [f32; 2] = [1080.0, 720.0];
+
+/// Switch labels of every opt-in station cue on the Lights > Indicators tab.
+const INDICATOR_CUES: [&str; 9] = [
+    "Volume changes",
+    "Mic is muted",
+    "Sidetone is on",
+    "Game/Chat mix changes",
+    "EQ slot changes",
+    "You check the battery",
+    "Battery is low",
+    "Headset disconnects",
+    "Charging finishes",
+];
+
+fn in_indicator_list(name: &str) -> bool {
+    INDICATOR_CUES.contains(&name)
+        || name.starts_with("Preview ")
+        || name.starts_with("Mic mute indicator on")
+        || name.starts_with("Sidetone indicator on")
+        || name == "Keep them lit"
+}
 const MIN_SIZE: [f32; 2] = [920.0, 640.0];
 
 #[test]
@@ -370,7 +391,7 @@ fn edits_made_while_the_service_is_down_are_sent_when_it_returns() {
 #[test]
 fn lights_are_edited_by_selecting_them_on_the_station() {
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    rig.click("Lights");
+    rig.click("Station");
     rig.frames(10);
     rig.click("Sidetone button");
     rig.click("Violet");
@@ -381,24 +402,21 @@ fn lights_are_edited_by_selecting_them_on_the_station() {
         crate::config::FACTORY_BUTTON_COLORS[0]
     );
 
-    rig.harness
-        .get_by_role_and_label(Role::CheckBox, "Station lights")
-        .click();
+    rig.click("Off");
     rig.frames(3);
     assert!(!rig.config().lighting.all_lights_enabled);
     assert!(!rig.config().lighting.volume_display);
+    // Status cues stay available while the station is dark.
+    rig.click("Alerts");
     rig.harness
-        .get_by_role_and_label(Role::CheckBox, "Show volume changes")
+        .get_by_role_and_label(Role::CheckBox, "Volume changes")
         .click();
     rig.frames(3);
     assert!(rig.applied().pop().unwrap().lighting.volume_display);
+    rig.click("Light");
     rig.click("Turn lights on");
     assert!(rig.config().lighting.all_lights_enabled);
-    assert!(
-        rig.harness
-            .query_by_label("Show volume changes")
-            .is_none()
-    );
+    assert!(rig.harness.query_by_label("Turn lights on").is_none());
 }
 
 #[test]
@@ -484,7 +502,7 @@ fn a_stuck_base_station_can_be_restarted_from_the_window() {
 #[test]
 fn the_headset_page_shows_the_app_version() {
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    rig.click("Headset");
+    rig.click("Settings");
     rig.frames(20);
     let label = format!("App version: {}", env!("CARGO_PKG_VERSION"));
     assert!(rig.harness.query_by_label(&label).is_some());
@@ -498,7 +516,7 @@ fn all_controls_fit_the_smallest_window() {
     edited.connection = ConnectionState::HeadsetSleeping;
     let mut rig = Rig::new(MIN_SIZE, edited.clone());
     rig.frames(60);
-    let pages = ["Equalizer", "Lights", "Microphone", "Headset"];
+    let pages = ["Equalizer", "Headset", "Station", "Settings"];
     let tab_centers = pages.map(|page| {
         to_rect(rig.harness.get_by_role_and_label(Role::Button, page).raw_bounds())
             .center()
@@ -531,6 +549,8 @@ fn all_controls_fit_the_smallest_window() {
                         || name.starts_with("Clear ")
                         || name.starts_with("Enable ")
                         || name.starts_with("Assign ")
+                        // The indicator list scrolls below its footer.
+                        || (page == "Station" && in_indicator_list(&name))
                     {
                         continue;
                     }
@@ -561,40 +581,40 @@ fn all_controls_fit_the_smallest_window() {
             rig.click("Done");
             rig.frames(5);
         }
-        if page == "Lights" {
-            rig.click("Indicators");
+        if page == "Station" {
+            rig.click("Mic gain button");
             rig.frames(5);
-            check_layout(&rig, "Lights (indicators)");
-            rig.click("Preview");
+            check_layout(&rig, "Station (key light)");
+            rig.click("Action");
             rig.frames(5);
-            rig.click("Center (128)");
+            check_layout(&rig, "Station (key action)");
+            rig.click("Keys");
+            rig.frames(5);
+            check_layout(&rig, "Station (keyboard keys)");
+            rig.click("Restore all 6 station keys");
             rig.frames(3);
-            check_layout(&rig, "Lights (preview active)");
-            rig.click("Clear preview");
+            check_layout(&rig, "Station (confirm restore all)");
+            rig.click("Cancel restore all");
             rig.frames(3);
-            rig.click("Actions");
+            rig.click("Alerts");
             rig.frames(5);
-            check_layout(&rig, "Lights (actions key)");
-            rig.click("Shortcuts");
+            check_layout(&rig, "Station (alerts)");
+            rig.click("Preview Game/Chat mix changes");
+            rig.frames(3);
+            check_layout(&rig, "Station (preview active)");
+            rig.click("Light");
             rig.frames(5);
-            check_layout(&rig, "Lights (actions shortcuts)");
-            rig.click("Lighting");
-            rig.frames(5);
-            rig.click("Effects");
-            rig.frames(5);
-        }
-        if page == "Microphone" {
-            rig.reply(daemon_state(), Origin::Poll);
-            rig.frames(30);
-            check_layout(&rig, "Microphone (live)");
-            rig.reply(edited.clone(), Origin::Poll);
         }
         if page == "Headset" {
+            rig.reply(daemon_state(), Origin::Poll);
+            rig.frames(30);
+            check_layout(&rig, "Headset (live)");
             rig.click("Customize");
             rig.frames(5);
             check_layout(&rig, "Headset (customize open)");
             rig.click("Done");
             rig.frames(5);
+            rig.reply(edited.clone(), Origin::Poll);
         }
     }
 }
@@ -831,7 +851,7 @@ fn freshness_shows_unknown_before_sync_cached_age_when_stale_and_recovers_live()
     );
     assert_eq!(
         rig.harness.query_all_by_label("Restart base station").count(),
-        2
+        1
     );
 
     // Clicking disabled controls while stale sends nothing.
@@ -894,10 +914,8 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
     assert_eq!(sent, [AudioChange::ChatMix { level: 125 }]);
     assert_eq!(harness.state().mix.value, 0.2);
 
-    harness.get_by_label("Microphone").click();
-    harness.step();
     harness
-        .get_by_role_and_label(Role::Button, "Unmute microphone")
+        .get_by_role_and_label(Role::CheckBox, "Mute microphone")
         .click();
     harness.step();
     assert!(cmds.try_iter().any(|cmd| matches!(
@@ -913,7 +931,7 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
 fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
     let mut state = daemon_state();
     let mut rig = Rig::new(MIN_SIZE, state.clone());
-    rig.click("Microphone");
+    rig.click("Headset");
     rig.frames(15);
     rig.harness
         .get_by_role_and_label(Role::Slider, "Microphone gain")
@@ -952,7 +970,7 @@ fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
     rig.reply(sleeping, Origin::Poll);
     assert!(
         rig.harness
-            .get_by_role_and_label(Role::Button, "Mute microphone")
+            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
             .is_disabled()
     );
     state.microphone.as_mut().unwrap().session = 102;
@@ -967,14 +985,19 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
 
     let mut state = daemon_state();
     let mut rig = Rig::new(DEFAULT_SIZE, state.clone());
-    rig.click("Microphone");
+    rig.click("Headset");
     rig.frames(15);
     assert!(rig.harness.query_by_label("Mic muted").is_some());
     assert_eq!(
         tray_microphone_action(state.live_microphone()).0,
         "Unmute microphone (muted)"
     );
-    rig.click("Unmute microphone");
+    let mute = rig
+        .harness
+        .get_by_role_and_label(Role::CheckBox, "Mute microphone");
+    assert_eq!(mute.toggled(), Some(Toggled::True));
+    mute.click();
+    rig.frames(3);
     assert_eq!(
         rig.microphone_sent(),
         [(MicrophoneChange::Mute(false), 101)]
@@ -993,14 +1016,14 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
     rig.frames(1);
     assert!(
         rig.harness
-            .get_by_role_and_label(Role::Button, "Mute microphone")
+            .get_by_role_and_label(Role::CheckBox, "Mute microphone")
             .is_disabled()
     );
 
     // A read after a physical button action updates both surfaces without another write.
     state.microphone.as_mut().unwrap().muted = false;
     rig.reply(state.clone(), Origin::Poll);
-    assert!(rig.harness.query_by_label("Mic unmuted").is_some());
+    assert!(rig.harness.query_by_label("Mic on").is_some());
     assert_eq!(
         tray_microphone_action(state.live_microphone()).0,
         "Mute microphone (live)"
@@ -1008,11 +1031,12 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
     assert!(rig.microphone_sent().is_empty());
 
     for enabled in [false, true] {
-        rig.click(if enabled {
-            "Turn on sidetone"
-        } else {
-            "Turn off sidetone"
-        });
+        let switch = rig
+            .harness
+            .get_by_role_and_label(Role::CheckBox, "Sidetone");
+        assert_eq!(switch.toggled(), Some(if enabled { Toggled::False } else { Toggled::True }));
+        switch.click();
+        rig.frames(3);
         assert_eq!(
             rig.microphone_sent(),
             [(MicrophoneChange::Monitoring(enabled), 101)]
@@ -1033,69 +1057,18 @@ fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_
 }
 
 #[test]
-fn microphone_presets_save_confirmed_settings_and_apply_by_fixed_name_while_muted() {
-    let mut state = daemon_state();
-    let mut rig = Rig::new(MIN_SIZE, state.clone());
-    rig.click("Microphone");
-    rig.frames(15);
-    for (name, gain, monitoring, sidetone) in [
-        ("Gaming", 12, true, 6),
-        ("Meeting", 9, false, 4),
-        ("Late night", 3, true, 1),
-    ] {
-        let apply_label = format!("Apply {name}");
-        assert!(rig.harness.get_by_label(&apply_label).is_disabled());
-        let settings = MicrophoneSettings {
-            gain,
-            monitoring,
-            sidetone,
-        };
-        state.microphone.as_mut().unwrap().settings = settings;
-        rig.reply(state.clone(), Origin::Poll);
-        rig.click(&format!("Save {name}"));
-        rig.frames(6);
-        state.config = rig.applied().pop().unwrap();
-        assert!(rig.harness.get_by_label(&apply_label).is_disabled());
-        assert!(rig.harness.get_by_label(&format!("Update {name}")).is_disabled());
-        assert!(rig.harness.query_by_label("Matches headset").is_some());
-        let presets = &state.config.microphone_presets;
-        let saved = match name {
-            "Gaming" => presets.gaming,
-            "Meeting" => presets.meeting,
-            _ => presets.late_night,
-        };
-        assert_eq!(saved, Some(settings));
-        assert_eq!(state.config.gains_db, daemon_state().config.gains_db);
-        assert!(rig.microphone_sent().is_empty());
-
-        state.microphone.as_mut().unwrap().settings.gain = 1;
-        rig.reply(state.clone(), Origin::Apply);
-        assert!(!rig.harness.get_by_label(&format!("Update {name}")).is_disabled());
-        rig.click(&apply_label);
-        assert_eq!(
-            rig.microphone_sent(),
-            [(MicrophoneChange::Preset(settings), 101)]
-        );
-        state.microphone.as_mut().unwrap().settings = settings;
-        rig.reply(state.clone(), Origin::Audio(AudioField::Microphone));
-        assert!(rig.harness.query_by_label("Mic muted").is_some());
-    }
-}
-
-#[test]
 fn a_daemon_without_microphone_state_leaves_controls_disabled() {
     let mut json = serde_json::to_value(daemon_state()).unwrap();
     json.as_object_mut().unwrap().remove("microphone");
     let legacy: DaemonState = serde_json::from_value(json).unwrap();
     let mut rig = Rig::new(MIN_SIZE, legacy);
-    rig.click("Microphone");
+    rig.click("Headset");
     rig.frames(15);
     for label in [
         "Mute microphone",
         "Microphone gain",
-        "Turn on sidetone",
+        "Sidetone",
         "Sidetone level",
-        "Save Gaming",
     ] {
         let disabled = rig
             .harness
@@ -1131,10 +1104,12 @@ fn onboard_profile_slots_select_distinct_from_write_customize_and_restore_backup
     slot2_state.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
     rig.reply(slot2_state, Origin::Profile);
 
-    // Toggle Lock active profile and pick a custom indicator color in Slot settings.
-    rig.harness
-        .get_by_role_and_label(Role::CheckBox, "Lock active profile")
-        .click();
+    // Stop following the station wheel (locks the slot) and pick a light color in Slot settings.
+    let follow = rig
+        .harness
+        .get_by_role_and_label(Role::CheckBox, "Follow station wheel");
+    assert_eq!(follow.toggled(), Some(Toggled::True), "follows the wheel by default");
+    follow.click();
     rig.frames(3);
     assert!(rig.applied().pop().unwrap().lock_active_profile);
 
@@ -1265,41 +1240,24 @@ fn older_daemon_without_onboard_profiles_shows_unknown_and_disables_backup_resto
 #[test]
 fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_lighting() {
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    rig.click("Lights");
+    rig.click("Station");
     rig.frames(10);
     rig.applied();
 
-    // Open Indicators tab and opt into Stealth + independent cues.
-    rig.click("Indicators");
-    rig.frames(5);
-
-    // Battery check action starts disabled until battery_check cue is opted into.
-    assert!(rig.harness.get_by_label("Show battery on station").is_disabled());
-
-    // Turn on Stealth mode -> steady keys checkbox becomes disabled (zero light leakage in Stealth).
-    rig.harness
-        .get_by_role_and_label(Role::CheckBox, "Stealth mode")
-        .click();
+    // Stealth sits next to On and Off on the station itself, then pick alerts.
+    rig.click("Stealth");
     rig.frames(3);
+    rig.click("Alerts");
+    rig.frames(5);
     assert!(rig.config().lighting.stealth_mode);
     assert!(!rig.config().lighting.all_lights_enabled);
     assert!(
         rig.harness
-            .get_by_role_and_label(Role::CheckBox, "Steady mute & sidetone keys")
+            .get_by_role_and_label(Role::CheckBox, "Keep them lit")
             .is_disabled()
     );
 
-    for cue in [
-        "Volume ring",
-        "Mic mute",
-        "Sidetone",
-        "Game/Chat mix",
-        "Profile switch",
-        "Battery check",
-        "Low battery (<15%)",
-        "RF disconnect",
-        "Charging complete",
-    ] {
+    for cue in INDICATOR_CUES {
         rig.harness
             .get_by_role_and_label(Role::CheckBox, cue)
             .click();
@@ -1316,47 +1274,25 @@ fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_ligh
     assert!(lights.indicators.rf_disconnect);
     assert!(lights.indicators.charging_complete);
 
-    // Cycle remap-safe indicator key positions (`Key 4 -> Key 5`, `Key 3 -> Key 4`).
-    rig.click("Mic mute indicator key");
-    rig.click("Sidetone indicator key");
+    // Pick remap-safe indicator key positions by physical key number.
+    rig.click("Mic mute indicator on Key 5");
+    rig.click("Sidetone indicator on Key 4");
     assert_eq!(rig.config().lighting.indicators.mic_mute_key, 5);
     assert_eq!(rig.config().lighting.indicators.sidetone_key, 4);
-
-    // Live battery check button is now enabled and sends `ShowBatteryCue`.
-    assert!(!rig.harness.get_by_label("Show battery on station").is_disabled());
-    rig.applied();
-    rig.click("Show battery on station");
-    assert!(
-        rig.cmds
-            .try_iter()
-            .any(|c| matches!(c, WorkerCommand::ShowBatteryCue))
-    );
 
     // Interactive local Preview must NEVER mutate saved lighting config or issue ApplyConfig IPC!
     let saved_before_preview = rig.config().clone();
     rig.applied();
-    rig.click("Preview");
-    rig.frames(5);
-    for button in [
-        "Vol 0%",
-        "Vol 50%",
-        "Vol 100%",
-        "Game -5",
-        "Center (128)",
-        "Chat +5",
-        "Slot 1",
-        "Slot 2",
-        "Slot 3",
-        "Mic mute",
-        "Playback mute",
-        "Sidetone",
-        "Battery 64%",
-        "Low battery",
-        "RF disconnect",
-        "Charge full",
-    ] {
-        rig.click(button);
+    for cue in INDICATOR_CUES {
+        let button = format!("Preview {cue}");
+        rig.click(&button);
         assert!(rig.harness.state().preview_cue.is_some());
+        assert!(
+            rig.cmds
+                .try_iter()
+                .any(|c| matches!(c, WorkerCommand::PreviewCue(_))),
+            "previewing `{button}` also plays it on the base station"
+        );
         assert_eq!(
             *rig.config(),
             saved_before_preview,
@@ -1367,7 +1303,11 @@ fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_ligh
             "previewing `{button}` must never send ApplyConfig to hardware"
         );
     }
-    rig.click("Clear preview");
+    // Pressing the playing preview again stops it; otherwise it ends after 2 seconds.
+    rig.click("Preview Charging finishes");
+    assert!(rig.harness.state().preview_cue.is_none());
+    rig.click("Preview Battery is low");
+    rig.frames(75);
     assert!(rig.harness.state().preview_cue.is_none());
     assert_eq!(*rig.config(), saved_before_preview);
 }
@@ -1384,20 +1324,24 @@ fn reduced_motion_preserves_smart_indicators_and_local_preview() {
     for _ in 0..10 {
         harness.step();
     }
-    harness.get_by_label("Lights").click();
+    harness.get_by_label("Station").click();
     harness.step();
-    harness.get_by_label("Preview").click();
+    harness.get_by_label("Alerts").click();
     harness.step();
     let _: Vec<_> = cmds.try_iter().collect();
 
-    harness.get_by_label("Low battery").click();
+    harness.get_by_label("Preview Battery is low").click();
     harness.step();
     let preview = harness.state().preview_cue.as_ref().unwrap();
     assert!(
         !preview.is_animated(&harness.state().state.config.lighting, true),
         "reduced motion must freeze animated pulse preview frames"
     );
-    assert!(cmds.try_iter().next().is_none());
+    // The preview also plays on the station, and nothing is saved.
+    assert!(
+        cmds.try_iter()
+            .all(|c| matches!(c, WorkerCommand::PreviewCue(_) | WorkerCommand::PollState))
+    );
 }
 
 #[test]
@@ -1405,15 +1349,16 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
     use crate::shortcuts::{ShortcutAction, ShortcutKey};
 
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    rig.click("Lights");
+    rig.click("Station");
     rig.frames(10);
+    rig.click("Mic gain button");
+    rig.click("Action");
+    rig.frames(5);
     rig.applied();
 
-    // Switch Lights page to Actions mode: live onboard K1..K6 editor starts synced (Apply/Cancel disabled).
-    rig.click("Actions");
-    rig.frames(5);
-    assert!(rig.harness.get_by_label("Apply").is_disabled());
-    assert!(rig.harness.get_by_label("Cancel").is_disabled());
+    // The live onboard K1..K6 editor starts synced: Apply and Cancel only appear with changes.
+    assert!(rig.harness.query_by_label("Apply").is_none());
+    assert!(rig.harness.query_by_label("Cancel").is_none());
     assert!(!rig.harness.get_by_label("Restore Key 1").is_disabled());
     assert!(
         !rig.harness
@@ -1424,6 +1369,7 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
     // Select K4 (bottom-left; factory Tap = Playback mute), stage draft Mic mute, confirm zero IPC yet.
     rig.click("Mute button");
     assert_eq!(rig.harness.state().zone, Zone::Button(3));
+    rig.click("Mic");
     rig.click("Assign Mic mute");
     assert!(rig.harness.state().has_button_draft_changes());
     assert!(!rig.harness.get_by_label("Apply").is_disabled());
@@ -1438,13 +1384,14 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
     // Cancel discards uncommitted draft cleanly without sending IPC.
     rig.click("Cancel");
     assert!(!rig.harness.state().has_button_draft_changes());
-    assert!(rig.harness.get_by_label("Apply").is_disabled());
+    assert!(rig.harness.query_by_label("Apply").is_none());
 
     // Edit K1 Hold gesture to Key F13 (leaving K1 Tap/Double and K2..K6 completely untouched) and Apply.
     rig.click("Mic gain button");
     assert_eq!(rig.harness.state().zone, Zone::Button(0));
     rig.click("Hold");
     assert_eq!(rig.harness.state().selected_gesture, StationGesture::Hold);
+    rig.click("Keys");
     rig.click("Assign Key F13");
     assert!(rig.harness.state().has_button_draft_changes());
     let _: Vec<_> = rig.cmds.try_iter().collect();
@@ -1516,8 +1463,8 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
     )));
     rig.reply(daemon_state(), Origin::Buttons);
 
-    // Open PC Global shortcuts tab. Starts disabled by default.
-    rig.click("Shortcuts");
+    // PC global shortcuts live in Settings. They start disabled.
+    rig.click("Settings");
     rig.frames(5);
     assert!(!rig.config().shortcuts.enabled);
     assert!(rig.harness.get_by_label("Clear all shortcuts").is_disabled());
@@ -1613,13 +1560,9 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
         None
     );
 
-    // Per-action toggle disables the shortcut while keeping its binding.
-    rig.harness
-        .get_by_role_and_label(Role::CheckBox, "Enable Mute microphone")
-        .click();
-    rig.frames(3);
+    // The remaining binding is untouched by clearing the other one.
     assert!(
-        !rig.config()
+        rig.config()
             .shortcuts
             .binding_for(ShortcutAction::MuteMicrophone)
             .unwrap()
@@ -1650,20 +1593,21 @@ fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_re
     for _ in 0..10 {
         harness.step();
     }
-    harness.get_by_label("Lights").click();
+    harness.get_by_label("Station").click();
     harness.step();
-    harness.get_by_label("Actions").click();
+    harness.get_by_label("Action").click();
+    harness.step();
+    harness.get_by_label("Mic gain button").click();
     harness.step();
 
     // Hardware remap remains strictly disabled on unsupported firmware / older daemon and sends zero commands.
-    assert!(harness.get_by_label("Apply").is_disabled());
-    assert!(harness.get_by_label("Cancel").is_disabled());
+    assert!(harness.query_by_label("Apply").is_none());
     assert!(harness.get_by_label("Restore Key 1").is_disabled());
     assert!(harness.get_by_label("Restore all 6 station keys").is_disabled());
     assert!(harness.get_by_label("Assign Mic mute").is_disabled());
 
     // Shortcuts tab surfaces older-daemon notice without claiming shortcuts are active.
-    harness.get_by_label("Shortcuts").click();
+    harness.get_by_label("Settings").click();
     harness.step();
     assert!(
         harness

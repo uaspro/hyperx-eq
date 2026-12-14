@@ -7,12 +7,14 @@
 //! Pages edit `state.config` directly. `update` compares the config before and after drawing, so
 //! undo recording and syncing to the headset happen in one place for every control.
 
+mod actions;
 mod equalizer;
 mod headset;
 mod history;
-mod lighting;
 mod microphone;
 mod motion;
+mod settings;
+mod station;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -30,7 +32,8 @@ use crate::protocol::{
 use crate::shortcuts::ShortcutAction;
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
-use lighting::{ActionsTab, LightsTab, LocalPreview, StationMode, Zone};
+use actions::ActionGroup;
+use station::{LocalPreview, StationTab, Zone};
 use motion::{CurveMotion, Spring};
 use theme::icon;
 use widgets::Kind;
@@ -59,17 +62,12 @@ const PAGE_TRANSITION: f64 = 0.24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Equalizer,
-    Lights,
-    Microphone,
     Headset,
+    Station,
+    Settings,
 }
 
-const PAGES: [Page; 4] = [
-    Page::Equalizer,
-    Page::Lights,
-    Page::Microphone,
-    Page::Headset,
-];
+const PAGES: [Page; 4] = [Page::Equalizer, Page::Headset, Page::Station, Page::Settings];
 
 enum WorkerCommand {
     PollState,
@@ -90,7 +88,7 @@ enum WorkerCommand {
     },
     SetStartup(bool),
     ImportNgenuity(String),
-    ShowBatteryCue,
+    PreviewCue(crate::indicators::CueEvent),
     WriteStationButtons(Vec<[u8; GENERAL_KEY_RECORD_LEN]>),
     RestoreStationKey {
         key: u8,
@@ -260,9 +258,10 @@ struct StudioApp {
     confirm_restore_buttons: bool,
     last_button_notice: Option<&'static str>,
     zone: Zone,
-    station_mode: StationMode,
-    lights_tab: LightsTab,
-    actions_tab: ActionsTab,
+    station_tab: StationTab,
+    action_group: ActionGroup,
+    /// Key and gesture `action_group` was last picked for.
+    action_group_for: Option<(u8, StationGesture)>,
     capturing_shortcut: Option<ShortcutAction>,
     preview_cue: Option<LocalPreview>,
 
@@ -401,9 +400,9 @@ impl StudioApp {
             confirm_restore_buttons: false,
             last_button_notice: None,
             zone: Zone::Knob,
-            station_mode: StationMode::Lighting,
-            lights_tab: LightsTab::Effects,
-            actions_tab: ActionsTab::StationKey,
+            station_tab: StationTab::Light,
+            action_group: ActionGroup::Mic,
+            action_group_for: None,
             capturing_shortcut: None,
             preview_cue: None,
             toast: None,
@@ -1119,14 +1118,17 @@ impl StudioApp {
             .preview_cue
             .as_ref()
             .is_some_and(|p| p.is_animated(lights, self.reduced_motion));
-        let effects_visible = self.page == Page::Lights
-            && self.station_mode == StationMode::Lighting
-            && !self.reduced_motion
-            && (preview_moving
-                || (Self::lighting_is_moving(lights)
-                    && self.lights_tab == LightsTab::Effects
-                    && (lights.ring_mode != RingLightMode::Solid || self.zone == Zone::Knob)))
-            && ctx.input(|i| i.focused);
+        // A preview ends by itself after 2 seconds, so keep drawing until it does.
+        let preview_running = self.page == Page::Station && self.preview_cue.is_some();
+        let effects_visible = self.page == Page::Station
+            && (preview_running
+                || (!self.reduced_motion
+                    && (preview_moving
+                        || (Self::lighting_is_moving(lights)
+                            && self.station_tab == StationTab::Light
+                            && (lights.ring_mode != RingLightMode::Solid
+                                || self.zone == Zone::Knob)))
+                    && ctx.input(|i| i.focused)));
         if moving {
             ctx.request_repaint();
         } else if effects_visible {
@@ -1245,7 +1247,7 @@ impl StudioApp {
                 };
                 target.map(|t| t.restore(&mut self.state.config)).is_some()
             }
-            Page::Lights => {
+            Page::Station => {
                 let current = self.state.config.lighting.clone();
                 let target = match step {
                     HistoryStep::Undo => self.light_history.undo(current),
@@ -1253,7 +1255,7 @@ impl StudioApp {
                 };
                 target.map(|t| self.state.config.lighting = t).is_some()
             }
-            Page::Headset | Page::Microphone => false,
+            Page::Headset | Page::Settings => false,
         };
         if changed {
             if self.toast.as_ref().is_some_and(|t| t.undo) {
@@ -1273,8 +1275,11 @@ impl StudioApp {
             };
             self.page = page;
             self.page_at = self.now;
-            if page != Page::Lights {
+            if page != Page::Station {
                 self.preview_cue = None;
+                self.confirm_restore_buttons = false;
+            }
+            if page != Page::Settings {
                 self.capturing_shortcut = None;
             }
             // Undo in a toast applies to the page it appeared on.
@@ -1333,9 +1338,9 @@ impl eframe::App for StudioApp {
                 let rect = ui.max_rect().translate(shift);
                 match self.page {
                     Page::Equalizer => self.draw_equalizer(ui, rect),
-                    Page::Lights => self.draw_lighting(ui, rect),
-                    Page::Microphone => self.draw_microphone(ui, rect),
                     Page::Headset => self.draw_headset(ui, rect),
+                    Page::Station => self.draw_station_page(ui, rect),
+                    Page::Settings => self.draw_settings(ui, rect),
                 }
             });
         self.draw_toast(ctx);
@@ -1374,12 +1379,29 @@ impl StudioApp {
             theme::TEXT_MUTED,
         );
 
-        let tabs = Rect::from_center_size(full.center(), Vec2::new(442.0, 42.0));
+        // Center the tabs on the window, but never under the device name or the telemetry.
+        let device_right = x + ui
+            .painter()
+            .layout_no_wrap("Cloud Alpha 2 Wireless".to_owned(), theme::strong(14.5), theme::TEXT)
+            .size()
+            .x
+            .max(
+                15.0 + ui
+                    .painter()
+                    .layout_no_wrap(status.to_owned(), theme::body(12.5), theme::TEXT)
+                    .size()
+                    .x,
+            );
+        let lo = device_right + 20.0;
+        let hi = full.right() - 190.0;
+        let width = (hi - lo).clamp(380.0, 500.0);
+        let cx = full.center().x.clamp(lo + width * 0.5, (hi - width * 0.5).max(lo + width * 0.5));
+        let tabs = Rect::from_center_size(Pos2::new(cx, full.center().y), Vec2::new(width, 42.0));
         let items = [
             (icon::EQUALIZER, "Equalizer"),
-            (icon::LIGHT, "Lights"),
-            (icon::MIC, "Microphone"),
             (icon::HEADSET, "Headset"),
+            (icon::LIGHT, "Station"),
+            (icon::SETTINGS, "Settings"),
         ];
         if let Some(i) = widgets::segmented(ui, tabs, "pages", &items, self.page as usize) {
             self.go_to(PAGES[i]);
@@ -1403,8 +1425,8 @@ impl StudioApp {
             ConnectionState::Bypassed => (theme::GREEN, "Connected, EQ off"),
             ConnectionState::HeadsetSleeping => (theme::AMBER, "Headset is asleep"),
             ConnectionState::Reconnecting => (theme::AMBER, "Reconnecting"),
-            ConnectionState::NotResponding => (theme::ACCENT, "Base station not responding"),
-            ConnectionState::Disconnected => (theme::TEXT_MUTED, "Base station not found"),
+            ConnectionState::NotResponding => (theme::ACCENT, "Station not responding"),
+            ConnectionState::Disconnected => (theme::TEXT_MUTED, "Station not found"),
             ConnectionState::Error => (theme::AMBER, "Reconnecting"),
         }
     }
@@ -1624,8 +1646,8 @@ impl StudioApp {
         } else {
             egui::emath::easing::cubic_out((age.min(left) / 0.22).clamp(0.0, 1.0) as f32)
         };
-        // Sit over empty space: the lights page has its brightness slider at the bottom edge.
-        let lift = if self.page == Page::Lights {
+        // Sit over empty space: the station pages have controls along the bottom edge.
+        let lift = if self.page == Page::Station {
             88.0
         } else {
             28.0
@@ -1789,7 +1811,7 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             WorkerCommand::ImportNgenuity(preset_name) => {
                 (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
             }
-            WorkerCommand::ShowBatteryCue => (IpcRequest::ShowBatteryCue, Origin::Indicator),
+            WorkerCommand::PreviewCue(cue) => (IpcRequest::PreviewCue { cue }, Origin::Indicator),
             WorkerCommand::WriteStationButtons(records) => {
                 (IpcRequest::WriteStationButtons { records }, Origin::Buttons)
             }

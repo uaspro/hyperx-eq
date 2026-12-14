@@ -240,6 +240,8 @@ pub enum IpcRequest {
     RefreshProfiles,
     /// Briefly display the current confirmed headset battery charge on the base station ring.
     ShowBatteryCue,
+    /// Play one status cue on the base station for 2 seconds, even if it is switched off.
+    PreviewCue { cue: crate::indicators::CueEvent },
     /// Write the full station button assignment table (`0x20 0x01`/`0x20 0x02`) with backup + readback.
     WriteStationButtons {
         records: Vec<[u8; GENERAL_KEY_RECORD_LEN]>,

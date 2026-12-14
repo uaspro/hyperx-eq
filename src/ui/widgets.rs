@@ -90,6 +90,17 @@ pub enum Kind {
 }
 
 pub fn button(ui: &mut Ui, glyph: Option<&str>, label: &str, kind: Kind) -> Response {
+    named_button(ui, glyph, label, label, kind)
+}
+
+/// Like [`button`], with a fuller name for assistive technology than the visible text.
+pub fn named_button(
+    ui: &mut Ui,
+    glyph: Option<&str>,
+    label: &str,
+    aria: &str,
+    kind: Kind,
+) -> Response {
     let (fill, hover_fill, fg) = match kind {
         Kind::Primary => (theme::ACCENT_FILL, theme::ACCENT, Color32::WHITE),
         Kind::Quiet => (theme::RAISED, theme::HOVER, theme::TEXT),
@@ -104,7 +115,7 @@ pub fn button(ui: &mut Ui, glyph: Option<&str>, label: &str, kind: Kind) -> Resp
     let glyph_w = glyph.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     let size = Vec2::new(text.size().x + glyph_w + 26.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), aria));
 
     let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
     let press = ui
@@ -134,6 +145,36 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> Resp
     })
     .inner
     .on_hover_text(label)
+}
+
+/// 28 px icon button for rows; `active` fills it with the accent color.
+pub fn small_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool, active: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+        let (fill, fg) = if active {
+            (mix(theme::ACCENT_FILL, theme::ACCENT, hover), Color32::WHITE)
+        } else {
+            (
+                mix(theme::RAISED, theme::HOVER, hover),
+                mix(theme::TEXT_SOFT, theme::TEXT, hover),
+            )
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            theme::icons(12.0),
+            fg,
+        );
+        focus_ring(ui, &resp, rect, 8);
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked()
+    })
+    .inner
 }
 
 pub fn paint_icon_button(ui: &Ui, rect: Rect, resp: &Response, glyph: &str, label: &str) {
@@ -212,6 +253,17 @@ pub fn segmented(
         CornerRadius::same(9),
         theme::HOVER,
     );
+    // Drop the icons rather than crowd the labels when the control is narrow.
+    let widest = items
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), theme::strong(13.0), theme::TEXT)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let show_icons = w >= widest + 22.0 + 8.0;
     let mut picked = None;
     for (i, (glyph, label)) in items.iter().enumerate() {
         let r = Rect::from_min_size(
@@ -233,16 +285,21 @@ pub fn segmented(
         let text = ui
             .painter()
             .layout_no_wrap((*label).to_owned(), theme::strong(13.0), fg);
-        let left = r.center().x - (text.size().x + 22.0) * 0.5;
-        ui.painter().text(
-            Pos2::new(left + 7.0, r.center().y),
-            Align2::CENTER_CENTER,
-            *glyph,
-            theme::icons(14.0),
-            mix(fg, theme::ACCENT, near),
-        );
         let y = r.center().y - text.size().y * 0.5;
-        ui.painter().galley(Pos2::new(left + 22.0, y), text, fg);
+        if show_icons && !glyph.is_empty() {
+            let left = r.center().x - (text.size().x + 22.0) * 0.5;
+            ui.painter().text(
+                Pos2::new(left + 7.0, r.center().y),
+                Align2::CENTER_CENTER,
+                *glyph,
+                theme::icons(14.0),
+                mix(fg, theme::ACCENT, near),
+            );
+            ui.painter().galley(Pos2::new(left + 22.0, y), text, fg);
+        } else {
+            ui.painter()
+                .galley(Pos2::new(r.center().x - text.size().x * 0.5, y), text, fg);
+        }
         focus_ring(ui, &resp, r, 9);
         if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -398,47 +455,6 @@ pub fn gauge(painter: &egui::Painter, center: Pos2, radius: f32, t: f32, color: 
     }
 }
 
-/// Large tappable option with icon, title and explanation.
-pub fn option_tile(
-    ui: &mut Ui,
-    size: Vec2,
-    glyph: &str,
-    title: &str,
-    detail: &str,
-    selected: bool,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| {
-        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, title)
-    });
-    let sel = ui.ctx().animate_bool_responsive(resp.id, selected);
-    let hover = ui
-        .ctx()
-        .animate_bool_responsive(resp.id.with("hover"), resp.hovered());
-    tile_background(ui, rect, sel, hover);
-    let p = ui.painter();
-    p.text(
-        Pos2::new(rect.left() + 26.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        glyph,
-        theme::icons(18.0),
-        mix(theme::TEXT_MUTED, theme::ACCENT, sel),
-    );
-    let w = rect.width() - 58.0;
-    let t = elided(ui, title, theme::strong(13.5), theme::TEXT, w);
-    let d = elided(ui, detail, theme::body(12.0), theme::TEXT_MUTED, w);
-    let top = rect.center().y - (t.size().y + d.size().y) * 0.5;
-    let x = rect.left() + 48.0;
-    let dy = t.size().y;
-    ui.painter().galley(Pos2::new(x, top), t, theme::TEXT);
-    ui.painter()
-        .galley(Pos2::new(x, top + dy), d, theme::TEXT_MUTED);
-    focus_ring(ui, &resp, rect, 12);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-        && !selected
-}
-
 pub fn tile_background(ui: &Ui, rect: Rect, selected: f32, hover: f32) {
     let base = mix(theme::WELL, theme::RAISED, hover);
     ui.painter().rect_filled(
@@ -482,4 +498,252 @@ pub fn battery(painter: &egui::Painter, rect: Rect, percent: f32, color: Color32
 
 pub fn status_icon(error: bool) -> &'static str {
     if error { icon::WARNING } else { icon::CHECK }
+}
+
+/// Meaning of a status pill; every page uses the same colors for the same meaning.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Warn,
+    Bad,
+    Neutral,
+}
+
+impl Tone {
+    pub fn colors(self) -> (Color32, Color32) {
+        match self {
+            Tone::Good => (theme::GREEN, Color32::from_rgb(20, 42, 33)),
+            Tone::Warn => (theme::AMBER, Color32::from_rgb(46, 36, 22)),
+            Tone::Bad => (theme::ACCENT, Color32::from_rgb(54, 22, 32)),
+            Tone::Neutral => (theme::TEXT_SOFT, theme::RAISED),
+        }
+    }
+}
+
+/// Small rounded status label.
+pub fn pill(ui: &mut Ui, text: &str, tone: Tone) -> Response {
+    let (fg, bg) = tone.colors();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::strong(11.5), fg);
+    let size = Vec2::new(galley.size().x + 16.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    resp
+}
+
+/// Compact secondary button used inside cards and rows. `aria` names it for assistive technology.
+pub fn chip(ui: &mut Ui, text: &str, aria: &str, enabled: bool, active: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let fg = if active { Color32::WHITE } else { theme::TEXT };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), theme::strong(12.0), fg);
+        let size = Vec2::new(galley.size().x + 20.0, 28.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), aria));
+        let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+        let fill = if active {
+            mix(theme::ACCENT_FILL, theme::ACCENT, hover)
+        } else {
+            mix(theme::RAISED, theme::HOVER, hover)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        focus_ring(ui, &resp, rect, 8);
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    })
+    .inner
+}
+
+/// A rounded inset that groups one live control inside a card.
+pub fn well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::WELL)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Rounded square with a tinted glyph, the visual anchor of a row.
+pub fn icon_badge(painter: &egui::Painter, center: Pos2, glyph: &str, tint: Color32) {
+    let r = Rect::from_center_size(center, Vec2::splat(28.0));
+    painter.rect_filled(r, CornerRadius::same(8), theme::alpha(tint, 0.16));
+    painter.text(center, Align2::CENTER_CENTER, glyph, theme::icons(14.0), tint);
+}
+
+/// Icon, label and a switch on the right; `tip` explains the row on hover.
+/// `extra` draws small controls just left of the switch. Returns true when flipped.
+pub fn icon_switch_row(
+    ui: &mut Ui,
+    glyph: &str,
+    tint: Color32,
+    label: &str,
+    tip: &str,
+    on: bool,
+    extra: impl FnOnce(&mut Ui),
+) -> bool {
+    ui.allocate_ui(Vec2::new(ui.available_width(), 36.0), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let flipped = toggle(ui, on, label);
+            extra(ui);
+            let enabled = ui.is_enabled();
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+            let tint = if enabled { tint } else { theme::TEXT_MUTED };
+            icon_badge(ui.painter(), Pos2::new(rect.left() + 14.0, rect.center().y), glyph, tint);
+            let galley = elided(
+                ui,
+                label,
+                theme::strong(13.0),
+                if enabled { theme::TEXT } else { theme::TEXT_MUTED },
+                w - 40.0,
+            );
+            ui.painter().galley(
+                Pos2::new(rect.left() + 38.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                theme::TEXT,
+            );
+            resp.on_hover_text(tip);
+            flipped
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Small corner mark on an action tile: what the action does to its icon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    Up,
+    Down,
+    Knob,
+    Toggle,
+    Text(&'static str),
+}
+
+/// Draw `mark` as a small round badge centered at `at`, next to an action icon.
+pub fn paint_mark(painter: &egui::Painter, at: Pos2, mark: Mark) {
+    let (glyph, font) = match mark {
+        Mark::None => return,
+        Mark::Up => (icon::ADD, theme::icons(8.0)),
+        Mark::Down => (icon::MINUS, theme::icons(8.0)),
+        Mark::Knob => (icon::ROTATE, theme::icons(8.0)),
+        Mark::Toggle => (icon::POWER, theme::icons(8.0)),
+        Mark::Text(t) => (t, theme::strong(9.5)),
+    };
+    painter.circle_filled(at, 7.5, theme::HOVER);
+    painter.text(at, Align2::CENTER_CENTER, glyph, font, theme::TEXT);
+}
+
+/// Square, tappable picture of one choice: icon with an optional mark, short name underneath.
+#[allow(clippy::too_many_arguments)]
+pub fn tile(
+    ui: &mut Ui,
+    size: Vec2,
+    glyph: &str,
+    mark: Mark,
+    label: &str,
+    aria: &str,
+    tip: &str,
+    selected: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, aria)
+    });
+    let sel = ui.ctx().animate_bool_responsive(resp.id, selected);
+    let hover = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("hover"), resp.hovered());
+    let enabled = ui.is_enabled();
+    tile_background(ui, rect, sel, hover);
+    let fg = if !enabled {
+        theme::TEXT_MUTED
+    } else {
+        mix(theme::TEXT_SOFT, theme::TEXT, sel.max(hover))
+    };
+    let icon_c = Pos2::new(rect.center().x, rect.top() + 22.0);
+    if glyph.is_empty() {
+        // Keyboard keys: the key name is the picture.
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::strong(13.0),
+            fg,
+        );
+    } else {
+        ui.painter().text(
+            icon_c,
+            Align2::CENTER_CENTER,
+            glyph,
+            theme::icons(20.0),
+            mix(fg, theme::ACCENT, sel),
+        );
+        paint_mark(ui.painter(), icon_c + Vec2::new(11.0, -9.0), mark);
+        let mut job = LayoutJob::simple(label.to_owned(), theme::body(11.5), fg, rect.width() - 8.0);
+        job.halign = egui::Align::Center;
+        job.wrap.max_rows = 2;
+        let text = ui.fonts(|f| f.layout_job(job));
+        let top = icon_c.y + 16.0;
+        ui.painter().galley(Pos2::new(rect.center().x, top), text, fg);
+    }
+    focus_ring(ui, &resp, rect, 12);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Label, optional one-line explanation and a switch on the right. Returns true when flipped.
+/// `extra` draws small controls (a pill or a preview button) just left of the switch.
+pub fn switch_row(
+    ui: &mut Ui,
+    label: &str,
+    detail: Option<&str>,
+    on: bool,
+    extra: impl FnOnce(&mut Ui),
+) -> bool {
+    let h = if detail.is_some() { 38.0 } else { 28.0 };
+    ui.allocate_ui(Vec2::new(ui.available_width(), h), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let flipped = toggle(ui, on, label);
+            extra(ui);
+            let w = ui.available_width();
+            let enabled = ui.is_enabled();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(if detail.is_some() { 2.0 } else { 6.0 });
+                let title = elided(
+                    ui,
+                    label,
+                    theme::strong(13.0),
+                    if enabled { theme::TEXT } else { theme::TEXT_MUTED },
+                    w,
+                );
+                ui.label(title);
+                if let Some(detail) = detail {
+                    let galley = elided(ui, detail, theme::body(11.5), theme::TEXT_MUTED, w);
+                    let elided_text = galley.elided;
+                    let resp = ui.label(galley);
+                    if elided_text {
+                        resp.on_hover_text(detail);
+                    }
+                }
+            });
+            flipped
+        })
+        .inner
+    })
+    .inner
 }

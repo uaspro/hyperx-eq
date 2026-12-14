@@ -1,9 +1,9 @@
-//! Headset page: live battery / volume / playback mute / Game-Chat mixer,
-//! notification sounds and app settings.
+//! Headset page: battery, volume, playback mute, Game/Chat mix and headset sounds on the left;
+//! the microphone on the right.
 
 use super::theme::{self, icon, mix};
-use super::widgets::{self, Kind};
-use super::{StudioApp, WorkerCommand};
+use super::widgets;
+use super::StudioApp;
 use crate::protocol::{
     CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, PromptSoundMode, chat_mix_raw_to_step,
     chat_mix_step_to_raw, format_chat_mix_step,
@@ -21,11 +21,8 @@ impl StudioApp {
         let w = (rect.width() - 16.0) * 0.5;
         let left = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
         let right = left.translate(Vec2::new(w + 16.0, 0.0));
-        let sounds = Rect::from_min_size(right.min, Vec2::new(w, 210.0));
-        let app = Rect::from_min_max(Pos2::new(right.left(), sounds.bottom() + 16.0), right.max);
         widgets::card(ui, left, |ui| self.draw_live_status(ui));
-        widgets::card(ui, sounds, |ui| self.draw_sounds(ui));
-        widgets::card(ui, app, |ui| self.draw_app_settings(ui));
+        widgets::card(ui, right, |ui| self.draw_microphone_card(ui));
     }
 
     fn draw_live_status(&mut self, ui: &mut Ui) {
@@ -34,29 +31,22 @@ impl StudioApp {
         let freshness = self.freshness_label();
 
         ui.horizontal(|ui| {
-            widgets::heading(
-                ui,
-                if live || !has_synced {
-                    "Right now"
-                } else {
-                    "Last synced"
-                },
-            );
+            widgets::heading(ui, "Headset");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (dot, fg, bg) = if live {
-                    (theme::GREEN, theme::GREEN, Color32::from_rgb(20, 40, 32))
+                let tone = if live {
+                    widgets::Tone::Good
                 } else if has_synced {
-                    (theme::AMBER, theme::AMBER, Color32::from_rgb(46, 36, 22))
+                    widgets::Tone::Warn
                 } else {
-                    (theme::TEXT_MUTED, theme::TEXT_MUTED, theme::RAISED)
+                    widgets::Tone::Neutral
                 };
-                status_pill(ui, Some(dot), &freshness, fg, bg);
+                widgets::pill(ui, &freshness, tone);
             });
         });
 
         ui.add_space(4.0);
         let full = ui.available_rect_before_wrap();
-        let r = (full.width() * 0.115).clamp(38.0, 48.0);
+        let r = (full.width() * 0.1).clamp(34.0, 44.0);
         let y = full.top() + r + 4.0;
 
         let show_values = live || has_synced;
@@ -111,113 +101,39 @@ impl StudioApp {
         self.draw_playback_mute(ui, live, show_values);
         ui.add_space(8.0);
         self.draw_chat_mix(ui, live, show_values);
-
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            info_row(ui, "App version", env!("CARGO_PKG_VERSION"));
-            info_row(
-                ui,
-                "Headset firmware",
-                &self
-                    .state
-                    .headset_fw
-                    .map_or("-".to_owned(), |v| format!("0x{v:04X}")),
-            );
-            info_row(
-                ui,
-                "Station firmware",
-                &self.state.mcu_fw.map_or("-".to_owned(), |v| v.to_string()),
-            );
-            info_row(
-                ui,
-                "Serial number",
-                self.state.serial.as_deref().unwrap_or("-"),
-            );
-            let slot_idx = self
-                .state
-                .onboard_profiles
-                .as_ref()
-                .and_then(|p| p.confirmed_active_slot)
-                .unwrap_or(self.state.config.onboard_slot);
-            let slot_summary = format!(
-                "Slot {slot_idx} · {} ({})",
-                self.state.config.slot_name(slot_idx),
-                if self.state.config.lock_active_profile {
-                    "Locked"
-                } else {
-                    "Follow"
-                }
-            );
-            info_row(ui, "Onboard EQ slot", &slot_summary);
-        });
+        ui.add_space(8.0);
+        self.draw_sounds(ui);
     }
 
     fn draw_playback_mute(&mut self, ui: &mut Ui, live: bool, show_values: bool) {
         let known_muted = self.state.playback_muted.filter(|_| show_values);
         let checked = known_muted.unwrap_or(false);
         let interactive = live && known_muted.is_some();
-        let (state_text, state_fg, state_bg) = match known_muted {
-            Some(true) => (
-                "Muted",
-                if live { theme::AMBER } else { theme::TEXT_MUTED },
-                if live {
-                    Color32::from_rgb(46, 36, 22)
-                } else {
-                    theme::RAISED
-                },
-            ),
-            Some(false) => (
-                "Audible",
-                if live { theme::GREEN } else { theme::TEXT_MUTED },
-                if live {
-                    Color32::from_rgb(20, 40, 32)
-                } else {
-                    theme::RAISED
-                },
-            ),
-            None => ("Unknown", theme::TEXT_MUTED, theme::RAISED),
+        let (state_text, tone) = match known_muted {
+            Some(true) if live => ("Muted", widgets::Tone::Warn),
+            Some(false) if live => ("Audible", widgets::Tone::Good),
+            Some(true) => ("Muted", widgets::Tone::Neutral),
+            Some(false) => ("Audible", widgets::Tone::Neutral),
+            None => ("Unknown", widgets::Tone::Neutral),
         };
-
-        Frame::new()
-            .fill(theme::WELL)
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.allocate_ui(Vec2::new(ui.available_width(), 26.0), |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(interactive, |ui| {
-                            if widgets::toggle(ui, checked, "Mute playback") {
-                                self.set_playback_muted(!checked);
-                            }
-                        });
-                        status_pill(ui, None, state_text, state_fg, state_bg);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(if checked {
-                                    icon::MUTED
-                                } else {
-                                    icon::VOLUME
-                                })
-                                .font(theme::icons(15.0))
-                                .color(if !live {
-                                    theme::TEXT_MUTED
-                                } else if checked {
-                                    theme::AMBER
-                                } else {
-                                    theme::TEXT_SOFT
-                                }),
-                            );
-                            ui.label(
-                                egui::RichText::new("Mute playback")
-                                    .font(theme::strong(13.0))
-                                    .color(if live { theme::TEXT } else { theme::TEXT_SOFT }),
-                            );
-                        });
-                    });
-                });
+        widgets::well(ui, |ui| {
+            ui.add_enabled_ui(interactive, |ui| {
+                if widgets::icon_switch_row(
+                    ui,
+                    if checked { icon::MUTED } else { icon::VOLUME },
+                    if checked { theme::AMBER } else { theme::TEXT_SOFT },
+                    "Mute playback",
+                    "Silences the headset without changing the volume",
+                    checked,
+                    |ui| {
+                        widgets::pill(ui, state_text, tone);
+                    },
+                ) {
+                    self.set_playback_muted(!checked);
+                }
             });
+        });
     }
-
     fn draw_chat_mix(&mut self, ui: &mut Ui, live: bool, show_values: bool) {
         let current_raw = self
             .state
@@ -241,39 +157,29 @@ impl StudioApp {
                         } else {
                             "Customize"
                         };
-                        if compact_button(
-                            ui,
-                            toggle_label,
-                            if self.editing_mix_focus {
-                                "Close focus step picker"
-                            } else {
-                                "Choose where Game focus and Chat focus jump"
-                            },
-                            self.editing_mix_focus,
-                        ) {
+                        let clicked = ui.scope(|ui| {
+                            widgets::chip(
+                                ui,
+                                toggle_label,
+                                toggle_label,
+                                true,
+                                self.editing_mix_focus,
+                            )
+                        });
+                        clicked.response.on_hover_text(if self.editing_mix_focus {
+                            "Close the focus step picker"
+                        } else {
+                            "Choose where Game focus and Chat focus jump"
+                        });
+                        if clicked.inner {
                             self.editing_mix_focus = !self.editing_mix_focus;
                         }
-                        let (label, fg, bg) = match current_step {
-                            Some(step) => (
-                                format_chat_mix_step(step),
-                                if !live {
-                                    theme::TEXT_MUTED
-                                } else if step == 0 {
-                                    theme::GREEN
-                                } else {
-                                    theme::TEXT
-                                },
-                                if !live {
-                                    theme::RAISED
-                                } else if step == 0 {
-                                    Color32::from_rgb(20, 40, 32)
-                                } else {
-                                    Color32::from_rgb(54, 22, 32)
-                                },
-                            ),
-                            None => ("Unknown".to_owned(), theme::TEXT_MUTED, theme::RAISED),
+                        let (label, tone) = match current_step {
+                            Some(0) if live => (format_chat_mix_step(0), widgets::Tone::Good),
+                            Some(step) => (format_chat_mix_step(step), widgets::Tone::Neutral),
+                            None => ("Unknown".to_owned(), widgets::Tone::Neutral),
                         };
-                        status_pill(ui, None, &label, fg, bg);
+                        widgets::pill(ui, &label, tone);
                     });
                 });
 
@@ -635,141 +541,42 @@ impl StudioApp {
         });
     }
 
+    /// Beeps or spoken words for power, mute and low battery, as one compact row.
     fn draw_sounds(&mut self, ui: &mut Ui) {
-        widgets::heading(ui, "Headset notifications");
-        widgets::note(ui, "What you hear for power, mute and low battery.");
-        ui.add_space(4.0);
-        let size = Vec2::new(ui.available_width(), 52.0);
-        let mode = &mut self.state.config.prompt_mode;
-        for (value, glyph, title, detail) in [
-            (PromptSoundMode::Tone, icon::BELL, "Tones", "Short beeps"),
-            (
-                PromptSoundMode::Voice,
-                icon::VOICE,
-                "Voice",
-                "Spoken messages",
-            ),
-        ] {
-            if widgets::option_tile(ui, size, glyph, title, detail, *mode == value) {
-                *mode = value;
-            }
-        }
-    }
-
-    fn draw_app_settings(&mut self, ui: &mut Ui) {
-        widgets::heading(ui, "App");
-        ui.add_space(2.0);
-        ui.allocate_ui(Vec2::new(ui.available_width(), 42.0), |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let on = self.state.startup_enabled;
-                if widgets::toggle(ui, on, "Start with Windows") {
-                    self.state.startup_enabled = !on;
-                    self.send(WorkerCommand::SetStartup(!on));
-                }
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        egui::RichText::new("Start with Windows")
-                            .font(theme::strong(13.5))
-                            .color(theme::TEXT),
+        widgets::well(ui, |ui| {
+            ui.allocate_ui(Vec2::new(ui.available_width(), 34.0), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (seg, _) = ui.allocate_exact_size(Vec2::new(200.0, 34.0), Sense::hover());
+                    let items = [(icon::BELL, "Tones"), (icon::VOICE, "Voice")];
+                    let mode = &mut self.state.config.prompt_mode;
+                    let selected = usize::from(*mode == PromptSoundMode::Voice);
+                    if let Some(i) = widgets::segmented(ui, seg, "prompt-mode", &items, selected) {
+                        *mode = if i == 0 {
+                            PromptSoundMode::Tone
+                        } else {
+                            PromptSoundMode::Voice
+                        };
+                    }
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                    widgets::icon_badge(
+                        ui.painter(),
+                        Pos2::new(r.left() + 14.0, r.center().y),
+                        icon::BELL,
+                        theme::TEXT_SOFT,
                     );
-                    widgets::note(ui, "Runs quietly in the tray.");
+                    ui.painter().text(
+                        Pos2::new(r.left() + 38.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        "Headset sounds",
+                        theme::strong(13.0),
+                        theme::TEXT,
+                    );
+                    resp.on_hover_text("What you hear for power, mute and low battery");
                 });
             });
         });
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("Import a preset from NGENUITY")
-                .font(theme::strong(13.5))
-                .color(theme::TEXT),
-        );
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.import_name)
-                    .font(theme::body(13.5))
-                    .hint_text("Preset name in NGENUITY")
-                    .margin(egui::Margin::symmetric(12, 8))
-                    .desired_width(ui.available_width() - 120.0),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let name = self.import_name.trim().to_owned();
-            ui.add_enabled_ui(!name.is_empty(), |ui| {
-                let clicked =
-                    widgets::button(ui, Some(icon::IMPORT), "Import", Kind::Quiet).clicked();
-                if (clicked || enter) && !name.is_empty() {
-                    self.import_from_ngenuity(name);
-                }
-            });
-        });
-        ui.add_space(8.0);
-        ui.allocate_ui(Vec2::new(ui.available_width(), 42.0), |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.restart_station_button(ui);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        egui::RichText::new("Base station not responding?")
-                            .font(theme::strong(13.5))
-                            .color(theme::TEXT),
-                    );
-                    widgets::note(ui, "Restart it instead of replugging.");
-                });
-            });
-        });
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            widgets::note(ui, "Closing this window keeps your settings active.");
-        });
     }
-}
-
-fn status_pill(ui: &mut Ui, dot: Option<Color32>, text: &str, fg: Color32, bg: Color32) {
-    Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if let Some(dot_color) = dot {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.0, dot_color);
-                }
-                ui.label(egui::RichText::new(text).font(theme::strong(11.5)).color(fg));
-            });
-        });
-}
-
-fn compact_button(ui: &mut Ui, label: &str, tip: &str, active: bool) -> bool {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        theme::strong(11.5),
-        if active { theme::TEXT } else { theme::TEXT_SOFT },
-    );
-    let size = Vec2::new(galley.size().x + 14.0, 22.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
-    let base = if active {
-        Color32::from_rgb(54, 22, 32)
-    } else {
-        theme::RAISED
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), mix(base, theme::HOVER, hover));
-    if active {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.2_f32, theme::ACCENT),
-            StrokeKind::Inside,
-        );
-    }
-    let pos = rect.center() - galley.size() * 0.5;
-    ui.painter().galley(pos, galley, theme::TEXT);
-    widgets::focus_ring(ui, &resp, rect, 8);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
 }
 
 fn mix_preset_button(
@@ -867,7 +674,7 @@ fn focus_step_pill(ui: &mut Ui, width: f32, text: &str, aria_label: &str, select
         .clicked()
 }
 
-fn info_row(ui: &mut Ui, label: &str, value: &str) {
+pub(super) fn info_row(ui: &mut Ui, label: &str, value: &str) {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label}: {value}"))

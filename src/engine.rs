@@ -8,7 +8,7 @@ use crate::config::{Config, RingLightMode, StationLightingConfig, StationLightin
 use crate::hid::{HidDevice, HidError, HidTransport};
 use crate::protocol::{
     BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings,
-    MAX_MICROPHONE_LEVEL, MIN_HW_EQ_MCU_FW, MicrophoneSettings, ONBOARD_EQ_FREQUENCIES,
+    MAX_MICROPHONE_LEVEL, MIN_HW_EQ_MCU_FW, ONBOARD_EQ_FREQUENCIES,
     ONBOARD_EQ_SLOT_COUNT, OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO,
     RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY,
     RESP_RF_CONNECTION, STATION_BUTTON_COUNT, STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET,
@@ -178,7 +178,6 @@ pub enum MicrophoneChange {
     Mute(bool),
     Monitoring(bool),
     Sidetone(u8),
-    Preset(MicrophoneSettings),
 }
 
 impl AudioChange {
@@ -204,7 +203,6 @@ impl AudioChange {
                     MicrophoneChange::Gain(level) | MicrophoneChange::Sidetone(level) => {
                         level <= MAX_MICROPHONE_LEVEL
                     }
-                    MicrophoneChange::Preset(settings) => settings.levels_valid(),
                     MicrophoneChange::Mute(_) | MicrophoneChange::Monitoring(_) => true,
                 };
                 if !valid {
@@ -231,7 +229,6 @@ impl AudioChange {
                 MicrophoneChange::Mute(muted) => audio.microphone_muted == muted,
                 MicrophoneChange::Monitoring(enabled) => audio.sidetone_enabled == enabled,
                 MicrophoneChange::Sidetone(level) => audio.sidetone_level == level,
-                MicrophoneChange::Preset(settings) => MicrophoneSettings::from(audio) == settings,
             },
         }
     }
@@ -248,11 +245,6 @@ impl AudioChange {
                 MicrophoneChange::Mute(muted) => audio.microphone_muted = muted,
                 MicrophoneChange::Monitoring(enabled) => audio.sidetone_enabled = enabled,
                 MicrophoneChange::Sidetone(level) => audio.sidetone_level = level,
-                MicrophoneChange::Preset(settings) => {
-                    audio.microphone_level = settings.gain;
-                    audio.sidetone_enabled = settings.monitoring;
-                    audio.sidetone_level = settings.sidetone;
-                }
             },
         }
     }
@@ -1092,16 +1084,6 @@ mod tests {
             AudioChange::PlaybackVolume { percent: 101 },
             AudioChange::Microphone(MicrophoneChange::Gain(21)),
             AudioChange::Microphone(MicrophoneChange::Sidetone(21)),
-            AudioChange::Microphone(MicrophoneChange::Preset(MicrophoneSettings {
-                gain: 21,
-                monitoring: true,
-                sidetone: 3,
-            })),
-            AudioChange::Microphone(MicrophoneChange::Preset(MicrophoneSettings {
-                gain: 3,
-                monitoring: false,
-                sidetone: 255,
-            })),
         ] {
             let err = set_audio_with_delay(&mut dev, bad, Duration::ZERO).unwrap_err();
             assert!(matches!(err, EngineError::InvalidAudioChange(_)));
@@ -1147,48 +1129,6 @@ mod tests {
             assert_eq!(build_set_generic_audio_settings(&confirmed), expected);
         }
         assert_eq!(dev.writes.len(), 4);
-    }
-
-    #[test]
-    fn every_saved_microphone_preset_preserves_mute_and_playback() {
-        for settings in [
-            MicrophoneSettings {
-                gain: 11,
-                monitoring: true,
-                sidetone: 6,
-            },
-            MicrophoneSettings {
-                gain: 7,
-                monitoring: false,
-                sidetone: 9,
-            },
-            MicrophoneSettings {
-                gain: 4,
-                monitoring: true,
-                sidetone: 1,
-            },
-        ] {
-            let mut audio = non_default_audio_with_muted_mic();
-            audio.playback_unmuted = false;
-            let mut expected = build_set_generic_audio_settings(&audio);
-            expected[3] = settings.gain;
-            expected[6] = u8::from(settings.monitoring);
-            expected[7] = settings.sidetone;
-            let mut dev = FakeAudioTransport::new(audio);
-            let confirmed = set_audio_with_delay(
-                &mut dev,
-                AudioChange::Microphone(MicrophoneChange::Preset(settings)),
-                Duration::ZERO,
-            )
-            .unwrap();
-            assert_eq!(dev.writes, [expected]);
-            assert_eq!(
-                dev.writes[0][2], 1,
-                "the set report must keep the microphone muted"
-            );
-            assert!(confirmed.microphone_muted);
-            assert!(!confirmed.playback_unmuted);
-        }
     }
 
     #[test]

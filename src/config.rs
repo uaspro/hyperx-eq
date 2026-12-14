@@ -3,8 +3,7 @@
 
 use crate::protocol::{
     CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB,
-    MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, STATION_BUTTON_COUNT,
-    chat_mix_step_to_raw,
+    ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, STATION_BUTTON_COUNT, chat_mix_step_to_raw,
 };
 use crate::shortcuts::GlobalShortcutsConfig;
 use serde::{Deserialize, Serialize};
@@ -517,14 +516,6 @@ pub fn default_profile_slots() -> [ProfileSlotConfig; ONBOARD_EQ_SLOT_COUNT] {
     ]
 }
 
-/// The three fixed quick settings start empty until the user saves live values.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MicrophonePresets {
-    pub gaming: Option<MicrophoneSettings>,
-    pub meeting: Option<MicrophoneSettings>,
-    pub late_night: Option<MicrophoneSettings>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     /// Master EQ switch. When false, flat 0.0 dB bypass is applied to hardware DSP while
@@ -558,8 +549,6 @@ pub struct Config {
     /// Custom Game focus and Chat focus positions for the Game/Chat mixer.
     #[serde(default)]
     pub chat_mix: ChatMixFocusConfig,
-    #[serde(default)]
-    pub microphone_presets: MicrophonePresets,
     /// Per-slot names, optional desired curves, and indicator colors for onboard slots 1..=3.
     /// Absent in legacy single-slot configs (migrated to `onboard_slot` without cloning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -594,7 +583,6 @@ impl Default for Config {
             custom_presets: Vec::new(),
             lighting: StationLightingConfig::default(),
             chat_mix: ChatMixFocusConfig::default(),
-            microphone_presets: MicrophonePresets::default(),
             profile_slots: Some(default_profile_slots()),
             shortcuts: GlobalShortcutsConfig::default(),
         }
@@ -1217,43 +1205,20 @@ mod tests {
     }
 
     #[test]
-    fn microphone_presets_migrate_empty_and_roundtrip_under_fixed_names_without_mute() {
-        let legacy = r#"
+    fn configs_saved_with_the_removed_microphone_presets_still_load_and_drop_them() {
+        let old = r#"
             preset_name = "Late night"
             gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            microphone_muted = false
+
+            [microphone_presets.gaming]
+            gain = 12
+            monitoring = true
+            sidetone = 7
         "#;
-        let mut cfg: Config = toml::from_str(legacy).unwrap();
-        assert_eq!(cfg.microphone_presets, MicrophonePresets::default());
-        cfg.microphone_presets = MicrophonePresets {
-            gaming: Some(MicrophoneSettings {
-                gain: 12,
-                monitoring: true,
-                sidetone: 7,
-            }),
-            meeting: Some(MicrophoneSettings {
-                gain: 6,
-                monitoring: false,
-                sidetone: 3,
-            }),
-            late_night: Some(MicrophoneSettings {
-                gain: 4,
-                monitoring: true,
-                sidetone: 1,
-            }),
-        };
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert_eq!(cfg.preset_name, "Late night");
         let text = toml::to_string_pretty(&cfg).unwrap();
-        assert!(text.contains("[microphone_presets.gaming]"));
-        assert!(text.contains("[microphone_presets.meeting]"));
-        assert!(text.contains("[microphone_presets.late_night]"));
-        assert!(!text.contains("muted"));
-        assert_eq!(toml::from_str::<Config>(&text).unwrap(), cfg);
-        let with_obsolete_mute = text.replace("gain = 4", "gain = 4\nmicrophone_muted = false");
-        assert_eq!(toml::from_str::<Config>(&with_obsolete_mute).unwrap(), cfg);
-        assert_eq!(
-            cfg.preset_name, "Late night",
-            "EQ names are independent of mic slots"
-        );
+        assert!(!text.contains("microphone_presets"));
     }
 
     #[test]

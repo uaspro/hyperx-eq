@@ -50,6 +50,24 @@ pub mod icon {
     pub const COPY: &str = "\u{E8C8}";
     pub const BELL: &str = "\u{EA8F}";
     pub const VOICE: &str = "\u{E8BD}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const STOP: &str = "\u{E71A}";
+    pub const ROTATE: &str = "\u{E7AD}";
+    pub const BLUETOOTH: &str = "\u{E702}";
+    pub const NEXT: &str = "\u{E893}";
+    pub const PREVIOUS: &str = "\u{E892}";
+    pub const CENTER: &str = "\u{E8E3}";
+    pub const MOON: &str = "\u{E708}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const MINUS: &str = "\u{E738}";
+    pub const BATTERY: &str = "\u{E859}";
+    pub const BATTERY_LOW: &str = "\u{E850}";
+    pub const BATTERY_CHARGED: &str = "\u{E83E}";
+    pub const MIC_OFF: &str = "\u{EC54}";
+    pub const WIRELESS: &str = "\u{E701}";
+    pub const MUSIC: &str = "\u{E8D6}";
+    pub const TOUCH: &str = "\u{E815}";
 }
 
 pub fn body(size: f32) -> FontId {

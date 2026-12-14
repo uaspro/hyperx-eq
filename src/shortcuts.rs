@@ -510,12 +510,6 @@ impl GlobalShortcutsConfig {
         }
     }
 
-    pub fn set_action_enabled(&mut self, action: ShortcutAction, enabled: bool) {
-        if let Some(existing) = self.bindings.iter_mut().find(|b| b.action == action) {
-            existing.enabled = enabled;
-        }
-    }
-
     pub fn clear_binding(&mut self, action: ShortcutAction) {
         self.bindings.retain(|b| b.action != action);
     }

@@ -489,42 +489,16 @@ impl StudioApp {
                 },
             );
 
-            // Top row: "Slot N" and status pill (Active / Synced / Pending / Bypassed / Unknown / Invalid / Unsupported).
-            let (badge_text, badge_fg, badge_bg) = match status {
-                SlotSyncStatus::Pending => (
-                    "Pending",
-                    theme::AMBER,
-                    Color32::from_rgb(46, 36, 22),
-                ),
-                SlotSyncStatus::Bypassed => (
-                    "Bypassed",
-                    theme::AMBER,
-                    Color32::from_rgb(46, 36, 22),
-                ),
-                SlotSyncStatus::Invalid => (
-                    "Invalid",
-                    theme::ACCENT,
-                    Color32::from_rgb(54, 22, 32),
-                ),
-                SlotSyncStatus::Unsupported => (
-                    "Unsupported",
-                    theme::TEXT_MUTED,
-                    theme::RAISED,
-                ),
-                SlotSyncStatus::Unknown => (
-                    if is_selected { "Selected" } else { "Unknown" },
-                    theme::TEXT_MUTED,
-                    theme::RAISED,
-                ),
-                SlotSyncStatus::Synced => {
-                    if is_confirmed_active {
-                        ("Active", theme::GREEN, Color32::from_rgb(20, 40, 32))
-                    } else if is_selected {
-                        ("Selected", theme::TEXT, theme::HOVER)
-                    } else {
-                        ("Synced", theme::TEXT_SOFT, theme::RAISED)
-                    }
+            // Top row: "Slot N" and a badge only when there is something to know.
+            let badge = match status {
+                SlotSyncStatus::Pending => Some(("Saving", widgets::Tone::Warn)),
+                SlotSyncStatus::Bypassed => Some(("EQ off", widgets::Tone::Warn)),
+                SlotSyncStatus::Invalid => Some(("Can't read", widgets::Tone::Bad)),
+                SlotSyncStatus::Unsupported => Some(("Unavailable", widgets::Tone::Neutral)),
+                SlotSyncStatus::Synced if is_confirmed_active => {
+                    Some(("Active", widgets::Tone::Good))
                 }
+                SlotSyncStatus::Synced | SlotSyncStatus::Unknown => None,
             };
 
             let inner_left = bar.right() + 8.0;
@@ -541,19 +515,22 @@ impl StudioApp {
                 },
             );
 
-            let badge_galley =
-                p.layout_no_wrap(badge_text.to_owned(), theme::strong(10.5), badge_fg);
-            let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
-            let badge_rect = Rect::from_min_size(
-                Pos2::new(inner_right - badge_size.x, rect.top() + 6.0),
-                badge_size,
-            );
-            p.rect_filled(badge_rect, CornerRadius::same(7), badge_bg);
-            p.galley(
-                badge_rect.center() - badge_galley.size() * 0.5,
-                badge_galley,
-                badge_fg,
-            );
+            if let Some((badge_text, tone)) = badge {
+                let (badge_fg, badge_bg) = tone.colors();
+                let badge_galley =
+                    p.layout_no_wrap(badge_text.to_owned(), theme::strong(10.5), badge_fg);
+                let badge_size = badge_galley.size() + Vec2::new(12.0, 4.0);
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(inner_right - badge_size.x, rect.top() + 6.0),
+                    badge_size,
+                );
+                p.rect_filled(badge_rect, CornerRadius::same(8), badge_bg);
+                p.galley(
+                    badge_rect.center() - badge_galley.size() * 0.5,
+                    badge_galley,
+                    badge_fg,
+                );
+            }
 
             // Bottom row: slot profile name + miniature curve preview.
             let thumb = Rect::from_min_size(
@@ -629,20 +606,18 @@ impl StudioApp {
                     .and_then(|pr| pr.slots[i].error.clone())
                     .unwrap_or_else(|| format!("Slot {idx} is unavailable")),
                 SlotSyncStatus::Pending => {
-                    format!("Slot {idx} ({slot_name}) — edits waiting to write to headset")
+                    format!("{slot_name}: saving your changes to the headset")
                 }
                 SlotSyncStatus::Bypassed => {
-                    format!("Slot {idx} ({slot_name}) — EQ bypassed (stored curve preserved)")
+                    format!("{slot_name}: EQ is off. The saved curve is kept.")
                 }
                 SlotSyncStatus::Unknown => {
-                    format!("Slot {idx} ({slot_name}) — not yet read from headset")
+                    format!("{slot_name}: not read from the headset yet")
                 }
                 SlotSyncStatus::Synced if is_confirmed_active => {
-                    format!("Slot {idx} ({slot_name}) — active on headset")
+                    format!("{slot_name}: playing on the headset now")
                 }
-                SlotSyncStatus::Synced => {
-                    format!("Switch headset to Slot {idx} ({slot_name}) without rewriting flash")
-                }
+                SlotSyncStatus::Synced => format!("Switch the headset to {slot_name}"),
             };
             let resp = if disabled {
                 resp
@@ -660,9 +635,6 @@ impl StudioApp {
     }
 
     fn draw_slot_bar(&mut self, ui: &mut Ui) {
-        let active_slot = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
-        let color_rgb = self.state.config.slot_color(active_slot);
-        let active_color = Color32::from_rgb(color_rgb[0], color_rgb[1], color_rgb[2]);
         let write_block = self
             .state
             .onboard_profiles
@@ -670,52 +642,36 @@ impl StudioApp {
             .and_then(|p| p.write_block_reason.clone());
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if self.editing_slot_settings {
-                "Done"
+            let editing = self.editing_slot_settings;
+            let tip = if editing {
+                "Close the slot settings"
             } else {
-                "Slot settings"
+                "Rename this slot, pick its light color, or restore the original curves"
             };
-            if slot_bar_button(
-                ui,
-                label,
-                if self.editing_slot_settings {
-                    "Close slot name, color, and backup settings"
-                } else {
-                    "Rename slot, pick indicator color, or restore original backup"
-                },
-                self.editing_slot_settings,
-            ) {
+            let label = if editing { "Done" } else { "Slot settings" };
+            let clicked = ui.scope(|ui| widgets::chip(ui, label, label, true, editing));
+            clicked.response.on_hover_text(tip);
+            if clicked.inner {
                 self.editing_slot_settings = !self.editing_slot_settings;
                 if !self.editing_slot_settings {
                     self.confirm_restore_backup = false;
                 }
             }
-            let (dot_r, dot_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            ui.painter().circle_filled(dot_r.center(), 5.0, active_color);
-            dot_resp.on_hover_text(format!("Slot {active_slot} indicator color"));
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let locked = self.state.config.lock_active_profile;
-                if widgets::toggle(ui, locked, "Lock active profile") {
-                    self.state.config.lock_active_profile = !locked;
+                let follow = !self.state.config.lock_active_profile;
+                if widgets::toggle(ui, follow, "Follow station wheel") {
+                    self.state.config.lock_active_profile = follow;
                 }
                 ui.label(
-                    egui::RichText::new(if locked {
-                        "Profile locked"
-                    } else {
-                        "Follow station wheel"
-                    })
-                    .font(theme::strong(12.5))
-                    .color(if locked {
-                        theme::AMBER
-                    } else {
-                        theme::TEXT_SOFT
-                    }),
+                    egui::RichText::new("Follow station wheel")
+                        .font(theme::strong(12.5))
+                        .color(if follow { theme::TEXT_SOFT } else { theme::TEXT_MUTED }),
                 )
-                .on_hover_text(if locked {
-                    "Locked: physical station wheel changes are restored back to this slot."
+                .on_hover_text(if follow {
+                    "Turning the EQ wheel on the base station switches the slot here too."
                 } else {
-                    "Following: turning the station wheel switches the active profile in the app."
+                    "The app keeps this slot active and switches back if the wheel is turned."
                 });
 
                 if let Some(reason) = write_block {
@@ -751,7 +707,7 @@ impl StudioApp {
                 // Row 1: Slot name + indicator color swatches + custom picker.
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("Slot {active_slot} name"))
+                        egui::RichText::new("Name")
                             .font(theme::strong(12.0))
                             .color(theme::TEXT_SOFT),
                     );
@@ -761,6 +717,7 @@ impl StudioApp {
                             .font(theme::body(12.5))
                             .char_limit(32)
                             .margin(egui::Margin::symmetric(8, 4))
+                            .background_color(theme::RAISED)
                             .desired_width(136.0),
                     );
                     if edit.changed() {
@@ -769,10 +726,11 @@ impl StudioApp {
 
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Color")
+                        egui::RichText::new("Light color")
                             .font(theme::strong(12.0))
                             .color(theme::TEXT_SOFT),
-                    );
+                    )
+                    .on_hover_text("The station ring flashes this color when the slot is selected");
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (name, rgb) in SLOT_SWATCHES {
                         let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
@@ -808,7 +766,7 @@ impl StudioApp {
                     ui.spacing_mut().interact_size = Vec2::new(28.0, 20.0);
                     if ui
                         .color_edit_button_srgb(&mut color)
-                        .on_hover_text("Pick custom slot indicator color")
+                        .on_hover_text("Pick any color")
                         .changed()
                     {
                         self.state.config.set_slot_color(active_slot, color);
@@ -818,11 +776,11 @@ impl StudioApp {
                 // Row 2: Per-device backup status + deliberate two-step restore.
                 ui.horizontal(|ui| {
                     let backup_text = match &backup_info {
-                        Some(b) => format!(
-                            "Original backup saved ({} slots · device {})",
-                            b.slot_count, b.device_tag
-                        ),
-                        None => "Original headset curves are backed up automatically before the first write.".to_owned(),
+                        Some(_) if self.confirm_restore_backup && live => {
+                            "Replace all three slots with the original curves?".to_owned()
+                        }
+                        Some(_) => "Your original headset curves are backed up.".to_owned(),
+                        None => "Your original curves are backed up before the first change.".to_owned(),
                     };
                     let max_w = (ui.available_width() - 180.0).max(80.0);
                     let galley =
@@ -832,37 +790,25 @@ impl StudioApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can_restore = live && backup_info.is_some();
                         if self.confirm_restore_backup && can_restore {
-                            if slot_bar_button(
-                                ui,
-                                "Cancel",
-                                "Cancel backup restore",
-                                false,
-                            ) {
+                            if widgets::chip(ui, "Cancel", "Cancel backup restore", true, false) {
                                 self.confirm_restore_backup = false;
                             }
-                            if slot_bar_button(
-                                ui,
-                                "Confirm restore",
-                                "Overwrite headset slots with this device's saved pre-overwrite backup",
-                                true,
-                            ) {
+                            if widgets::chip(ui, "Confirm restore", "Confirm restore", true, true) {
                                 self.restore_onboard_backup();
                             }
                         } else {
-                            ui.add_enabled_ui(can_restore, |ui| {
-                                if slot_bar_button(
-                                    ui,
-                                    "Restore backup",
-                                    if can_restore {
-                                        "Restore this headset's original pre-overwrite onboard EQ curves"
-                                    } else {
-                                        "Available when connected and a backup has been saved for this headset"
-                                    },
-                                    false,
-                                ) {
-                                    self.confirm_restore_backup = true;
-                                }
+                            let tip = if can_restore {
+                                "Put the original curves back into all three slots"
+                            } else {
+                                "Available once the headset is connected and its curves are backed up"
+                            };
+                            let clicked = ui.scope(|ui| {
+                                widgets::chip(ui, "Restore backup", "Restore backup", can_restore, false)
                             });
+                            clicked.response.on_hover_text(tip);
+                            if clicked.inner {
+                                self.confirm_restore_backup = true;
+                            }
                         }
                     });
                 });
@@ -1398,49 +1344,6 @@ enum RowClick {
     None,
     Choose,
     Remove,
-}
-
-fn slot_bar_button(ui: &mut Ui, label: &str, tip: &str, active: bool) -> bool {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        theme::strong(11.5),
-        if active { theme::TEXT } else { theme::TEXT_SOFT },
-    );
-    let size = Vec2::new(galley.size().x + 16.0, 24.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    let hover = ui
-        .ctx()
-        .animate_bool_responsive(resp.id, ui.is_enabled() && resp.hovered());
-    let base = if active {
-        Color32::from_rgb(54, 22, 32)
-    } else {
-        theme::RAISED
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), mix(base, theme::HOVER, hover));
-    if active {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.2_f32, theme::ACCENT),
-            StrokeKind::Inside,
-        );
-    }
-    let fg = if ui.is_enabled() {
-        theme::TEXT
-    } else {
-        theme::TEXT_MUTED
-    };
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, fg);
-    widgets::focus_ring(ui, &resp, rect, 8);
-    let resp = if ui.is_enabled() {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    };
-    resp.on_hover_text(tip).clicked()
 }
 
 fn is_builtin(name: &str) -> bool {

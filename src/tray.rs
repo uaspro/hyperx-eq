@@ -14,7 +14,7 @@ use crate::engine::{
     set_audio,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
-use crate::indicators::{CueKind, IndicatorController, allows_cue};
+use crate::indicators::{CueEvent, CueKind, IndicatorController, allows_cue};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
     OnboardProfilesState, StationButtonsState, serve_pipe, wake_pipe_for_shutdown,
@@ -139,6 +139,8 @@ struct SharedState {
     pending_profile: Mutex<Option<PendingProfileOp>>,
     next_battery_cue_id: AtomicU64,
     pending_battery_cue: Mutex<Option<PendingBatteryCue>>,
+    /// Latest cue the app asked to preview on the station; played once, never replayed.
+    pending_preview: Mutex<Option<CueEvent>>,
     next_button_id: AtomicU64,
     pending_button: Mutex<Option<PendingButtonOp>>,
     /// Deferred per-slot curve edits (preserved across headset sleep until applied to that slot).
@@ -312,6 +314,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         pending_profile: Mutex::new(None),
         next_battery_cue_id: AtomicU64::new(1),
         pending_battery_cue: Mutex::new(None),
+        pending_preview: Mutex::new(None),
         next_button_id: AtomicU64::new(1),
         pending_button: Mutex::new(None),
         deferred_slot_writes: Mutex::new([None, None, None]),
@@ -544,6 +547,7 @@ fn handle_ipc_request(
         IpcRequest::RestoreOnboardBackup => request_profile_op(shared, ProfileOp::RestoreBackup),
         IpcRequest::RefreshProfiles => request_profile_op(shared, ProfileOp::Refresh),
         IpcRequest::ShowBatteryCue => request_battery_cue(shared),
+        IpcRequest::PreviewCue { cue } => request_preview_cue(shared, cue),
         IpcRequest::WriteStationButtons { records } => {
             request_button_op(shared, ButtonOp::Write { records })
         }
@@ -1049,6 +1053,27 @@ fn request_battery_cue(shared: &SharedState) -> IpcResponse {
     }
 }
 
+/// Queue a 2-second preview of `cue` on the station. It only needs the USB base station, not the
+/// headset, and it does not wait: the monitor loop plays it on its next pass.
+fn request_preview_cue(shared: &SharedState, cue: CueEvent) -> IpcResponse {
+    if shared.paused_until.lock().unwrap().is_some() {
+        return IpcResponse::Error("The base station is restarting".to_owned());
+    }
+    let state = {
+        let st = shared.daemon_state.lock().unwrap();
+        if !matches!(
+            st.connection,
+            ConnectionState::Active | ConnectionState::Bypassed | ConnectionState::HeadsetSleeping
+        ) {
+            return IpcResponse::Error("Connect the base station to preview on it".to_owned());
+        }
+        st.clone()
+    };
+    *shared.pending_preview.lock().unwrap() = Some(cue);
+    shared.wake();
+    IpcResponse::State(Box::new(state))
+}
+
 fn reject_pending_audio(shared: &SharedState, message: &str) {
     if let Some(pending) = shared.pending_audio.lock().unwrap().take() {
         let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
@@ -1374,6 +1399,22 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         log_warn!("Initial station button read failed: {e}");
                         station_buttons_loaded = true;
                     }
+                }
+            }
+
+            // Play a preview the app asked for. Only the base station is needed for this.
+            let preview = shared.pending_preview.lock().unwrap().take();
+            if let Some(cue) = preview {
+                indicators.preview_cue(cue, Instant::now());
+                if let Err(EngineError::Hid(HidError::Disconnected)) = sync_indicators(
+                    dev,
+                    &mut indicators,
+                    &cfg.lighting,
+                    &mut last_brightness,
+                    &shared,
+                ) {
+                    invalidate_live_audio(&shared, "The base station disconnected");
+                    return Err(EngineError::Hid(HidError::Disconnected));
                 }
             }
 
@@ -2628,7 +2669,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
     } else {
         MF_STRING | MF_UNCHECKED
     };
-    let lock_flags = if lock_profile {
+    let follow_flags = if !lock_profile {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING | MF_UNCHECKED
@@ -2654,14 +2695,14 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             hmenu,
             MF_STRING,
             IDM_OPEN_UI,
-            to_wide("Open Equalizer Studio...").as_ptr(),
+            to_wide("Open HyperX EQ").as_ptr(),
         );
-        AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ Enabled").as_ptr());
+        AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ on").as_ptr());
         AppendMenuW(
             hmenu,
-            lock_flags,
+            follow_flags,
             IDM_LOCK_PROFILE,
-            to_wide("Lock Active Profile").as_ptr(),
+            to_wide("Follow station wheel").as_ptr(),
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         for (i, id) in [IDM_SLOT_1, IDM_SLOT_2, IDM_SLOT_3].into_iter().enumerate() {
@@ -2676,7 +2717,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             AppendMenuW(hmenu, flags, id, to_wide(&slot_labels[i]).as_ptr());
         }
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(hmenu, MF_STRING, IDM_REAPPLY, to_wide("Re-apply EQ Now").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, IDM_REAPPLY, to_wide("Re-apply EQ now").as_ptr());
         AppendMenuW(
             hmenu,
             MF_STRING | if mic_action.is_some() { 0 } else { MF_GRAYED },
@@ -2687,7 +2728,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             hmenu,
             MF_STRING | if can_show_battery { 0 } else { MF_GRAYED },
             IDM_SHOW_BATTERY,
-            to_wide("Show Battery on Station").as_ptr(),
+            to_wide("Show battery on station").as_ptr(),
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(
@@ -2700,9 +2741,9 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             hmenu,
             MF_STRING,
             IDM_OPEN_CONFIG,
-            to_wide("Open Config Folder").as_ptr(),
+            to_wide("Open settings folder").as_ptr(),
         );
-        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_LOG, to_wide("Open Log File").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_LOG, to_wide("Open log file").as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, MF_STRING, IDM_QUIT, to_wide("Quit").as_ptr());
 
@@ -3454,6 +3495,7 @@ mod tests {
             pending_profile: Mutex::new(None),
             next_battery_cue_id: AtomicU64::new(1),
             pending_battery_cue: Mutex::new(None),
+            pending_preview: Mutex::new(None),
             next_button_id: AtomicU64::new(1),
             pending_button: Mutex::new(None),
             deferred_slot_writes: Mutex::new([None, None, None]),
@@ -3699,6 +3741,32 @@ mod tests {
         assert_eq!(writes[0].gains_db, [3.5; 10]);
     }
 
+    #[test]
+    fn preview_requests_need_only_the_station_and_keep_just_the_latest_cue() {
+        let gone = make_shared(ConnectionState::Disconnected);
+        assert!(matches!(
+            request_preview_cue(&gone, CueEvent::MicMuted),
+            IpcResponse::Error(_)
+        ));
+        assert!(gone.pending_preview.lock().unwrap().is_none());
+        unsafe { CloseHandle(gone.wake_event as HANDLE) };
+
+        // The station lights up even while the headset sleeps, and nothing has to be enabled.
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        assert!(matches!(
+            request_preview_cue(&sleeping, CueEvent::LowBattery { percent: 12 }),
+            IpcResponse::State(_)
+        ));
+        assert!(matches!(
+            request_preview_cue(&sleeping, CueEvent::RfDisconnect),
+            IpcResponse::State(_)
+        ));
+        assert_eq!(
+            *sleeping.pending_preview.lock().unwrap(),
+            Some(CueEvent::RfDisconnect)
+        );
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+    }
     #[test]
     fn battery_cue_request_checks_live_and_opt_in_and_cancels_on_disconnect() {
         let sleeping = make_shared(ConnectionState::HeadsetSleeping);

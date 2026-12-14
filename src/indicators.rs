@@ -26,6 +26,7 @@ use crate::protocol::{
     BatteryInfo, GenericAudioSettings, STATION_BUTTON_COUNT, STATION_RING_LED_COUNT,
     chat_mix_raw_to_step, srgb_to_linear_led,
 };
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 /// Standard hold duration for brief Smart RGB cues and Stealth return to darkness.
@@ -58,7 +59,7 @@ pub enum CueKind {
     ChargingComplete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CueEvent {
     Volume { percent: u8 },
     MicMuted,
@@ -103,19 +104,19 @@ impl CueEvent {
     pub fn label(self) -> String {
         match self {
             Self::Volume { percent } => format!("Volume {}%", percent.min(100)),
-            Self::MicMuted => "Mic mute".to_owned(),
-            Self::SidetoneEnabled => "Sidetone".to_owned(),
+            Self::MicMuted => "Mic muted".to_owned(),
+            Self::SidetoneEnabled => "Sidetone on".to_owned(),
             Self::ChatMix { raw } => match chat_mix_raw_to_step(raw) {
-                Ok(0) => "Mix · Centered (128)".to_owned(),
-                Ok(step) if step < 0 => format!("Mix · Game {step}"),
-                Ok(step) => format!("Mix · Chat +{step}"),
-                Err(_) => "Mix".to_owned(),
+                Ok(0) => "Game/Chat centered".to_owned(),
+                Ok(step) if step < 0 => format!("Game/Chat · Game {step}"),
+                Ok(step) => format!("Game/Chat · Chat +{step}"),
+                Err(_) => "Game/Chat".to_owned(),
             },
-            Self::ProfileSelected { slot, .. } => format!("Profile · Slot {slot}"),
+            Self::ProfileSelected { slot, .. } => format!("EQ slot {slot}"),
             Self::BatteryCheck { percent } => format!("Battery {}%", percent.min(100)),
             Self::LowBattery { percent } => format!("Low battery ({}%)", percent.min(100)),
-            Self::RfDisconnect => "RF disconnect".to_owned(),
-            Self::ChargingComplete => "Charging complete".to_owned(),
+            Self::RfDisconnect => "Headset disconnected".to_owned(),
+            Self::ChargingComplete => "Fully charged".to_owned(),
         }
     }
 }
@@ -172,10 +173,11 @@ pub fn battery_ring_srgb(percent: u8) -> [[u8; 3]; STATION_RING_LED_COUNT] {
     volume_ring_srgb(COLOR_BATTERY_OK, percent)
 }
 
-/// Game/Chat balance meter on the 21-LED ring in sRGB:
-/// - `128` (centered): ONLY LED `0` (12 o'clock) lit in crisp white — unambiguous center marker.
-/// - `127..=123` (Game `-1..=-5`): opposing left arc (LEDs `20` down to `11`, 2 LEDs per step) in cyan-blue.
-/// - `129..=133` (Chat `+1..=+5`): opposing right arc (LEDs `1` up to `10`, 2 LEDs per step) in warm amber.
+/// Game/Chat balance meter on the 21-LED ring in sRGB. LED `0` sits at the bottom of the ring
+/// (6 o'clock) and the index runs clockwise, as seen from the front of the station:
+/// - `128` (centered): ONLY LED `0` lit in crisp white — unambiguous center marker.
+/// - `127..=123` (Game `-1..=-5`): right arc (LEDs `20` down to `11`, 2 LEDs per step) in cyan-blue.
+/// - `129..=133` (Chat `+1..=+5`): left arc (LEDs `1` up to `10`, 2 LEDs per step) in warm amber.
 pub fn chat_mix_ring_srgb(raw: u8) -> [[u8; 3]; STATION_RING_LED_COUNT] {
     let mut frame = [[0u8; 3]; STATION_RING_LED_COUNT];
     let Ok(step) = chat_mix_raw_to_step(raw) else {
@@ -195,6 +197,17 @@ pub fn chat_mix_ring_srgb(raw: u8) -> [[u8; 3]; STATION_RING_LED_COUNT] {
         }
     }
     frame
+}
+
+/// Dim an sRGB key color to `percent` brightness. The station's global brightness command only
+/// dims the ring, so key colors are scaled here: the factor is applied in the same gamma-2.2
+/// space `srgb_to_linear_led` uses, so a key at 50% emits half the light, like the ring.
+pub fn dim_key_srgb(rgb: [u8; 3], percent: u8) -> [u8; 3] {
+    if percent >= 100 || rgb == [0, 0, 0] {
+        return rgb;
+    }
+    let factor = (percent as f32 / 100.0).powf(1.0 / 2.2);
+    rgb.map(|c| (c as f32 * factor).round() as u8)
 }
 
 fn scale_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
@@ -312,11 +325,13 @@ pub fn render_hardware_frame(
     let button_colors = compose_button_colors(lighting, steady_audio, active_cue);
 
     if let Some(cue) = active_cue {
-        let brightness = if lighting.mode() == StationLightingMode::Normal {
+        let brightness = if lighting.mode() == StationLightingMode::Normal && lighting.brightness > 0
+        {
             lighting.brightness.min(100)
         } else {
             lighting.volume_brightness()
         };
+        let button_colors = button_colors.map(|rgb| dim_key_srgb(rgb, brightness));
         let (ring_frames, ring_speed_ms) = match cue {
             CueEvent::Volume { percent } => {
                 (vec![volume_meter_frame(lighting.ring_color, percent)], 0)
@@ -370,7 +385,7 @@ pub fn render_hardware_frame(
         brightness,
         ring_frames,
         ring_speed_ms,
-        button_colors,
+        button_colors: button_colors.map(|rgb| dim_key_srgb(rgb, brightness)),
     }
 }
 
@@ -503,6 +518,8 @@ struct ActiveCue {
     event: CueEvent,
     expires_at: Instant,
     generation: u64,
+    /// Started from the app's preview button: shown even if that cue is switched off.
+    preview: bool,
 }
 
 /// Clock-driven Smart RGB indicator controller owned by the background daemon monitor loop.
@@ -604,17 +621,29 @@ impl IndicatorController {
             return false;
         }
         if let Some(current) = self.active_cue
+            && !current.preview
             && event.priority() < current.event.priority()
         {
             return false;
         }
+        self.start(event, now, false);
+        true
+    }
+
+    /// Play `event` on the station for the usual 2 seconds because the user asked to preview it.
+    /// Unlike `trigger_cue` it ignores whether the cue is enabled and what is already showing.
+    pub fn preview_cue(&mut self, event: CueEvent, now: Instant) {
+        self.start(event, now, true);
+    }
+
+    fn start(&mut self, event: CueEvent, now: Instant, preview: bool) {
         self.next_generation = self.next_generation.wrapping_add(1);
         self.active_cue = Some(ActiveCue {
             event,
             expires_at: now + CUE_HOLD,
             generation: self.next_generation,
+            preview,
         });
-        true
     }
 
     /// Reconcile an updated lighting configuration (e.g. brightness, colors, Stealth/Off toggle)
@@ -625,6 +654,7 @@ impl IndicatorController {
             self.active_cue = None;
         }
         if let Some(active) = self.active_cue
+            && !active.preview
             && !allows_cue(lighting, active.event.kind())
         {
             self.active_cue = None;
@@ -1066,7 +1096,10 @@ mod tests {
         assert!(ctrl.sync_to_device(&mut dev, &stealth).unwrap());
         assert_eq!(dev.last_brightness_raw(), Some(brightness_percent_to_raw(70)));
         let wire_btns = dev.last_button_wire_colors().unwrap();
-        assert_eq!(wire_btns[3], srgb_to_linear_led(COLOR_MIC_MUTE));
+        assert_eq!(
+            wire_btns[3],
+            srgb_to_linear_led(dim_key_srgb(COLOR_MIC_MUTE, 70))
+        );
         for i in [0, 1, 2, 4, 5] {
             assert_eq!(wire_btns[i], BUTTON_OFF_RGB, "unused Stealth key {i} must stay dark");
         }
@@ -1186,10 +1219,10 @@ mod tests {
         let restored = ctrl.current_frame(&lights);
         assert_eq!(restored.brightness, 85);
         assert_eq!(restored.ring_frames.len(), STATION_RING_LED_COUNT); // Wave = 21 frames
-        assert_eq!(restored.button_colors[0], [0, 255, 70]);
+        assert_eq!(restored.button_colors[0], dim_key_srgb([0, 255, 70], 85));
         assert_eq!(
             dev.last_button_wire_colors().unwrap()[0],
-            srgb_to_linear_led([0, 255, 70])
+            srgb_to_linear_led(dim_key_srgb([0, 255, 70], 85))
         );
 
         // Idle after delayed restoration: zero writes.
@@ -1231,7 +1264,10 @@ mod tests {
             t0
         ));
         assert_eq!(ctrl.active_cue(), None);
-        assert_eq!(ctrl.current_frame(&lights).button_colors[3], COLOR_MIC_MUTE);
+        assert_eq!(
+            ctrl.current_frame(&lights).button_colors[3],
+            dim_key_srgb(COLOR_MIC_MUTE, lights.brightness)
+        );
 
         // Confirmed physical switch to slot 2 DOES trigger ProfileSelected flash in slot 2 color!
         let t1 = t0 + Duration::from_secs(1);
@@ -1260,7 +1296,8 @@ mod tests {
         assert_eq!(ctrl.active_cue(), Some(CueEvent::RfDisconnect));
         let rf_frame = ctrl.current_frame(&lights);
         assert_eq!(
-            rf_frame.button_colors[3], FACTORY_BUTTON_COLORS[3],
+            rf_frame.button_colors[3],
+            dim_key_srgb(FACTORY_BUTTON_COLORS[3], lights.brightness),
             "stale mic mute must clear immediately on RF disconnect"
         );
         assert!(ctrl.sync_to_device(&mut dev, &lights).unwrap());
@@ -1451,5 +1488,58 @@ mod tests {
             Some(CueEvent::LowBattery { percent: 12 }),
             "unplugging below 15% fires once"
         );
+    }
+
+    #[test]
+    fn key_colors_follow_the_brightness_slider_like_the_ring() {
+        let mut lights = StationLightingConfig::default();
+        lights.set_normal_mode();
+        lights.button_colors[0] = [255, 0, 0];
+        lights.brightness = 100;
+        assert_eq!(render_hardware_frame(&lights, None, None).button_colors[0], [255, 0, 0]);
+
+        // The ring dims in hardware; keys are scaled so they emit the same share of light.
+        lights.brightness = 50;
+        let half = render_hardware_frame(&lights, None, None);
+        assert_eq!(half.brightness, 50);
+        let wire = srgb_to_linear_led(half.button_colors[0])[0] as f32;
+        assert!((wire - 127.5).abs() <= 2.0, "50% key emits half the light, got {wire}");
+
+        lights.brightness = 10;
+        let dim = render_hardware_frame(&lights, None, None).button_colors[0];
+        assert!(dim[0] < half.button_colors[0][0] && dim[0] > 0);
+        // A switched-off key stays off at any brightness.
+        assert_eq!(dim_key_srgb([0, 0, 0], 40), [0, 0, 0]);
+    }
+
+    #[test]
+    fn previews_play_disabled_cues_and_survive_config_updates_until_they_expire() {
+        let mut lights = StationLightingConfig::default();
+        lights.set_all_off_mode();
+        lights.indicators.low_battery = false;
+        let t0 = Instant::now();
+        let mut ctrl = IndicatorController::with_packet_delay(Duration::ZERO);
+
+        // A real cue that is switched off never shows...
+        assert!(!ctrl.trigger_cue(CueEvent::LowBattery { percent: 12 }, &lights, t0));
+        // ...but the user's preview does, even with the lights off.
+        ctrl.preview_cue(CueEvent::LowBattery { percent: 12 }, t0);
+        assert_eq!(ctrl.active_cue(), Some(CueEvent::LowBattery { percent: 12 }));
+        let frame = ctrl.current_frame(&lights);
+        assert!(frame.brightness > 0, "a preview must be visible on a dark station");
+
+        ctrl.on_config_updated(&lights, t0 + Duration::from_millis(500));
+        assert!(ctrl.active_cue().is_some(), "config sync must not cancel a preview");
+
+        // Any real cue may replace a preview, whatever its priority.
+        lights.set_stealth_mode();
+        lights.indicators.charging_complete = true;
+        assert!(ctrl.trigger_cue(CueEvent::ChargingComplete, &lights, t0 + Duration::from_secs(1)));
+        assert_eq!(ctrl.active_cue(), Some(CueEvent::ChargingComplete));
+
+        ctrl.preview_cue(CueEvent::MicMuted, t0 + Duration::from_secs(1));
+        assert!(!ctrl.poll_expired(t0 + Duration::from_millis(2500)));
+        assert!(ctrl.poll_expired(t0 + Duration::from_secs(3)));
+        assert_eq!(ctrl.active_cue(), None);
     }
 }
