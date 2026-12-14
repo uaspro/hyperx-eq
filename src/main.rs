@@ -3,6 +3,7 @@
 mod config;
 mod engine;
 mod hid;
+mod indicators;
 mod ipc;
 mod log;
 mod profiles;
@@ -88,15 +89,16 @@ fn main() -> ExitCode {
             cmd_set_prompt_mode(mode)
         }
         Some("--lights") | Some("lights") => {
-            let on = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("on") => true,
-                Some("off") => false,
+            let mode = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("on") => config::StationLightingMode::Normal,
+                Some("off") => config::StationLightingMode::Off,
+                Some("stealth") => config::StationLightingMode::Stealth,
                 _ => {
-                    eprintln!("Usage: hyperx-eq --lights <on|off>");
+                    eprintln!("Usage: hyperx-eq --lights <on|off|stealth>");
                     return ExitCode::FAILURE;
                 }
             };
-            cmd_set_lights(on)
+            cmd_set_lights(mode)
         }
         Some("--restart-station") | Some("restart-station") => {
             cmd_restart_station(args.get(1).is_some_and(|a| a == "--dry-run"))
@@ -236,7 +238,7 @@ fn cmd_set_prompt_mode(mode: PromptSoundMode) -> ExitCode {
     cmd_apply(false)
 }
 
-fn cmd_set_lights(enabled: bool) -> ExitCode {
+fn cmd_set_lights(mode: config::StationLightingMode) -> ExitCode {
     let mut cfg = match Config::load_or_create() {
         Ok(c) => c,
         Err(e) => {
@@ -244,7 +246,20 @@ fn cmd_set_lights(enabled: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    cfg.lighting.all_lights_enabled = enabled;
+    let desc = match mode {
+        config::StationLightingMode::Normal => {
+            cfg.lighting.set_normal_mode();
+            "enabled"
+        }
+        config::StationLightingMode::Off => {
+            cfg.lighting.set_all_off_mode();
+            "fully disabled"
+        }
+        config::StationLightingMode::Stealth => {
+            cfg.lighting.set_stealth_mode();
+            "set to Stealth mode"
+        }
+    };
     if let Err(e) = cfg.save() {
         eprintln!("Failed to save config: {e}");
         return ExitCode::FAILURE;
@@ -258,19 +273,13 @@ fn cmd_set_lights(enabled: bool) -> ExitCode {
     )
     .is_ok()
     {
-        println!(
-            "Station lights {} (synced via daemon).",
-            if enabled { "enabled" } else { "fully disabled" }
-        );
+        println!("Station lights {desc} (synced via daemon).");
         return ExitCode::SUCCESS;
     }
     match HidDevice::open_alpha2() {
         Ok(mut dev) => match apply_station_lighting(&mut dev, &cfg.lighting) {
             Ok(()) => {
-                println!(
-                    "Station lights {}.",
-                    if enabled { "enabled" } else { "fully disabled" }
-                );
+                println!("Station lights {desc}.");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -682,7 +691,7 @@ fn print_help() {
            hyperx-eq --slot <1|2|3>        Switch active onboard EQ slot without rewriting flash\n\
            hyperx-eq --restore-backup      Restore this headset's original pre-overwrite onboard EQ backup\n\
            hyperx-eq --prompt-mode <tone|voice>  Switch headset prompt sound mode\n\
-           hyperx-eq --lights <on|off>     Enable or fully disable all base station lights\n\
+           hyperx-eq --lights <on|off|stealth>  Enable, disable, or set base station lights to Stealth\n\
            hyperx-eq --restart-station     Restart the base station's USB devices, like replugging it (admin)\n\
            hyperx-eq --install-startup     Register hyperx-eq to start silently on Windows login\n\
            hyperx-eq --uninstall-startup   Remove Windows login startup entry\n\

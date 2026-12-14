@@ -5,10 +5,11 @@ use crate::config::{
     Config, StationLightingConfig, import_preset_from_ngenuity, ngenuity_preferences_path,
 };
 use crate::engine::{
-    AudioChange, EngineError, MicrophoneChange, apply_station_lighting, query_device_info,
-    read_live_audio, set_audio, show_volume_on_ring,
+    AudioChange, EngineError, MicrophoneChange, query_battery, query_device_info, read_live_audio,
+    set_audio,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
+use crate::indicators::{CueKind, IndicatorController, allows_cue};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
     OnboardProfilesState, serve_pipe, wake_pipe_for_shutdown,
@@ -88,6 +89,7 @@ const IDM_SLOT_1: usize = 1010;
 const IDM_SLOT_2: usize = 1011;
 const IDM_SLOT_3: usize = 1012;
 const IDM_LOCK_PROFILE: usize = 1013;
+const IDM_SHOW_BATTERY: usize = 1014;
 const PROFILE_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,8 @@ struct SharedState {
     pending_audio: Mutex<Option<PendingAudio>>,
     next_profile_id: AtomicU64,
     pending_profile: Mutex<Option<PendingProfileOp>>,
+    next_battery_cue_id: AtomicU64,
+    pending_battery_cue: Mutex<Option<PendingBatteryCue>>,
     /// Deferred per-slot curve edits (preserved across headset sleep until applied to that slot).
     deferred_slot_writes: Mutex<[Option<PendingSlotWrite>; ONBOARD_EQ_SLOT_COUNT]>,
     /// Explicit slot selection requested via `UpdateConfig` when `onboard_slot` changed.
@@ -164,6 +168,12 @@ struct PendingAudio {
     id: u64,
     change: AudioChange,
     microphone_session: Option<u64>,
+    start_before: Instant,
+    reply: mpsc::Sender<IpcResponse>,
+}
+
+struct PendingBatteryCue {
+    id: u64,
     start_before: Instant,
     reply: mpsc::Sender<IpcResponse>,
 }
@@ -260,6 +270,8 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         pending_audio: Mutex::new(None),
         next_profile_id: AtomicU64::new(1),
         pending_profile: Mutex::new(None),
+        next_battery_cue_id: AtomicU64::new(1),
+        pending_battery_cue: Mutex::new(None),
         deferred_slot_writes: Mutex::new([None, None, None]),
         explicit_select_slot: Mutex::new(None),
         resumed_at: Mutex::new(None),
@@ -474,6 +486,7 @@ fn handle_ipc_request(
         ),
         IpcRequest::RestoreOnboardBackup => request_profile_op(shared, ProfileOp::RestoreBackup),
         IpcRequest::RefreshProfiles => request_profile_op(shared, ProfileOp::Refresh),
+        IpcRequest::ShowBatteryCue => request_battery_cue(shared),
         IpcRequest::SetPlaybackVolume { percent } => {
             request_audio_change(shared, AudioChange::PlaybackVolume { percent }, None)
         }
@@ -804,6 +817,58 @@ fn reject_pending_profile(shared: &SharedState, message: &str) {
     }
 }
 
+fn reject_pending_battery_cue(shared: &SharedState, message: &str) {
+    if let Some(pending) = shared.pending_battery_cue.lock().unwrap().take() {
+        let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
+    }
+}
+
+fn request_battery_cue(shared: &SharedState) -> IpcResponse {
+    if shared.paused_until.lock().unwrap().is_some() {
+        return IpcResponse::Error("The base station is restarting".to_owned());
+    }
+    {
+        let st = shared.daemon_state.lock().unwrap();
+        if !st.connection.audio_is_live() {
+            return IpcResponse::Error(
+                "Connect the headset to check battery on the base station".to_owned(),
+            );
+        }
+        if !allows_cue(&st.config.lighting, CueKind::BatteryCheck) {
+            return IpcResponse::Error(
+                "Enable the Battery check indicator in Lights first".to_owned(),
+            );
+        }
+    }
+    let id = shared.next_battery_cue_id.fetch_add(1, Ordering::Relaxed);
+    let (reply, result) = mpsc::channel();
+    let replaced = shared
+        .pending_battery_cue
+        .lock()
+        .unwrap()
+        .replace(PendingBatteryCue {
+            id,
+            start_before: Instant::now() + AUDIO_START_LIMIT,
+            reply,
+        });
+    if let Some(old) = replaced {
+        let _ = old.reply.send(IpcResponse::Error(
+            "Superseded by a newer battery check request".to_owned(),
+        ));
+    }
+    shared.wake();
+    match result.recv_timeout(AUDIO_REPLY_LIMIT) {
+        Ok(resp) => resp,
+        Err(_) => {
+            let mut slot = shared.pending_battery_cue.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+            }
+            IpcResponse::Error("Could not show battery on the base station".to_owned())
+        }
+    }
+}
+
 fn reject_pending_audio(shared: &SharedState, message: &str) {
     if let Some(pending) = shared.pending_audio.lock().unwrap().take() {
         let _ = pending.reply.send(IpcResponse::Error(message.to_owned()));
@@ -824,6 +889,7 @@ fn invalidate_live_audio(shared: &SharedState, message: &str) {
     *shared.explicit_select_slot.lock().unwrap() = None;
     reject_pending_audio(shared, message);
     reject_pending_profile(shared, message);
+    reject_pending_battery_cue(shared, message);
 }
 
 fn unix_now() -> u64 {
@@ -878,22 +944,35 @@ pub fn spawn_or_focus_ui() {
     }
 }
 
-/// How long the volume level stays on the station's volume circle after the last change.
-const VOLUME_DISPLAY_HOLD: Duration = Duration::from_secs(2);
+fn sync_indicators(
+    dev: &mut HidDevice,
+    indicators: &mut IndicatorController,
+    lighting: &StationLightingConfig,
+    last_brightness: &mut Option<u8>,
+    shared: &Arc<SharedState>,
+) -> Result<(), EngineError> {
+    let written = indicators.sync_to_device(dev, lighting)?;
+    if written {
+        let br = indicators.current_frame(lighting).brightness;
+        *last_brightness = Some(br);
+        if let Ok(mut st) = shared.daemon_state.lock() {
+            st.led_brightness = Some(br);
+        }
+    }
+    Ok(())
+}
 
 fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     let wake_event = shared.wake_event as HANDLE;
     let backup_dir = Config::backup_dir();
     let mut controller = ProfileSyncController::new();
+    let mut indicators = IndicatorController::new();
     let mut device: Option<HidDevice> = None;
     let mut last_battery: Option<BatteryInfo> = None;
     let mut last_prompt: Option<PromptSoundMode> = None;
     let mut last_brightness: Option<u8> = None;
-    let mut last_applied_lighting: Option<StationLightingConfig> = None;
     let mut last_synced_config: Option<Config> = None;
     let mut last_device_info: Option<crate::protocol::DeviceInfo> = None;
-    // Set while the volume circle shows the volume level instead of its lighting effect.
-    let mut volume_shown_until: Option<Instant> = None;
     let mut failures: u32 = 0;
     let mut station_timeouts: u32 = 0;
 
@@ -917,10 +996,10 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
         let explicit_select = shared.explicit_select_slot.lock().unwrap().take();
 
         let force = shared.force_reapply.swap(false, Ordering::AcqRel);
-        if volume_shown_until.take().is_some() {
-            // Put the configured circle effect back below.
-            last_applied_lighting = None;
+        if force {
+            indicators.invalidate_hardware_cache();
         }
+        indicators.on_config_updated(&cfg.lighting, Instant::now());
 
         let paused = {
             let mut until = shared.paused_until.lock().unwrap();
@@ -936,8 +1015,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 log_info!("Released the base station so it can be restarted");
             }
             controller.reset_connection(false);
+            indicators.on_usb_disconnected();
             last_device_info = None;
-            last_applied_lighting = None;
             last_synced_config = None;
             failures = 0;
             station_timeouts = 0;
@@ -963,8 +1042,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             invalidate_live_audio(&shared, "Waiting for the base station");
             device = None;
             controller.reset_connection(false);
+            indicators.on_usb_disconnected();
             last_device_info = None;
-            last_applied_lighting = None;
             last_synced_config = None;
             let mut st = shared.daemon_state.lock().unwrap();
             st.last_message = "Waiting for the base station".to_owned();
@@ -984,13 +1063,15 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     );
                     device = Some(dev);
                     controller.reset_connection(false);
+                    indicators.on_usb_disconnected();
                     last_device_info = None;
-                    last_applied_lighting = None;
                     last_synced_config = None;
                 }
                 Err(HidError::NotFound) => {
                     reject_pending_audio(&shared, "Headset base station not detected");
                     reject_pending_profile(&shared, "Headset base station not detected");
+                    reject_pending_battery_cue(&shared, "Headset base station not detected");
+                    indicators.on_usb_disconnected();
                     let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
                         &shared,
@@ -1017,6 +1098,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     let msg = format!("HID error: {e}");
                     reject_pending_audio(&shared, &msg);
                     reject_pending_profile(&shared, &msg);
+                    reject_pending_battery_cue(&shared, &msg);
+                    indicators.on_usb_disconnected();
                     let profiles = controller.state_snapshot(&cfg, false);
                     update_all_state(
                         &shared,
@@ -1059,6 +1142,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     last_brightness = None;
                     last_synced_config = None;
                     controller.reset_connection(true);
+                    indicators.on_usb_disconnected();
                     st.battery = None;
                     st.playback_volume = None;
                     st.playback_muted = None;
@@ -1090,9 +1174,43 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     match set_audio(dev, pending.change) {
                         Ok(audio) => {
                             handled_audio = true;
+                            let now = Instant::now();
+                            let prev_mix = shared.daemon_state.lock().unwrap().chat_mix_level;
+                            let prev_vol = shared.daemon_state.lock().unwrap().playback_volume;
+                            let new_vol = playback_volume_raw_to_percent(audio.playback_level);
                             let mut st = shared.daemon_state.lock().unwrap();
                             update_audio_state(&mut st, &audio);
-                            IpcResponse::State(Box::new(st.clone()))
+                            let snapshot = st.clone();
+                            drop(st);
+
+                            indicators.on_live_audio_confirmed(&audio, &cfg.lighting, now);
+                            match pending.change {
+                                AudioChange::PlaybackVolume { .. } if prev_vol != Some(new_vol) => {
+                                    indicators.on_volume_changed(new_vol, &cfg.lighting, now);
+                                }
+                                AudioChange::ChatMix { .. }
+                                    if prev_mix != Some(audio.chat_mix_level) =>
+                                {
+                                    indicators.on_chat_mix_changed(
+                                        audio.chat_mix_level,
+                                        &cfg.lighting,
+                                        now,
+                                    );
+                                }
+                                _ => {}
+                            }
+                            if let Err(EngineError::Hid(HidError::Disconnected)) = sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            ) {
+                                invalidate_live_audio(&shared, "The base station disconnected");
+                                let _ = pending.reply.send(IpcResponse::State(Box::new(snapshot)));
+                                return Err(EngineError::Hid(HidError::Disconnected));
+                            }
+                            IpcResponse::State(Box::new(snapshot))
                         }
                         Err(EngineError::Hid(HidError::Disconnected)) => {
                             invalidate_live_audio(&shared, "The base station disconnected");
@@ -1210,6 +1328,29 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 &mut last_brightness,
                                 &mut last_synced_config,
                             );
+                            let now = Instant::now();
+                            if outcome.snapshot.rf_connected {
+                                if let Some(audio) = &outcome.snapshot.audio_settings {
+                                    indicators.on_live_audio_confirmed(audio, &cfg.lighting, now);
+                                }
+                                indicators.on_profile_confirmed(
+                                    outcome.profiles.active_cue,
+                                    &cfg.lighting,
+                                    now,
+                                );
+                                if let Some(b) = outcome.snapshot.battery {
+                                    indicators.on_battery_observed(b, &cfg.lighting, now);
+                                }
+                            } else {
+                                indicators.on_rf_disconnected(&cfg.lighting, now);
+                            }
+                            let _ = sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            );
                             let st = shared.daemon_state.lock().unwrap().clone();
                             let _ = pending_profile.reply.send(IpcResponse::State(Box::new(st)));
                             return Ok(None);
@@ -1236,43 +1377,93 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 }
             }
 
+            // Handle on-demand Battery check cue request from the app or tray.
+            let pending_bat = shared.pending_battery_cue.lock().unwrap().take();
+            if let Some(pending_bat) = pending_bat {
+                let live = shared.daemon_state.lock().unwrap().connection.audio_is_live();
+                let resp = if Instant::now() >= pending_bat.start_before
+                    || shared.resumed_at.lock().unwrap().is_some()
+                    || shared.paused_until.lock().unwrap().is_some()
+                    || !live
+                {
+                    IpcResponse::Error(
+                        "Connect the headset to check battery on the base station".to_owned(),
+                    )
+                } else if !allows_cue(&cfg.lighting, CueKind::BatteryCheck) {
+                    IpcResponse::Error(
+                        "Enable the Battery check indicator in Lights first".to_owned(),
+                    )
+                } else if let Some(bat) = query_battery(dev).or(last_battery) {
+                    last_battery = Some(bat);
+                    if let Ok(mut st) = shared.daemon_state.lock() {
+                        st.battery = Some(BatteryInfoDto::from(bat));
+                        st.last_sync_unix_seconds = Some(unix_now());
+                    }
+                    let now = Instant::now();
+                    indicators.on_battery_check(bat.percent, &cfg.lighting, now);
+                    match sync_indicators(
+                        dev,
+                        &mut indicators,
+                        &cfg.lighting,
+                        &mut last_brightness,
+                        &shared,
+                    ) {
+                        Ok(()) => IpcResponse::Ok(format!(
+                            "Showing battery ({}%) on base station",
+                            bat.percent
+                        )),
+                        Err(EngineError::Hid(HidError::Disconnected)) => {
+                            invalidate_live_audio(&shared, "The base station disconnected");
+                            let _ = pending_bat.reply.send(IpcResponse::Error(
+                                "The base station disconnected".to_owned(),
+                            ));
+                            return Err(EngineError::Hid(HidError::Disconnected));
+                        }
+                        Err(e) => IpcResponse::Error(format!(
+                            "Could not show battery on the base station: {e}"
+                        )),
+                    }
+                } else {
+                    IpcResponse::Error("Headset battery status is not available yet".to_owned())
+                };
+                let _ = pending_bat.reply.send(resp);
+                if live
+                    && !force
+                    && explicit_select.is_none()
+                    && !controller.has_pending_writes()
+                    && last_synced_config.as_ref() == Some(&cfg)
+                {
+                    return Ok(None);
+                }
+            }
+
             // Fast path: live audio edit with unchanged config and lighting needs no full EQ re-sync.
             if handled_audio
                 && !force
                 && explicit_select.is_none()
                 && !controller.has_pending_writes()
                 && last_synced_config.as_ref() == Some(&cfg)
-                && last_applied_lighting.as_ref() == Some(&cfg.lighting)
                 && shared.daemon_state.lock().unwrap().connection.audio_is_live()
             {
                 return Ok(None);
             }
 
             // Lights belong to the station and can be set while the headset sleeps.
-            if force || last_applied_lighting.as_ref() != Some(&cfg.lighting) {
-                match apply_station_lighting(dev, &cfg.lighting) {
-                    Ok(()) => {
-                        last_applied_lighting = Some(cfg.lighting.clone());
-                        last_brightness = Some(if cfg.lighting.is_fully_off() {
-                            0
-                        } else {
-                            cfg.lighting.brightness
-                        });
-                        log_info!(
-                            "Synced station lighting (all_on={}, brightness={}%, ring_on={}, buttons_on={})",
-                            cfg.lighting.all_lights_enabled,
-                            cfg.lighting.brightness,
-                            cfg.lighting.ring_enabled,
-                            cfg.lighting.buttons_enabled
-                        );
-                    }
-                    Err(EngineError::Hid(HidError::Disconnected)) => {
-                        log_info!("Base station disconnected during lighting sync");
-                        return Err(EngineError::Hid(HidError::Disconnected));
-                    }
-                    Err(e) => {
-                        log_warn!("Station lighting sync warning: {e}");
-                    }
+            // `sync_indicators` diffs against the last written frame so idle passes write 0 packets.
+            match sync_indicators(
+                dev,
+                &mut indicators,
+                &cfg.lighting,
+                &mut last_brightness,
+                &shared,
+            ) {
+                Ok(()) => {}
+                Err(EngineError::Hid(HidError::Disconnected)) => {
+                    log_info!("Base station disconnected during lighting sync");
+                    return Err(EngineError::Hid(HidError::Disconnected));
+                }
+                Err(e) => {
+                    log_warn!("Station lighting sync warning: {e}");
                 }
             }
             controller
@@ -1295,7 +1486,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 {
                     log_error!("Failed to save synced profile config: {e}");
                 }
-                apply_sync_outcome_to_state(
+                let next_wait = apply_sync_outcome_to_state(
                     &shared,
                     hwnd_usize,
                     &cfg,
@@ -1304,22 +1495,59 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     &mut last_prompt,
                     &mut last_brightness,
                     &mut last_synced_config,
-                )
+                );
+                let now = Instant::now();
+                if outcome.snapshot.rf_connected {
+                    if let Some(audio) = &outcome.snapshot.audio_settings {
+                        indicators.on_live_audio_confirmed(audio, &cfg.lighting, now);
+                    }
+                    indicators.on_profile_confirmed(
+                        outcome.profiles.active_cue,
+                        &cfg.lighting,
+                        now,
+                    );
+                    if let Some(b) = outcome.snapshot.battery {
+                        indicators.on_battery_observed(b, &cfg.lighting, now);
+                    }
+                } else {
+                    indicators.on_rf_disconnected(&cfg.lighting, now);
+                }
+                if let Some(dev) = device.as_mut()
+                    && let Err(EngineError::Hid(HidError::Disconnected)) = sync_indicators(
+                        dev,
+                        &mut indicators,
+                        &cfg.lighting,
+                        &mut last_brightness,
+                        &shared,
+                    )
+                {
+                    log_info!("Base station disconnected during indicator update");
+                    invalidate_live_audio(&shared, "The base station disconnected");
+                    device = None;
+                    controller.reset_connection(false);
+                    indicators.on_usb_disconnected();
+                    last_device_info = None;
+                    last_battery = None;
+                    last_synced_config = None;
+                    continue;
+                }
+                next_wait
             }
             Err(EngineError::Hid(HidError::Disconnected)) => {
                 log_info!("Base station disconnected");
                 invalidate_live_audio(&shared, "The base station disconnected");
                 device = None;
                 controller.reset_connection(false);
+                indicators.on_usb_disconnected();
                 last_device_info = None;
                 last_battery = None;
-                last_applied_lighting = None;
                 last_synced_config = None;
                 continue;
             }
             Err(e) => {
                 reject_pending_audio(&shared, &e.to_string());
                 reject_pending_profile(&shared, &e.to_string());
+                reject_pending_battery_cue(&shared, &e.to_string());
                 failures += 1;
                 let delay = retry_delay(failures);
                 // A query that gets no answer is not a lost device: reopening the handle and
@@ -1327,8 +1555,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 if matches!(e, EngineError::Hid(HidError::Io { .. })) {
                     device = None;
                     controller.reset_connection(false);
+                    indicators.on_usb_disconnected();
                     last_device_info = None;
-                    last_applied_lighting = None;
                     last_synced_config = None;
                 }
                 if failures <= 5 || failures.is_multiple_of(10) {
@@ -1383,7 +1611,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             }
         };
 
-        // Zero-CPU wait on HID input pipe + wake signal
+        // Zero-CPU wait on HID input pipe + wake signal + cue expiration deadline
         loop {
             if shared.stop_flag.load(Ordering::Acquire) {
                 break;
@@ -1391,7 +1619,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             let Some(dev) = device.as_mut() else {
                 break;
             };
-            let timeout_ms = volume_shown_until.map_or(wait_ms, |until| {
+            let timeout_ms = indicators.next_deadline().map_or(wait_ms, |until| {
                 (until.saturating_duration_since(Instant::now()).as_millis() as u32).min(wait_ms)
             });
             match dev.wait_notification_or_signal(wake_event, timeout_ms) {
@@ -1429,6 +1657,30 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         }
                         unsafe { PostMessageW(hwnd_usize as HWND, WM_STATUS_UPDATE, 0, 0) };
                     }
+                    if indicators.on_battery_observed(b, &cfg.lighting, Instant::now()) {
+                        match sync_indicators(
+                            dev,
+                            &mut indicators,
+                            &cfg.lighting,
+                            &mut last_brightness,
+                            &shared,
+                        ) {
+                            Ok(()) => {}
+                            Err(EngineError::Hid(HidError::Disconnected)) => {
+                                invalidate_live_audio(&shared, "The base station disconnected");
+                                device = None;
+                                controller.reset_connection(false);
+                                indicators.on_usb_disconnected();
+                                last_device_info = None;
+                                last_battery = None;
+                                last_synced_config = None;
+                                break;
+                            }
+                            Err(e) => {
+                                log_warn!("Showing battery indicator failed: {e}");
+                            }
+                        }
+                    }
                     continue;
                 }
                 Ok(WaitEvent::Notification(Notification::PlaybackLevelChanged { level })) => {
@@ -1436,26 +1688,28 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         st.playback_volume = Some(level);
                         st.last_sync_unix_seconds = Some(unix_now());
                     }
-                    if cfg.lighting.shows_volume() {
-                        match show_volume_on_ring(dev, &cfg.lighting, level) {
-                            Ok(()) => {
-                                volume_shown_until = Some(Instant::now() + VOLUME_DISPLAY_HOLD);
-                            }
+                    if indicators.on_volume_changed(level, &cfg.lighting, Instant::now()) {
+                        match sync_indicators(
+                            dev,
+                            &mut indicators,
+                            &cfg.lighting,
+                            &mut last_brightness,
+                            &shared,
+                        ) {
+                            Ok(()) => {}
                             Err(EngineError::Hid(HidError::Disconnected)) => {
                                 log_info!("Base station disconnected while showing the volume");
                                 invalidate_live_audio(&shared, "The base station disconnected");
                                 device = None;
                                 controller.reset_connection(false);
+                                indicators.on_usb_disconnected();
                                 last_device_info = None;
                                 last_battery = None;
-                                last_applied_lighting = None;
                                 last_synced_config = None;
                                 break;
                             }
                             Err(e) => {
                                 log_warn!("Showing the volume on the station failed: {e}");
-                                // The circle may be half drawn; repaint it with the lighting effect.
-                                volume_shown_until = Some(Instant::now());
                             }
                         }
                     }
@@ -1474,6 +1728,30 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         if let Ok(mut st) = shared.daemon_state.lock() {
                             st.chat_mix_level = Some(level);
                             st.last_sync_unix_seconds = Some(unix_now());
+                        }
+                        if indicators.on_chat_mix_changed(level, &cfg.lighting, Instant::now()) {
+                            match sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            ) {
+                                Ok(()) => {}
+                                Err(EngineError::Hid(HidError::Disconnected)) => {
+                                    invalidate_live_audio(&shared, "The base station disconnected");
+                                    device = None;
+                                    controller.reset_connection(false);
+                                    indicators.on_usb_disconnected();
+                                    last_device_info = None;
+                                    last_battery = None;
+                                    last_synced_config = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    log_warn!("Showing Game/Chat mix indicator failed: {e}");
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1499,6 +1777,33 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 &mut shared.daemon_state.lock().unwrap(),
                                 &audio,
                             );
+                            indicators.on_live_audio_confirmed(
+                                &audio,
+                                &cfg.lighting,
+                                Instant::now(),
+                            );
+                            match sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            ) {
+                                Ok(()) => {}
+                                Err(EngineError::Hid(HidError::Disconnected)) => {
+                                    invalidate_live_audio(&shared, "The base station disconnected");
+                                    device = None;
+                                    controller.reset_connection(false);
+                                    indicators.on_usb_disconnected();
+                                    last_device_info = None;
+                                    last_battery = None;
+                                    last_synced_config = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    log_warn!("Updating microphone indicator failed: {e}");
+                                }
+                            }
                         }
                         Err(e) => {
                             log_warn!("Microphone status refresh failed: {e}");
@@ -1524,6 +1829,21 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                         unsafe { WaitForSingleObject(wake_event, 400) };
                     } else {
                         invalidate_live_audio(&shared, "The headset lost its wireless connection");
+                        indicators.on_rf_disconnected(&cfg.lighting, Instant::now());
+                        if let Err(EngineError::Hid(HidError::Disconnected)) = sync_indicators(
+                            dev,
+                            &mut indicators,
+                            &cfg.lighting,
+                            &mut last_brightness,
+                            &shared,
+                        ) {
+                            device = None;
+                            controller.reset_connection(false);
+                            indicators.on_usb_disconnected();
+                            last_device_info = None;
+                            last_battery = None;
+                            last_synced_config = None;
+                        }
                     }
                     break;
                 }
@@ -1565,6 +1885,37 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 &mut last_brightness,
                                 &mut last_synced_config,
                             );
+                            let now = Instant::now();
+                            if let Some(audio) = &outcome.snapshot.audio_settings {
+                                indicators.on_live_audio_confirmed(audio, &cfg.lighting, now);
+                            }
+                            indicators.on_profile_confirmed(
+                                outcome.profiles.active_cue,
+                                &cfg.lighting,
+                                now,
+                            );
+                            match sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            ) {
+                                Ok(()) => {}
+                                Err(EngineError::Hid(HidError::Disconnected)) => {
+                                    invalidate_live_audio(&shared, "The base station disconnected");
+                                    device = None;
+                                    controller.reset_connection(false);
+                                    indicators.on_usb_disconnected();
+                                    last_device_info = None;
+                                    last_battery = None;
+                                    last_synced_config = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    log_warn!("Showing profile switch indicator failed: {e}");
+                                }
+                            }
                             continue;
                         }
                         Err(e) => {
@@ -1579,15 +1930,31 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     break;
                 }
                 Ok(WaitEvent::Timeout) => {
-                    if volume_shown_until.is_some_and(|until| Instant::now() >= until) {
-                        volume_shown_until = None;
-                        match apply_station_lighting(dev, &cfg.lighting) {
+                    if indicators.poll_expired(Instant::now()) {
+                        match sync_indicators(
+                            dev,
+                            &mut indicators,
+                            &cfg.lighting,
+                            &mut last_brightness,
+                            &shared,
+                        ) {
                             Ok(()) => continue,
+                            Err(EngineError::Hid(HidError::Disconnected)) => {
+                                invalidate_live_audio(&shared, "The base station disconnected");
+                                device = None;
+                                controller.reset_connection(false);
+                                indicators.on_usb_disconnected();
+                                last_device_info = None;
+                                last_battery = None;
+                                last_synced_config = None;
+                                break;
+                            }
                             Err(e) => {
-                                log_warn!("Restoring station lighting after the volume display failed: {e}");
-                                last_applied_lighting = None;
+                                log_warn!("Restoring station lighting after cue failed: {e}");
                             }
                         }
+                    } else if indicators.next_deadline().is_some() {
+                        continue;
                     }
                     break;
                 }
@@ -1596,9 +1963,9 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     invalidate_live_audio(&shared, "The base station disconnected");
                     device = None;
                     controller.reset_connection(false);
+                    indicators.on_usb_disconnected();
                     last_device_info = None;
                     last_battery = None;
-                    last_applied_lighting = None;
                     last_synced_config = None;
                     break;
                 }
@@ -1607,8 +1974,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     invalidate_live_audio(&shared, "The base station connection needs to refresh");
                     device = None;
                     controller.reset_connection(false);
+                    indicators.on_usb_disconnected();
                     last_device_info = None;
-                    last_applied_lighting = None;
                     last_synced_config = None;
                     break;
                 }
@@ -1617,6 +1984,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
     }
     reject_pending_audio(&shared, "The background service is stopping");
     reject_pending_profile(&shared, "The background service is stopping");
+    reject_pending_battery_cue(&shared, "The background service is stopping");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1866,7 +2234,16 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
         Ok(s) => s.headline.clone(),
         Err(_) => "HyperX EQ".to_string(),
     };
-    let (eq_enabled, lock_profile, active_slot, slot_labels, supported_slots, live, mic) = ctx
+    let (
+        eq_enabled,
+        lock_profile,
+        active_slot,
+        slot_labels,
+        supported_slots,
+        live,
+        mic,
+        can_show_battery,
+    ) = ctx
         .shared
         .daemon_state
         .lock()
@@ -1886,6 +2263,9 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                 format!("Slot 2: {}", s.config.slot_name(2)),
                 format!("Slot 3: {}", s.config.slot_name(3)),
             ];
+            let can_show_battery = live
+                && s.battery.is_some()
+                && allows_cue(&s.config.lighting, CueKind::BatteryCheck);
             (
                 s.config.enabled,
                 s.config.lock_active_profile,
@@ -1894,6 +2274,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                 supported,
                 live,
                 s.live_microphone(),
+                can_show_battery,
             )
         })
         .unwrap_or((
@@ -1908,6 +2289,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             ONBOARD_EQ_SLOT_COUNT as u8,
             false,
             None,
+            false,
         ));
     let (mic_label, mic_action) = tray_microphone_action(mic);
 
@@ -1976,6 +2358,12 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             IDM_MICROPHONE,
             to_wide(mic_label).as_ptr(),
         );
+        AppendMenuW(
+            hmenu,
+            MF_STRING | if can_show_battery { 0 } else { MF_GRAYED },
+            IDM_SHOW_BATTERY,
+            to_wide("Show Battery on Station").as_ptr(),
+        );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             hmenu,
@@ -2039,6 +2427,19 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                         null_mut(),
                         to_wide(&message).as_ptr(),
                         to_wide("HyperX EQ profiles").as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            });
+        } else if selected == IDM_SHOW_BATTERY {
+            let shared = Arc::clone(&ctx.shared);
+            thread::spawn(move || {
+                if let IpcResponse::Error(message) = request_battery_cue(&shared) {
+                    log_warn!("Tray battery check cue failed: {message}");
+                    MessageBoxW(
+                        null_mut(),
+                        to_wide(&message).as_ptr(),
+                        to_wide("HyperX EQ station indicators").as_ptr(),
                         MB_OK | MB_ICONWARNING,
                     );
                 }
@@ -2468,6 +2869,8 @@ mod tests {
             pending_audio: Mutex::new(None),
             next_profile_id: AtomicU64::new(1),
             pending_profile: Mutex::new(None),
+            next_battery_cue_id: AtomicU64::new(1),
+            pending_battery_cue: Mutex::new(None),
             deferred_slot_writes: Mutex::new([None, None, None]),
             explicit_select_slot: Mutex::new(None),
             resumed_at: Mutex::new(None),
@@ -2708,5 +3111,49 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].slot, 1);
         assert_eq!(writes[0].gains_db, [3.5; 10]);
+    }
+
+    #[test]
+    fn battery_cue_request_checks_live_and_opt_in_and_cancels_on_disconnect() {
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        sleeping
+            .daemon_state
+            .lock()
+            .unwrap()
+            .config
+            .lighting
+            .indicators
+            .battery_check = true;
+        assert!(matches!(
+            request_battery_cue(&sleeping),
+            IpcResponse::Error(_)
+        ));
+        assert!(sleeping.pending_battery_cue.lock().unwrap().is_none());
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+
+        let live = make_shared(ConnectionState::Active);
+        // Default battery_check is false (opt-in): rejected before queuing.
+        assert!(matches!(
+            request_battery_cue(&live),
+            IpcResponse::Error(ref msg) if msg.contains("Battery check")
+        ));
+        assert!(live.pending_battery_cue.lock().unwrap().is_none());
+
+        // Enable battery_check in Stealth mode, enqueue, then disconnect -> rejects without replay.
+        {
+            let mut st = live.daemon_state.lock().unwrap();
+            st.config.lighting.set_stealth_mode();
+            st.config.lighting.indicators.battery_check = true;
+        }
+        let worker_shared = Arc::clone(&live);
+        let handle = thread::spawn(move || request_battery_cue(&worker_shared));
+        while live.pending_battery_cue.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        invalidate_live_audio(&live, "The base station disconnected");
+        let resp = handle.join().unwrap();
+        assert!(matches!(resp, IpcResponse::Error(ref msg) if msg.contains("disconnected")));
+        assert!(live.pending_battery_cue.lock().unwrap().is_none());
+        unsafe { CloseHandle(live.wake_event as HANDLE) };
     }
 }

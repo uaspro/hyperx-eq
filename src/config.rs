@@ -76,14 +76,124 @@ pub enum RingLightMode {
     ColorCycle,
 }
 
+/// Effective base lighting mode for the control station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationLightingMode {
+    /// Normal decorative lighting (configured ring effect, 6 button colors, and brightness).
+    Normal,
+    /// Station stays completely dark at rest; enabled cues briefly wake the LEDs for 2 seconds.
+    Stealth,
+    /// Station stays dark; only legacy `volume_display` (if enabled) lights the ring.
+    Off,
+}
+
+/// Default 1-based station key positions for Smart RGB key indicators.
+/// Stored as physical key numbers (`1..=6`) rather than fixed function names so remapped
+/// buttons never display misleading labels.
+pub const DEFAULT_MIC_MUTE_KEY: u8 = 4;
+pub const DEFAULT_SIDETONE_KEY: u8 = 3;
+
+/// Per-event Smart RGB indicator controls, kept strictly separate from permanent lighting colors
+/// and effects. Every newly introduced cue is opt-in (`false` by default); `volume` defaults to
+/// `true` in normal lights-on mode to preserve existing volume feedback on upgrade.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartIndicatorsConfig {
+    /// Show volume changes on the ring while station lights are on.
+    /// (Lights-off and Stealth use `StationLightingConfig::volume_display`.)
+    #[serde(default = "default_true")]
+    pub volume: bool,
+    /// Indicate confirmed microphone input mute in red on `mic_mute_key`.
+    #[serde(default)]
+    pub mic_mute: bool,
+    /// Indicate confirmed sidetone (monitoring) in purple on `sidetone_key`.
+    #[serde(default)]
+    pub sidetone: bool,
+    /// Hold Mic mute and Sidetone key indicators steady in normal lights-on mode instead of
+    /// showing a brief 2-second cue. Always ignored in Stealth mode to avoid light leakage.
+    #[serde(default = "default_true")]
+    pub steady_in_normal: bool,
+    /// Show opposing Game/Chat balance segments on the ring when mix changes.
+    #[serde(default)]
+    pub chat_mix: bool,
+    /// Briefly flash the ring in the selected slot's color on a confirmed onboard profile change.
+    #[serde(default)]
+    pub profile_switch: bool,
+    /// Allow showing a proportional green battery ring on demand from the app or tray.
+    #[serde(default)]
+    pub battery_check: bool,
+    /// Briefly pulse amber on the ring when charge drops below 15% while not charging.
+    #[serde(default)]
+    pub low_battery: bool,
+    /// Show a short link-loss cue on the ring when wireless RF drops while USB stays connected.
+    #[serde(default)]
+    pub rf_disconnect: bool,
+    /// Briefly show a green cue on the ring on a genuine charging transition to 100%.
+    #[serde(default)]
+    pub charging_complete: bool,
+    /// 1-based station key (`1..=6`) for the Mic mute indicator.
+    #[serde(default = "default_mic_mute_key")]
+    pub mic_mute_key: u8,
+    /// 1-based station key (`1..=6`) for the Sidetone indicator.
+    #[serde(default = "default_sidetone_key")]
+    pub sidetone_key: u8,
+}
+
+fn default_mic_mute_key() -> u8 {
+    DEFAULT_MIC_MUTE_KEY
+}
+
+fn default_sidetone_key() -> u8 {
+    DEFAULT_SIDETONE_KEY
+}
+
+impl Default for SmartIndicatorsConfig {
+    fn default() -> Self {
+        Self {
+            volume: true,
+            mic_mute: false,
+            sidetone: false,
+            steady_in_normal: true,
+            chat_mix: false,
+            profile_switch: false,
+            battery_check: false,
+            low_battery: false,
+            rf_disconnect: false,
+            charging_complete: false,
+            mic_mute_key: default_mic_mute_key(),
+            sidetone_key: default_sidetone_key(),
+        }
+    }
+}
+
+impl SmartIndicatorsConfig {
+    pub fn sanitized(self) -> Self {
+        Self {
+            mic_mute_key: self.mic_mute_key.clamp(1, STATION_BUTTON_COUNT as u8),
+            sidetone_key: self.sidetone_key.clamp(1, STATION_BUTTON_COUNT as u8),
+            ..self
+        }
+    }
+
+    pub fn mic_mute_key_index(&self) -> usize {
+        self.mic_mute_key.clamp(1, STATION_BUTTON_COUNT as u8) as usize - 1
+    }
+
+    pub fn sidetone_key_index(&self) -> usize {
+        self.sidetone_key.clamp(1, STATION_BUTTON_COUNT as u8) as usize - 1
+    }
+}
+
 /// Complete lighting configuration for the HyperX Cloud Alpha 2 Wireless control station
-/// (master power switch, brightness, volume control circle, and 6 individual buttons).
+/// (master power switch, Stealth mode, brightness, volume control circle, 6 buttons, and cues).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StationLightingConfig {
-    /// Master kill switch. When `false`, ALL LEDs on the control station (volume circle + all 6 buttons)
-    /// are completely disabled.
+    /// Master kill switch. When `false`, decorative LEDs on the control station stay off.
     #[serde(default = "default_true")]
     pub all_lights_enabled: bool,
+    /// Explicit Stealth mode: station stays dark between enabled Smart RGB cues and returns
+    /// to complete darkness after 2 seconds with no persistent light leakage.
+    #[serde(default)]
+    pub stealth_mode: bool,
     /// Global station LED brightness (0..=100%).
     #[serde(default = "default_brightness")]
     pub brightness: u8,
@@ -105,10 +215,13 @@ pub struct StationLightingConfig {
     /// Per-button RGB colors for buttons 1..=6.
     #[serde(default = "default_button_colors")]
     pub button_colors: [[u8; 3]; STATION_BUTTON_COUNT],
-    /// Still show the volume level on the volume control circle while every station light is
-    /// off. With the lights on, volume changes are always shown.
+    /// Still show the volume level on the volume control circle while the station is dark
+    /// (Off or Stealth). With the lights on, `indicators.volume` controls volume feedback.
     #[serde(default)]
     pub volume_display: bool,
+    /// Independent opt-in Smart RGB indicator controls.
+    #[serde(default)]
+    pub indicators: SmartIndicatorsConfig,
 }
 
 /// Factory default colors for the 6 Cloud Alpha 2 Wireless base station buttons
@@ -147,6 +260,7 @@ impl Default for StationLightingConfig {
     fn default() -> Self {
         Self {
             all_lights_enabled: true,
+            stealth_mode: false,
             brightness: default_brightness(),
             ring_enabled: true,
             ring_mode: RingLightMode::Solid,
@@ -155,14 +269,41 @@ impl Default for StationLightingConfig {
             button_enabled: default_button_enabled(),
             button_colors: default_button_colors(),
             volume_display: false,
+            indicators: SmartIndicatorsConfig::default(),
         }
     }
 }
 
 impl StationLightingConfig {
+    /// Effective base lighting mode (Normal, Stealth, or Off).
+    pub fn mode(&self) -> StationLightingMode {
+        if self.stealth_mode {
+            StationLightingMode::Stealth
+        } else if self.all_lights_enabled {
+            StationLightingMode::Normal
+        } else {
+            StationLightingMode::Off
+        }
+    }
+
+    pub fn set_normal_mode(&mut self) {
+        self.all_lights_enabled = true;
+        self.stealth_mode = false;
+    }
+
+    pub fn set_stealth_mode(&mut self) {
+        self.all_lights_enabled = false;
+        self.stealth_mode = true;
+    }
+
+    pub fn set_all_off_mode(&mut self) {
+        self.all_lights_enabled = false;
+        self.stealth_mode = false;
+    }
+
     /// Restore factory defaults for the Volume Control Rotary Knob only.
     pub fn restore_knob_defaults(&mut self) {
-        self.all_lights_enabled = true;
+        self.set_normal_mode();
         if self.brightness == 0 {
             self.brightness = default_brightness();
         }
@@ -173,7 +314,7 @@ impl StationLightingConfig {
 
     /// Restore factory defaults for all 6 individual station buttons only.
     pub fn restore_button_defaults(&mut self) {
-        self.all_lights_enabled = true;
+        self.set_normal_mode();
         if self.brightness == 0 {
             self.brightness = default_brightness();
         }
@@ -187,28 +328,50 @@ impl StationLightingConfig {
         *self = Self::default();
     }
 
-    /// Returns true if every light on the station is effectively off.
+    /// Returns true if every permanent light on the station is dark at rest (Off, Stealth, or 0%).
     pub fn is_fully_off(&self) -> bool {
-        if !self.all_lights_enabled || self.brightness == 0 {
-            return true;
+        match self.mode() {
+            StationLightingMode::Off | StationLightingMode::Stealth => true,
+            StationLightingMode::Normal => {
+                if self.brightness == 0 {
+                    return true;
+                }
+                let any_btn = self.buttons_enabled
+                    && (0..STATION_BUTTON_COUNT)
+                        .any(|i| self.button_enabled[i] && self.button_colors[i] != [0, 0, 0]);
+                !self.ring_enabled && !any_btn
+            }
         }
-        let any_btn = self.buttons_enabled
-            && (0..STATION_BUTTON_COUNT)
-                .any(|i| self.button_enabled[i] && self.button_colors[i] != [0, 0, 0]);
-        !self.ring_enabled && !any_btn
     }
 
     /// Whether volume changes (station wheel or headset buttons) should be shown on the volume
-    /// control circle right now: always while the lights are on, and by choice while they are off.
+    /// control circle right now: controlled by `indicators.volume` while lights are on (default
+    /// `true`), and by `volume_display` while dark (Off or Stealth, default `false`).
     pub fn shows_volume(&self) -> bool {
-        if self.all_lights_enabled {
-            self.brightness > 0
-        } else {
-            self.volume_display
+        match self.mode() {
+            StationLightingMode::Normal => self.brightness > 0 && self.indicators.volume,
+            StationLightingMode::Stealth | StationLightingMode::Off => self.volume_display,
         }
     }
 
-    /// Station brightness for the volume display, which can light up while the lights are off.
+    /// Whether Smart RGB event cues (beyond legacy off-mode `volume_display`) are allowed to run.
+    pub fn allows_smart_cues(&self) -> bool {
+        match self.mode() {
+            StationLightingMode::Normal => self.brightness > 0,
+            StationLightingMode::Stealth => true,
+            StationLightingMode::Off => false,
+        }
+    }
+
+    /// Whether Mic mute and Sidetone key indicators should hold steady on top of permanent button
+    /// colors. Always `false` in Stealth and Off modes so there is zero persistent light leakage.
+    pub fn steady_keys_active(&self) -> bool {
+        self.mode() == StationLightingMode::Normal
+            && self.brightness > 0
+            && self.indicators.steady_in_normal
+    }
+
+    /// Station brightness used when a brief indicator wakes an otherwise dark station.
     pub fn volume_brightness(&self) -> u8 {
         if self.brightness == 0 {
             default_brightness()
@@ -231,9 +394,12 @@ impl StationLightingConfig {
         self.button_enabled[i] = on;
     }
 
-    /// Effective RGB values for the 6 individual buttons (`[0, 0, 0]` when off).
+    /// Effective permanent RGB values for the 6 individual buttons (`[0, 0, 0]` when off or Stealth).
     pub fn effective_button_colors(&self) -> [[u8; 3]; STATION_BUTTON_COUNT] {
-        if !self.all_lights_enabled || !self.buttons_enabled {
+        if self.mode() != StationLightingMode::Normal
+            || !self.buttons_enabled
+            || self.brightness == 0
+        {
             return [[0, 0, 0]; STATION_BUTTON_COUNT];
         }
         let mut out = [[0u8; 3]; STATION_BUTTON_COUNT];
@@ -691,6 +857,10 @@ impl Config {
             }
         }
         cfg.lighting.brightness = cfg.lighting.brightness.min(100);
+        if cfg.lighting.stealth_mode {
+            cfg.lighting.all_lights_enabled = false;
+        }
+        cfg.lighting.indicators = cfg.lighting.indicators.sanitized();
         cfg.chat_mix = cfg.chat_mix.sanitized();
         Ok(cfg)
     }
@@ -1125,5 +1295,82 @@ mod tests {
         assert_eq!(reloaded, multi);
         assert_eq!(reloaded.slot_color(2), [165, 0, 255]);
         assert!(reloaded.lock_active_profile);
+    }
+
+    #[test]
+    fn smart_indicators_preserve_upgrade_defaults_and_sanitize_stealth_and_keys() {
+        // Legacy lights-on config: preserves volume feedback, keeps all new cues opt-in.
+        let legacy_on = r#"
+            preset_name = "Flat"
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            [lighting]
+            all_lights_enabled = true
+            brightness = 60
+        "#;
+        let cfg = Config::from_toml_str(legacy_on).unwrap();
+        assert_eq!(cfg.lighting.mode(), StationLightingMode::Normal);
+        assert!(cfg.lighting.shows_volume());
+        assert!(!cfg.lighting.stealth_mode);
+        assert!(!cfg.lighting.indicators.mic_mute);
+        assert!(!cfg.lighting.indicators.sidetone);
+        assert!(!cfg.lighting.indicators.chat_mix);
+        assert!(!cfg.lighting.indicators.profile_switch);
+        assert!(!cfg.lighting.indicators.battery_check);
+        assert!(!cfg.lighting.indicators.low_battery);
+        assert!(!cfg.lighting.indicators.rf_disconnect);
+        assert!(!cfg.lighting.indicators.charging_complete);
+        assert_eq!(cfg.lighting.indicators.mic_mute_key, DEFAULT_MIC_MUTE_KEY);
+        assert_eq!(cfg.lighting.indicators.sidetone_key, DEFAULT_SIDETONE_KEY);
+
+        // Legacy dark config with volume_display = true keeps volume feedback and blocks new cues.
+        let legacy_off = r#"
+            preset_name = "Flat"
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            [lighting]
+            all_lights_enabled = false
+            volume_display = true
+        "#;
+        let dark = Config::from_toml_str(legacy_off).unwrap();
+        assert_eq!(dark.lighting.mode(), StationLightingMode::Off);
+        assert!(dark.lighting.is_fully_off());
+        assert!(dark.lighting.shows_volume());
+        assert!(!dark.lighting.allows_smart_cues());
+        assert!(!dark.lighting.steady_keys_active());
+
+        // Stealth mode keeps station dark at rest, disables steady keys, and clamps bad key numbers.
+        let stealth_toml = r#"
+            preset_name = "Flat"
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            [lighting]
+            all_lights_enabled = true
+            stealth_mode = true
+            brightness = 70
+            volume_display = true
+
+            [lighting.indicators]
+            mic_mute = true
+            sidetone = true
+            steady_in_normal = true
+            chat_mix = true
+            mic_mute_key = 0
+            sidetone_key = 99
+        "#;
+        let stealth = Config::from_toml_str(stealth_toml).unwrap();
+        assert_eq!(stealth.lighting.mode(), StationLightingMode::Stealth);
+        assert!(!stealth.lighting.all_lights_enabled);
+        assert!(stealth.lighting.is_fully_off());
+        assert!(stealth.lighting.allows_smart_cues());
+        assert!(!stealth.lighting.steady_keys_active());
+        assert_eq!(stealth.lighting.effective_button_colors(), [[0, 0, 0]; 6]);
+        assert_eq!(stealth.lighting.indicators.mic_mute_key, 1);
+        assert_eq!(stealth.lighting.indicators.sidetone_key, 6);
+
+        // Roundtrip serialization preserves Stealth and every independent cue toggle.
+        let serialized = toml::to_string_pretty(&stealth).unwrap();
+        let reparsed = Config::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.lighting, stealth.lighting);
     }
 }

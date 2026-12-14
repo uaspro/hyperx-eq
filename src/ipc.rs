@@ -217,6 +217,8 @@ pub enum IpcRequest {
     RestoreOnboardBackup,
     /// Re-read all supported onboard slots from hardware without writing anything.
     RefreshProfiles,
+    /// Briefly display the current confirmed headset battery charge on the base station ring.
+    ShowBatteryCue,
     /// Close (`true`) or reopen the station so Windows can restart it.
     PauseStation { paused: bool },
     SetStartup { enabled: bool },

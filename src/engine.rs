@@ -4,22 +4,23 @@
 //! gains actually differ, and preserves all other headset settings (volume, mute, sidetone,
 //! chat mix) when switching the active onboard EQ slot.
 
-use crate::config::{Config, RingLightMode, StationLightingConfig};
+use crate::config::{Config, RingLightMode, StationLightingConfig, StationLightingMode};
 use crate::hid::{HidDevice, HidError, HidTransport};
 use crate::protocol::{
     BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, DeviceInfo, EQ_TYPE_PLAYBACK, GenericAudioSettings,
     MAX_MICROPHONE_LEVEL, MIN_HW_EQ_MCU_FW, MicrophoneSettings, ONBOARD_EQ_FREQUENCIES,
     ONBOARD_EQ_SLOT_COUNT, OnboardEqSlot, PromptSoundMode, ProtocolError, RESP_DEVICE_INFO,
     RESP_GENERIC_AUDIO, RESP_LED_BRIGHTNESS, RESP_ONBOARD_EQ, RESP_PROMPT_SOUND, RESP_RF_BATTERY,
-    RESP_RF_CONNECTION, STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET, SUB_GENERIC_AUDIO_GET,
-    SUB_LED_BRIGHTNESS_GET, SUB_ONBOARD_EQ_GET, SUB_PROMPT_SOUND_GET, SUB_RF_BATTERY_GET,
-    SUB_RF_CONNECTION_GET, WireEqBand, build_button_frame_light_sequence, build_get_device_info,
-    build_get_generic_audio_settings, build_get_led_brightness, build_get_onboard_eq,
-    build_get_prompt_sound, build_get_rf_battery, build_get_rf_connection_status,
-    build_ring_frame_light_sequence, build_set_generic_audio_settings, build_set_led_brightness,
-    build_set_onboard_eq, build_set_prompt_sound, chat_mix_raw_to_step, gains_to_wire_bands,
-    hsv_to_srgb, parse_battery_response, parse_device_info, parse_generic_audio_settings,
-    parse_led_brightness, parse_onboard_eq, parse_prompt_sound, parse_rf_connection_status,
+    RESP_RF_CONNECTION, STATION_BUTTON_COUNT, STATION_RING_LED_COUNT, SUB_DEVICE_INFO_GET,
+    SUB_GENERIC_AUDIO_GET, SUB_LED_BRIGHTNESS_GET, SUB_ONBOARD_EQ_GET, SUB_PROMPT_SOUND_GET,
+    SUB_RF_BATTERY_GET, SUB_RF_CONNECTION_GET, WireEqBand, build_button_frame_light_sequence,
+    build_get_device_info, build_get_generic_audio_settings, build_get_led_brightness,
+    build_get_onboard_eq, build_get_prompt_sound, build_get_rf_battery,
+    build_get_rf_connection_status, build_ring_frame_light_sequence,
+    build_set_generic_audio_settings, build_set_led_brightness, build_set_onboard_eq,
+    build_set_prompt_sound, chat_mix_raw_to_step, gains_to_wire_bands, hsv_to_srgb,
+    parse_battery_response, parse_device_info, parse_generic_audio_settings, parse_led_brightness,
+    parse_onboard_eq, parse_prompt_sound, parse_rf_connection_status,
     playback_volume_percent_to_raw, srgb_to_linear_led,
 };
 use serde::{Deserialize, Serialize};
@@ -466,11 +467,25 @@ pub fn query_led_brightness<T: HidTransport>(dev: &mut T) -> Option<u8> {
         .and_then(|raw| parse_led_brightness(&raw).ok())
 }
 
+/// Complete rendered hardware lighting state for the base station MCU:
+/// global brightness (`0..=100%`), Profile 1 ring frames (linear LED space), and Profile 2
+/// button colors (sRGB; `[0, 0, 0]` is encoded as `BUTTON_OFF_RGB` on the wire).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StationHardwareFrame {
+    pub brightness: u8,
+    pub ring_frames: Vec<[[u8; 3]; STATION_RING_LED_COUNT]>,
+    pub ring_speed_ms: u16,
+    pub button_colors: [[u8; 3]; STATION_BUTTON_COUNT],
+}
+
 /// Generate Profile 1 custom lighting frames + speed (ms/frame) for the 21-LED Volume Control Rotary Knob.
-fn build_rotary_knob_frames(
+pub(crate) fn build_rotary_knob_frames(
     lighting: &StationLightingConfig,
 ) -> (Vec<[[u8; 3]; STATION_RING_LED_COUNT]>, u16) {
-    if !lighting.all_lights_enabled || !lighting.ring_enabled || lighting.brightness == 0 {
+    if lighting.mode() != StationLightingMode::Normal
+        || !lighting.ring_enabled
+        || lighting.brightness == 0
+    {
         return (vec![[[0, 0, 0]; STATION_RING_LED_COUNT]], 0);
     }
 
@@ -533,24 +548,81 @@ pub fn volume_meter_frame(color: [u8; 3], percent: u8) -> [[u8; 3]; STATION_RING
     frame
 }
 
-/// Show `percent` volume on the volume control circle in the knob color. Leaves the buttons as
-/// they are; `apply_station_lighting` puts the configured circle effect back afterwards.
-pub fn show_volume_on_ring(
-    dev: &mut HidDevice,
-    lighting: &StationLightingConfig,
-    percent: u8,
-) -> Result<(), EngineError> {
-    // A station with every light off runs at 0% brightness, which would hide the meter.
-    if lighting.is_fully_off() {
-        let br_cmd = build_set_led_brightness(lighting.volume_brightness());
+/// Apply only the changed parts of `target` compared to `prev` directly to the USB base station MCU.
+/// Returns `Ok(true)` if any HID packet was written, or `Ok(false)` when `prev == Some(target)`.
+///
+/// Orders brightness transitions to avoid flashing stale LEDs when waking from dark/Stealth
+/// (writes ring/button frames before raising brightness from 0) and goes dark immediately when
+/// returning to 0% brightness.
+pub fn apply_station_frame_diff<T: HidTransport>(
+    dev: &mut T,
+    prev: Option<&StationHardwareFrame>,
+    target: &StationHardwareFrame,
+    packet_delay: Duration,
+) -> Result<bool, EngineError> {
+    if prev == Some(target) {
+        return Ok(false);
+    }
+    let br_changed = prev.is_none_or(|p| p.brightness != target.brightness);
+    let ring_changed = prev.is_none_or(|p| {
+        p.ring_frames != target.ring_frames || p.ring_speed_ms != target.ring_speed_ms
+    });
+    let btn_changed = prev.is_none_or(|p| p.button_colors != target.button_colors);
+
+    let pause = |mult: u32| {
+        if !packet_delay.is_zero() {
+            thread::sleep(packet_delay * mult);
+        }
+    };
+
+    let write_brightness = |dev: &mut T| -> Result<(), EngineError> {
+        let br_cmd = build_set_led_brightness(target.brightness.min(100));
         dev.write_and_wait_ack(&br_cmd, HID_TIMEOUT_MS)?;
+        pause(3);
+        Ok(())
+    };
+    let write_ring = |dev: &mut T| -> Result<(), EngineError> {
+        let ring_seq = build_ring_frame_light_sequence(&target.ring_frames, target.ring_speed_ms);
+        for pkt in &ring_seq {
+            dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
+            pause(1);
+        }
+        pause(2);
+        Ok(())
+    };
+    let write_buttons = |dev: &mut T| -> Result<(), EngineError> {
+        let btn_seq = build_button_frame_light_sequence(&target.button_colors);
+        for pkt in &btn_seq {
+            dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
+            pause(2);
+        }
+        Ok(())
+    };
+
+    let waking_from_dark = prev.is_some_and(|p| p.brightness == 0) && target.brightness > 0;
+    if waking_from_dark {
+        if ring_changed {
+            write_ring(dev)?;
+        }
+        if btn_changed {
+            write_buttons(dev)?;
+        }
+        if br_changed {
+            write_brightness(dev)?;
+        }
+    } else {
+        if br_changed {
+            write_brightness(dev)?;
+        }
+        if ring_changed {
+            write_ring(dev)?;
+        }
+        if btn_changed {
+            write_buttons(dev)?;
+        }
     }
-    let frame = volume_meter_frame(lighting.ring_color, percent);
-    for pkt in &build_ring_frame_light_sequence(&[frame], 0) {
-        dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
-        thread::sleep(Duration::from_millis(4));
-    }
-    Ok(())
+
+    Ok(br_changed || ring_changed || btn_changed)
 }
 
 /// Apply base station lighting settings directly to the USB base station MCU:
@@ -561,33 +633,18 @@ pub fn apply_station_lighting(
     dev: &mut HidDevice,
     lighting: &StationLightingConfig,
 ) -> Result<(), EngineError> {
-    // 1. Set global LED brightness (0 when fully off, else 0..100%)
-    let target_br = if lighting.is_fully_off() {
-        0
-    } else {
-        lighting.brightness.min(100)
-    };
-    let br_cmd = build_set_led_brightness(target_br);
-    dev.write_and_wait_ack(&br_cmd, HID_TIMEOUT_MS)?;
-    thread::sleep(Duration::from_millis(12));
-
-    // 2. Program Profile 1 (21-LED Volume Control Rotary Knob) custom lighting frames
     let (ring_frames, ring_speed_ms) = build_rotary_knob_frames(lighting);
-    let ring_seq = build_ring_frame_light_sequence(&ring_frames, ring_speed_ms);
-    for pkt in &ring_seq {
-        dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
-        thread::sleep(Duration::from_millis(4));
-    }
-    thread::sleep(Duration::from_millis(10));
-
-    // 3. Program Profile 2 (6 Individual Station Buttons) custom lighting frames
-    let btn_colors = lighting.effective_button_colors();
-    let btn_seq = build_button_frame_light_sequence(&btn_colors);
-    for pkt in &btn_seq {
-        dev.write_and_wait_ack(pkt, HID_TIMEOUT_MS)?;
-        thread::sleep(Duration::from_millis(8));
-    }
-
+    let target = StationHardwareFrame {
+        brightness: if lighting.is_fully_off() {
+            0
+        } else {
+            lighting.brightness.min(100)
+        },
+        ring_frames,
+        ring_speed_ms,
+        button_colors: lighting.effective_button_colors(),
+    };
+    let _ = apply_station_frame_diff(dev, None, &target, Duration::from_millis(4))?;
     Ok(())
 }
 

@@ -541,6 +541,20 @@ fn all_controls_fit_the_smallest_window() {
             rig.click("Done");
             rig.frames(5);
         }
+        if page == "Lights" {
+            rig.click("Indicators");
+            rig.frames(5);
+            check_layout(&rig, "Lights (indicators)");
+            rig.click("Preview");
+            rig.frames(5);
+            rig.click("Center (128)");
+            rig.frames(3);
+            check_layout(&rig, "Lights (preview active)");
+            rig.click("Clear preview");
+            rig.frames(3);
+            rig.click("Effects");
+            rig.frames(5);
+        }
         if page == "Microphone" {
             rig.reply(daemon_state(), Origin::Poll);
             rig.frames(30);
@@ -1218,4 +1232,142 @@ fn older_daemon_without_onboard_profiles_shows_unknown_and_disables_backup_resto
     rig.click("Slot settings");
     rig.frames(3);
     assert!(rig.harness.get_by_label("Restore backup").is_disabled());
+}
+
+#[test]
+fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_lighting() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Lights");
+    rig.frames(10);
+    rig.applied();
+
+    // Open Indicators tab and opt into Stealth + independent cues.
+    rig.click("Indicators");
+    rig.frames(5);
+
+    // Battery check action starts disabled until battery_check cue is opted into.
+    assert!(rig.harness.get_by_label("Show battery on station").is_disabled());
+
+    // Turn on Stealth mode -> steady keys checkbox becomes disabled (zero light leakage in Stealth).
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Stealth mode")
+        .click();
+    rig.frames(3);
+    assert!(rig.config().lighting.stealth_mode);
+    assert!(!rig.config().lighting.all_lights_enabled);
+    assert!(
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Steady mute & sidetone keys")
+            .is_disabled()
+    );
+
+    for cue in [
+        "Volume ring",
+        "Mic mute",
+        "Sidetone",
+        "Game/Chat mix",
+        "Profile switch",
+        "Battery check",
+        "Low battery (<15%)",
+        "RF disconnect",
+        "Charging complete",
+    ] {
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, cue)
+            .click();
+        rig.frames(2);
+    }
+    let lights = &rig.config().lighting;
+    assert!(lights.volume_display);
+    assert!(lights.indicators.mic_mute);
+    assert!(lights.indicators.sidetone);
+    assert!(lights.indicators.chat_mix);
+    assert!(lights.indicators.profile_switch);
+    assert!(lights.indicators.battery_check);
+    assert!(lights.indicators.low_battery);
+    assert!(lights.indicators.rf_disconnect);
+    assert!(lights.indicators.charging_complete);
+
+    // Cycle remap-safe indicator key positions (`Key 4 -> Key 5`, `Key 3 -> Key 4`).
+    rig.click("Mic mute indicator key");
+    rig.click("Sidetone indicator key");
+    assert_eq!(rig.config().lighting.indicators.mic_mute_key, 5);
+    assert_eq!(rig.config().lighting.indicators.sidetone_key, 4);
+
+    // Live battery check button is now enabled and sends `ShowBatteryCue`.
+    assert!(!rig.harness.get_by_label("Show battery on station").is_disabled());
+    rig.applied();
+    rig.click("Show battery on station");
+    assert!(
+        rig.cmds
+            .try_iter()
+            .any(|c| matches!(c, WorkerCommand::ShowBatteryCue))
+    );
+
+    // Interactive local Preview must NEVER mutate saved lighting config or issue ApplyConfig IPC!
+    let saved_before_preview = rig.config().clone();
+    rig.applied();
+    rig.click("Preview");
+    rig.frames(5);
+    for button in [
+        "Vol 0%",
+        "Vol 50%",
+        "Vol 100%",
+        "Game -5",
+        "Center (128)",
+        "Chat +5",
+        "Slot 1",
+        "Slot 2",
+        "Slot 3",
+        "Mic mute",
+        "Playback mute",
+        "Sidetone",
+        "Battery 64%",
+        "Low battery",
+        "RF disconnect",
+        "Charge full",
+    ] {
+        rig.click(button);
+        assert!(rig.harness.state().preview_cue.is_some());
+        assert_eq!(
+            *rig.config(),
+            saved_before_preview,
+            "previewing `{button}` must never alter saved config"
+        );
+        assert!(
+            rig.applied().is_empty(),
+            "previewing `{button}` must never send ApplyConfig to hardware"
+        );
+    }
+    rig.click("Clear preview");
+    assert!(rig.harness.state().preview_cue.is_none());
+    assert_eq!(*rig.config(), saved_before_preview);
+}
+
+#[test]
+fn reduced_motion_preserves_smart_indicators_and_local_preview() {
+    let state = daemon_state();
+    let (cmd_tx, cmds) = mpsc::channel();
+    let (_events, evt_rx) = mpsc::channel();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::from(MIN_SIZE))
+        .with_step_dt(1.0 / 30.0)
+        .build_eframe(move |cc| StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, true));
+    for _ in 0..10 {
+        harness.step();
+    }
+    harness.get_by_label("Lights").click();
+    harness.step();
+    harness.get_by_label("Preview").click();
+    harness.step();
+    let _: Vec<_> = cmds.try_iter().collect();
+
+    harness.get_by_label("Low battery").click();
+    harness.step();
+    let preview = harness.state().preview_cue.as_ref().unwrap();
+    assert!(
+        !preview.is_animated(&harness.state().state.config.lighting, true),
+        "reduced motion must freeze animated pulse preview frames"
+    );
+    assert!(cmds.try_iter().next().is_none());
 }

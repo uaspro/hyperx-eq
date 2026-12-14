@@ -26,7 +26,7 @@ use crate::ipc::{
 use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN, ONBOARD_EQ_SLOT_COUNT};
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
-use lighting::Zone;
+use lighting::{LightsTab, LocalPreview, Zone};
 use motion::{CurveMotion, Spring};
 use theme::icon;
 use widgets::Kind;
@@ -86,6 +86,7 @@ enum WorkerCommand {
     },
     SetStartup(bool),
     ImportNgenuity(String),
+    ShowBatteryCue,
     RestartStation,
     StartDaemon,
 }
@@ -115,6 +116,7 @@ enum Origin {
     Apply,
     Profile,
     Audio(AudioField),
+    Indicator,
     Import,
     Other,
 }
@@ -239,6 +241,8 @@ struct StudioApp {
     editing_slot_settings: bool,
     confirm_restore_backup: bool,
     zone: Zone,
+    lights_tab: LightsTab,
+    preview_cue: Option<LocalPreview>,
 
     toast: Option<Toast>,
 }
@@ -368,6 +372,8 @@ impl StudioApp {
             editing_slot_settings: false,
             confirm_restore_backup: false,
             zone: Zone::Knob,
+            lights_tab: LightsTab::Effects,
+            preview_cue: None,
             toast: None,
         }
     }
@@ -701,7 +707,7 @@ impl StudioApp {
                                 false,
                             );
                         }
-                        Origin::Import | Origin::Other => self.push_toast(
+                        Origin::Import | Origin::Indicator | Origin::Other => self.push_toast(
                             "The background service is not responding".to_owned(),
                             true,
                             false,
@@ -959,10 +965,16 @@ impl StudioApp {
         }
 
         let lights = &self.state.config.lighting;
+        let preview_moving = self
+            .preview_cue
+            .as_ref()
+            .is_some_and(|p| p.is_animated(lights, self.reduced_motion));
         let effects_visible = self.page == Page::Lights
             && !self.reduced_motion
-            && Self::lighting_is_moving(lights)
-            && (lights.ring_mode != RingLightMode::Solid || self.zone == Zone::Knob)
+            && (preview_moving
+                || (Self::lighting_is_moving(lights)
+                    && self.lights_tab == LightsTab::Effects
+                    && (lights.ring_mode != RingLightMode::Solid || self.zone == Zone::Knob)))
             && ctx.input(|i| i.focused);
         if moving {
             ctx.request_repaint();
@@ -1107,6 +1119,9 @@ impl StudioApp {
             };
             self.page = page;
             self.page_at = self.now;
+            if page != Page::Lights {
+                self.preview_cue = None;
+            }
             // Undo in a toast applies to the page it appeared on.
             if self.toast.as_ref().is_some_and(|t| t.undo) {
                 self.toast = None;
@@ -1619,6 +1634,7 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             WorkerCommand::ImportNgenuity(preset_name) => {
                 (IpcRequest::ImportNgenuity { preset_name }, Origin::Import)
             }
+            WorkerCommand::ShowBatteryCue => (IpcRequest::ShowBatteryCue, Origin::Indicator),
             WorkerCommand::RestartStation => {
                 let deadline = std::time::Instant::now() + crate::station::RECOVERY_WAIT_LIMIT;
                 let outcome = crate::station::run_recovery(
@@ -1679,6 +1695,10 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
                 {
                     "Restart the background service to manage all three onboard profiles".to_owned()
+                } else if origin == Origin::Indicator
+                    && (text.contains("Invalid IPC request") || text.contains("unknown variant"))
+                {
+                    "Restart the background service to use station indicators".to_owned()
                 } else {
                     text
                 };
