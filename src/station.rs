@@ -437,6 +437,7 @@ mod tests {
             last_sync_unix_seconds: None,
             station_reads,
             onboard_profiles: None,
+            shortcuts: None,
         }
     }
 

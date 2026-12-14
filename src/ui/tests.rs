@@ -7,6 +7,7 @@ use crate::ipc::{
     OnboardProfilesState, SlotSyncStatus,
 };
 use crate::protocol::{MicrophoneSettings, PromptSoundMode};
+use crate::shortcuts::ShortcutsRuntimeState;
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -95,6 +96,7 @@ fn daemon_state() -> DaemonState {
             }),
             write_block_reason: None,
         }),
+        shortcuts: Some(ShortcutsRuntimeState::default()),
     }
 }
 
@@ -511,6 +513,9 @@ fn all_controls_fit_the_smallest_window() {
                     if (page == "Equalizer" && preset(&name))
                         || name.starts_with("Delete ")
                         || name.starts_with("Restore original")
+                        || name.starts_with("Bind ")
+                        || name.starts_with("Clear ")
+                        || name.starts_with("Enable ")
                     {
                         continue;
                     }
@@ -552,6 +557,14 @@ fn all_controls_fit_the_smallest_window() {
             check_layout(&rig, "Lights (preview active)");
             rig.click("Clear preview");
             rig.frames(3);
+            rig.click("Actions");
+            rig.frames(5);
+            check_layout(&rig, "Lights (actions key)");
+            rig.click("Shortcuts");
+            rig.frames(5);
+            check_layout(&rig, "Lights (actions shortcuts)");
+            rig.click("Lighting");
+            rig.frames(5);
             rig.click("Effects");
             rig.frames(5);
         }
@@ -1370,4 +1383,180 @@ fn reduced_motion_preserves_smart_indicators_and_local_preview() {
         "reduced motion must freeze animated pulse preview frames"
     );
     assert!(cmds.try_iter().next().is_none());
+}
+
+#[test]
+fn actions_mode_shows_six_physical_keys_disables_unverified_remap_and_configures_global_shortcuts() {
+    use crate::shortcuts::{ShortcutAction, ShortcutKey};
+
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Lights");
+    rig.frames(10);
+    rig.applied();
+
+    // Switch Lights page to Actions mode: K1..K6 stay selectable while hardware remap stays disabled.
+    rig.click("Actions");
+    rig.frames(5);
+    assert!(rig.harness.get_by_label("Remap key").is_disabled());
+    assert!(rig.harness.get_by_label("Restore key").is_disabled());
+    assert!(rig.harness.get_by_label("Restore all 6").is_disabled());
+
+    // Clicking physical station buttons selects them without sending any hardware write.
+    rig.click("Game/Chat button");
+    assert_eq!(rig.harness.state().zone, Zone::Button(1));
+    rig.click("Sidetone button");
+    assert_eq!(rig.harness.state().zone, Zone::Button(2));
+    assert!(rig.applied().is_empty());
+
+    // Open PC Global shortcuts tab. Starts disabled by default.
+    rig.click("Configure PC shortcuts");
+    rig.frames(5);
+    assert!(!rig.config().shortcuts.enabled);
+    assert!(rig.harness.get_by_label("Clear all shortcuts").is_disabled());
+
+    // Opt in to global shortcuts.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Enable global shortcuts")
+        .click();
+    rig.frames(3);
+    assert!(rig.config().shortcuts.enabled);
+    assert!(rig.applied().pop().unwrap().shortcuts.enabled);
+
+    let press_key = |rig: &mut Rig, key: Key, modifiers: Modifiers| {
+        rig.harness.input_mut().modifiers = modifiers;
+        rig.harness.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        rig.frames(1);
+        rig.harness.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        });
+        rig.harness.input_mut().modifiers = Modifiers::NONE;
+        rig.frames(2);
+    };
+
+    // Capture a shortcut for Mute microphone: bare `M` is rejected, `Ctrl+Alt+M` is accepted.
+    rig.click("Bind Mute microphone");
+    assert_eq!(
+        rig.harness.state().capturing_shortcut,
+        Some(ShortcutAction::MuteMicrophone),
+        "clicking Bind Mute microphone should enter capture mode"
+    );
+    press_key(&mut rig, Key::M, Modifiers::NONE);
+    assert!(
+        rig.config()
+            .shortcuts
+            .binding_for(ShortcutAction::MuteMicrophone)
+            .is_none(),
+        "bare typing keys must be rejected"
+    );
+
+    press_key(&mut rig, Key::M, Modifiers::CTRL | Modifiers::ALT);
+    let mute_binding = rig
+        .config()
+        .shortcuts
+        .binding_for(ShortcutAction::MuteMicrophone)
+        .copied()
+        .expect("Ctrl+Alt+M should bind");
+    assert!(mute_binding.enabled);
+    assert_eq!(mute_binding.combo.key, ShortcutKey::M);
+    assert!(mute_binding.combo.modifiers.ctrl && mute_binding.combo.modifiers.alt);
+    assert!(!rig.applied().is_empty());
+
+    // Binding the same combo to Toggle playback mute surfaces a deterministic duplicate conflict.
+    rig.click("Bind Toggle playback mute");
+    press_key(&mut rig, Key::M, Modifiers::CTRL | Modifiers::ALT);
+    assert_eq!(
+        rig.config()
+            .shortcuts
+            .duplicate_conflict_for(ShortcutAction::MuteMicrophone),
+        Some(ShortcutAction::TogglePlaybackMute)
+    );
+
+    // Pressing Escape cancels capture without changing existing bindings.
+    rig.click("Bind Unmute microphone");
+    assert_eq!(
+        rig.harness.state().capturing_shortcut,
+        Some(ShortcutAction::UnmuteMicrophone)
+    );
+    press_key(&mut rig, Key::Escape, Modifiers::NONE);
+    assert_eq!(rig.harness.state().capturing_shortcut, None);
+    assert!(
+        rig.config()
+            .shortcuts
+            .binding_for(ShortcutAction::UnmuteMicrophone)
+            .is_none()
+    );
+
+    // Clearing the duplicate resolves the conflict cleanly.
+    rig.click("Clear Toggle playback mute");
+    assert_eq!(
+        rig.config()
+            .shortcuts
+            .duplicate_conflict_for(ShortcutAction::MuteMicrophone),
+        None
+    );
+
+    // Per-action toggle disables the shortcut while keeping its binding.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Enable Mute microphone")
+        .click();
+    rig.frames(3);
+    assert!(
+        !rig.config()
+            .shortcuts
+            .binding_for(ShortcutAction::MuteMicrophone)
+            .unwrap()
+            .enabled
+    );
+
+    // Clear all removes remaining bindings cleanly.
+    rig.click("Clear all shortcuts");
+    assert!(rig.config().shortcuts.bindings.is_empty());
+}
+
+#[test]
+fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_reduced_motion() {
+    let mut json = serde_json::to_value(daemon_state()).unwrap();
+    json.as_object_mut().unwrap().remove("shortcuts");
+    let mut legacy: DaemonState = serde_json::from_value(json).unwrap();
+    legacy.mcu_fw = Some(24000); // Below MIN_HW_EQ_MCU_FW (24870)
+    assert!(legacy.shortcuts.is_none());
+
+    let (cmd_tx, cmds) = mpsc::channel();
+    let (_events, evt_rx) = mpsc::channel();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::from(MIN_SIZE))
+        .with_step_dt(1.0 / 30.0)
+        .build_eframe(move |cc| StudioApp::new(&cc.egui_ctx, legacy, cmd_tx, evt_rx, true));
+    for _ in 0..10 {
+        harness.step();
+    }
+    harness.get_by_label("Lights").click();
+    harness.step();
+    harness.get_by_label("Actions").click();
+    harness.step();
+
+    // Hardware remap remains strictly disabled on unsupported firmware and sends zero commands.
+    assert!(harness.get_by_label("Remap key").is_disabled());
+    assert!(harness.get_by_label("Restore key").is_disabled());
+    assert!(harness.get_by_label("Restore all 6").is_disabled());
+
+    // Shortcuts tab surfaces older-daemon notice without claiming shortcuts are active.
+    harness.get_by_label("Shortcuts").click();
+    harness.step();
+    assert!(
+        harness
+            .query_by_label("Restart the background service to activate global shortcuts.")
+            .is_some()
+    );
+    let _: Vec<_> = cmds.try_iter().collect();
 }

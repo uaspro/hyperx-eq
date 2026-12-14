@@ -16,8 +16,12 @@ use crate::ipc::{
 };
 use crate::profiles::{PendingSlotWrite, ProfileSyncController};
 use crate::protocol::{
-    BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, GenericAudioSettings, MicrophoneSettings,
-    Notification, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, playback_volume_raw_to_percent,
+    BatteryInfo, CHAT_MIX_CENTER, CHAT_MIX_MAX, CHAT_MIX_MIN, GenericAudioSettings,
+    MicrophoneSettings, Notification, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, format_chat_mix_raw,
+    playback_volume_raw_to_percent,
+};
+use crate::shortcuts::{
+    HotkeyManager, ShortcutAction, ShortcutsRuntimeState, Win32HotkeyBackend,
 };
 use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
 use crate::{log_error, log_info, log_warn};
@@ -54,8 +58,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, RegisterDeviceNotificationW, RegisterWindowMessageW,
     SW_RESTORE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    UnregisterDeviceNotification, WM_APP, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    UnregisterDeviceNotification, WM_APP, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_HOTKEY,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::core::GUID;
 
@@ -63,6 +67,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_STATUS_UPDATE: u32 = WM_APP + 2;
 const WM_SHOW_UI: u32 = WM_APP + 3;
 const WM_QUIT_DAEMON: u32 = WM_APP + 4;
+const WM_RELOAD_HOTKEYS: u32 = WM_APP + 5;
 const TIMER_RETRY_TRAY: usize = 1;
 
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -138,6 +143,8 @@ struct SharedState {
     paused_until: Mutex<Option<Instant>>,
     /// True once the monitor has closed its handle for a pause.
     released: AtomicBool,
+    /// Prevents overlapping global-shortcut worker dispatches from firing double actions.
+    shortcut_in_flight: AtomicBool,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
 }
 
@@ -191,6 +198,7 @@ struct WindowContext {
     taskbar_created_msg: u32,
     dev_notify: *mut core::ffi::c_void,
     tray_added: AtomicBool,
+    hotkeys: Mutex<HotkeyManager<Win32HotkeyBackend>>,
 }
 
 struct TrayIcons {
@@ -259,6 +267,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         last_sync_unix_seconds: None,
         station_reads: 0,
         onboard_profiles: Some(OnboardProfilesState::unknown()),
+        shortcuts: Some(ShortcutsRuntimeState::default()),
     };
 
     let shared = Arc::new(SharedState {
@@ -277,6 +286,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         resumed_at: Mutex::new(None),
         paused_until: Mutex::new(None),
         released: AtomicBool::new(false),
+        shortcut_in_flight: AtomicBool::new(false),
         wake_event: wake_event as usize,
     });
 
@@ -327,11 +337,13 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         taskbar_created_msg,
         dev_notify,
         tray_added: AtomicBool::new(false),
+        hotkeys: Mutex::new(HotkeyManager::new(Win32HotkeyBackend::new(hwnd))),
     });
     let ctx_ptr = Box::into_raw(ctx);
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize) };
 
     unsafe {
+        reload_hotkeys(&*ctx_ptr);
         if !add_or_update_tray_icon(&*ctx_ptr, NIM_ADD) {
             SetTimer(hwnd, TIMER_RETRY_TRAY, 2_000, None);
         }
@@ -375,6 +387,9 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
 
     unsafe {
         let ctx_box = Box::from_raw(ctx_ptr);
+        if let Ok(mut mgr) = ctx_box.hotkeys.lock() {
+            mgr.unregister_all();
+        }
         remove_tray_icon(ctx_box.hwnd);
         if !ctx_box.dev_notify.is_null() {
             UnregisterDeviceNotification(ctx_box.dev_notify);
@@ -416,21 +431,26 @@ fn handle_ipc_request(
                     last_sync_unix_seconds: None,
                     station_reads: 0,
                     onboard_profiles: None,
+                    shortcuts: None,
                 });
             st.startup_enabled = is_startup_enabled();
             IpcResponse::State(Box::new(st))
         }
         IpcRequest::UpdateConfig { mut config, force } => {
-            let (deferred_writes, explicit_slot) = if let Ok(st) = shared.daemon_state.lock() {
-                reconcile_update_config(
-                    &st.config,
-                    st.onboard_profiles.as_ref(),
-                    &mut config,
-                    force,
-                )
-            } else {
-                (Vec::new(), None)
-            };
+            config.shortcuts = config.shortcuts.sanitized();
+            let (deferred_writes, explicit_slot, shortcuts_changed) =
+                if let Ok(st) = shared.daemon_state.lock() {
+                    let sc_changed = st.config.shortcuts != config.shortcuts;
+                    let (writes, slot) = reconcile_update_config(
+                        &st.config,
+                        st.onboard_profiles.as_ref(),
+                        &mut config,
+                        force,
+                    );
+                    (writes, slot, sc_changed)
+                } else {
+                    (Vec::new(), None, false)
+                };
 
             if let Err(e) = config.save() {
                 return IpcResponse::Error(e);
@@ -460,6 +480,9 @@ fn handle_ipc_request(
             }
             if force {
                 shared.force_reapply.store(true, Ordering::Release);
+            }
+            if shortcuts_changed && hwnd_usize != 0 {
+                unsafe { PostMessageW(hwnd_usize as HWND, WM_RELOAD_HOTKEYS, 0, 0) };
             }
             shared.wake();
             let st = shared.daemon_state.lock().unwrap().clone();
@@ -2470,6 +2493,243 @@ pub(super) fn tray_microphone_action(
     )
 }
 
+fn reload_hotkeys(ctx: &WindowContext) {
+    let shortcuts_cfg = ctx
+        .shared
+        .daemon_state
+        .lock()
+        .map(|st| st.config.shortcuts.clone())
+        .unwrap_or_default();
+    let status = match ctx.hotkeys.lock() {
+        Ok(mut mgr) => mgr.sync(&shortcuts_cfg),
+        Err(_) => return,
+    };
+    let active = status.active_count();
+    let issues = status.issue_count();
+    if let Ok(mut st) = ctx.shared.daemon_state.lock() {
+        let prev_feedback = st.shortcuts.as_ref().and_then(|s| s.last_feedback.clone());
+        let mut next = status;
+        next.last_feedback = prev_feedback;
+        st.shortcuts = Some(next);
+    }
+    if shortcuts_cfg.enabled {
+        log_info!("Global shortcuts synced: {active} active, {issues} conflict/error(s)");
+    } else {
+        log_info!("Global shortcuts disabled (0 registered)");
+    }
+}
+
+fn record_shortcut_feedback(shared: &SharedState, message: String) {
+    if let Ok(mut st) = shared.daemon_state.lock() {
+        let entry = st
+            .shortcuts
+            .get_or_insert_with(ShortcutsRuntimeState::default);
+        entry.last_feedback = Some(message);
+    }
+}
+
+fn dispatch_shortcut_async(shared: &Arc<SharedState>, action: ShortcutAction) {
+    if shared
+        .shortcut_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let worker_shared = Arc::clone(shared);
+    thread::spawn(move || {
+        struct InFlightGuard(Arc<SharedState>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.shortcut_in_flight.store(false, Ordering::Release);
+            }
+        }
+        let _guard = InFlightGuard(Arc::clone(&worker_shared));
+        match execute_shortcut_action(&worker_shared, action) {
+            Ok(msg) => {
+                log_info!("Global shortcut executed: {msg}");
+                record_shortcut_feedback(&worker_shared, msg);
+            }
+            Err(err) => {
+                log_warn!("Global shortcut `{}` skipped: {err}", action.label());
+                record_shortcut_feedback(
+                    &worker_shared,
+                    format!("{}: {err}", action.label()),
+                );
+            }
+        }
+    });
+}
+
+/// Route a triggered PC global shortcut through the exact same verified daemon handlers
+/// as the UI and tray menu. Never runs on startup or reconnect, and never unmutes without
+/// an explicit user hotkey trigger and a confirmed live microphone session.
+fn execute_shortcut_action(
+    shared: &SharedState,
+    action: ShortcutAction,
+) -> Result<String, String> {
+    let (live, chat_mix_level, playback_muted, live_mic) = {
+        let st = shared.daemon_state.lock().unwrap();
+        (
+            st.connection.audio_is_live(),
+            st.chat_mix_level,
+            st.playback_muted,
+            st.live_microphone(),
+        )
+    };
+
+    let finish = |resp: IpcResponse, ok_msg: String| match resp {
+        IpcResponse::Ok(_) | IpcResponse::State(_) => Ok(ok_msg),
+        IpcResponse::Error(err) => Err(err),
+    };
+
+    match action {
+        ShortcutAction::ChatMixTowardGame => {
+            if !live {
+                return Err("The headset is not connected".to_owned());
+            }
+            let Some(current) = chat_mix_level else {
+                return Err("Game/Chat mix status is not available yet".to_owned());
+            };
+            let next = current.saturating_sub(1).clamp(CHAT_MIX_MIN, CHAT_MIX_MAX);
+            let label = format_chat_mix_raw(next).unwrap_or_else(|| format!("raw {next}"));
+            if next == current {
+                return Ok(format!("Game/Chat already at {label}"));
+            }
+            finish(
+                request_audio_change(shared, AudioChange::ChatMix { level: next }, None),
+                format!("Game/Chat set to {label}"),
+            )
+        }
+        ShortcutAction::ChatMixTowardChat => {
+            if !live {
+                return Err("The headset is not connected".to_owned());
+            }
+            let Some(current) = chat_mix_level else {
+                return Err("Game/Chat mix status is not available yet".to_owned());
+            };
+            let next = current.saturating_add(1).clamp(CHAT_MIX_MIN, CHAT_MIX_MAX);
+            let label = format_chat_mix_raw(next).unwrap_or_else(|| format!("raw {next}"));
+            if next == current {
+                return Ok(format!("Game/Chat already at {label}"));
+            }
+            finish(
+                request_audio_change(shared, AudioChange::ChatMix { level: next }, None),
+                format!("Game/Chat set to {label}"),
+            )
+        }
+        ShortcutAction::ChatMixCenter => {
+            if !live {
+                return Err("The headset is not connected".to_owned());
+            }
+            finish(
+                request_audio_change(
+                    shared,
+                    AudioChange::ChatMix {
+                        level: CHAT_MIX_CENTER,
+                    },
+                    None,
+                ),
+                "Game/Chat centered (0)".to_owned(),
+            )
+        }
+        ShortcutAction::TogglePlaybackMute => {
+            if !live {
+                return Err("The headset is not connected".to_owned());
+            }
+            let Some(muted) = playback_muted else {
+                return Err("Playback mute status is not available yet".to_owned());
+            };
+            let target = !muted;
+            finish(
+                request_audio_change(shared, AudioChange::PlaybackMute { muted: target }, None),
+                if target {
+                    "Playback muted".to_owned()
+                } else {
+                    "Playback unmuted".to_owned()
+                },
+            )
+        }
+        ShortcutAction::MuteMicrophone => {
+            let Some(mic) = live_mic else {
+                return Err("Microphone status is unavailable".to_owned());
+            };
+            finish(
+                request_audio_change(
+                    shared,
+                    AudioChange::Microphone(MicrophoneChange::Mute(true)),
+                    Some(mic.session),
+                ),
+                "Microphone muted".to_owned(),
+            )
+        }
+        ShortcutAction::UnmuteMicrophone => {
+            let Some(mic) = live_mic else {
+                return Err("Microphone status is unavailable".to_owned());
+            };
+            finish(
+                request_audio_change(
+                    shared,
+                    AudioChange::Microphone(MicrophoneChange::Mute(false)),
+                    Some(mic.session),
+                ),
+                "Microphone unmuted".to_owned(),
+            )
+        }
+        ShortcutAction::ToggleMicrophoneMute => {
+            let Some(mic) = live_mic else {
+                return Err("Microphone status is unavailable".to_owned());
+            };
+            let target = !mic.muted;
+            finish(
+                request_audio_change(
+                    shared,
+                    AudioChange::Microphone(MicrophoneChange::Mute(target)),
+                    Some(mic.session),
+                ),
+                if target {
+                    "Microphone muted".to_owned()
+                } else {
+                    "Microphone unmuted".to_owned()
+                },
+            )
+        }
+        ShortcutAction::ToggleSidetone => {
+            let Some(mic) = live_mic else {
+                return Err("Microphone status is unavailable".to_owned());
+            };
+            let target = !mic.settings.monitoring;
+            finish(
+                request_audio_change(
+                    shared,
+                    AudioChange::Microphone(MicrophoneChange::Monitoring(target)),
+                    Some(mic.session),
+                ),
+                if target {
+                    "Sidetone enabled".to_owned()
+                } else {
+                    "Sidetone disabled".to_owned()
+                },
+            )
+        }
+        ShortcutAction::SelectSlot1 | ShortcutAction::SelectSlot2 | ShortcutAction::SelectSlot3 => {
+            let slot = match action {
+                ShortcutAction::SelectSlot1 => 1,
+                ShortcutAction::SelectSlot2 => 2,
+                _ => 3,
+            };
+            finish(
+                request_profile_op(shared, ProfileOp::SelectSlot { slot }),
+                format!("Selected onboard EQ Slot {slot}"),
+            )
+        }
+        ShortcutAction::ShowBatteryOnStation => finish(
+            request_battery_cue(shared),
+            "Showed battery charge on base station".to_owned(),
+        ),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2501,6 +2761,22 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_QUIT_DAEMON => {
                 unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            WM_RELOAD_HOTKEYS => {
+                reload_hotkeys(ctx);
+                return 0;
+            }
+            WM_HOTKEY => {
+                let hotkey_id = wparam as i32;
+                let action = ctx
+                    .hotkeys
+                    .lock()
+                    .ok()
+                    .and_then(|mut mgr| mgr.handle_hotkey(hotkey_id, Instant::now()));
+                if let Some(action) = action {
+                    dispatch_shortcut_async(&ctx.shared, action);
+                }
                 return 0;
             }
             WM_DEVICECHANGE => {
@@ -2603,6 +2879,9 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_DESTROY => {
+                if let Ok(mut mgr) = ctx.hotkeys.lock() {
+                    mgr.unregister_all();
+                }
                 unsafe { PostQuitMessage(0) };
                 return 0;
             }
@@ -2862,6 +3141,7 @@ mod tests {
                 last_sync_unix_seconds: Some(1_700_000_000),
                 station_reads: 1,
                 onboard_profiles: Some(OnboardProfilesState::unknown()),
+                shortcuts: Some(ShortcutsRuntimeState::default()),
             }),
             stop_flag: Arc::new(AtomicBool::new(false)),
             force_reapply: AtomicBool::new(false),
@@ -2876,6 +3156,7 @@ mod tests {
             resumed_at: Mutex::new(None),
             paused_until: Mutex::new(None),
             released: AtomicBool::new(false),
+            shortcut_in_flight: AtomicBool::new(false),
             wake_event: wake_event as usize,
         })
     }
@@ -3154,6 +3435,150 @@ mod tests {
         let resp = handle.join().unwrap();
         assert!(matches!(resp, IpcResponse::Error(ref msg) if msg.contains("disconnected")));
         assert!(live.pending_battery_cue.lock().unwrap().is_none());
+        unsafe { CloseHandle(live.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn global_shortcuts_route_through_verified_daemon_paths_and_reject_offline_or_unconfirmed_mic() {
+        // Offline / sleeping headset rejects audio, mic, profile, and battery shortcuts without queuing.
+        let sleeping = make_shared(ConnectionState::HeadsetSleeping);
+        for action in [
+            ShortcutAction::ChatMixTowardGame,
+            ShortcutAction::ChatMixTowardChat,
+            ShortcutAction::ChatMixCenter,
+            ShortcutAction::TogglePlaybackMute,
+            ShortcutAction::MuteMicrophone,
+            ShortcutAction::UnmuteMicrophone,
+            ShortcutAction::ToggleMicrophoneMute,
+            ShortcutAction::ToggleSidetone,
+            ShortcutAction::SelectSlot2,
+            ShortcutAction::ShowBatteryOnStation,
+        ] {
+            assert!(
+                execute_shortcut_action(&sleeping, action).is_err(),
+                "{action:?} must fail cleanly while headset sleeps"
+            );
+        }
+        assert!(sleeping.pending_audio.lock().unwrap().is_none());
+        assert!(sleeping.pending_profile.lock().unwrap().is_none());
+        assert!(sleeping.pending_battery_cue.lock().unwrap().is_none());
+        unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+
+        // Live headset without confirmed microphone state rejects all mic shortcuts (never unmutes!).
+        let live = make_shared(ConnectionState::Active);
+        for mic_action in [
+            ShortcutAction::MuteMicrophone,
+            ShortcutAction::UnmuteMicrophone,
+            ShortcutAction::ToggleMicrophoneMute,
+            ShortcutAction::ToggleSidetone,
+        ] {
+            assert!(execute_shortcut_action(&live, mic_action).is_err());
+        }
+        assert!(live.pending_audio.lock().unwrap().is_none());
+
+        // Confirmed live microphone + audio routes each action with the exact verified request and session.
+        let mic_session = new_microphone_session();
+        {
+            let mut st = live.daemon_state.lock().unwrap();
+            st.chat_mix_level = Some(128);
+            st.playback_muted = Some(false);
+            st.microphone = Some(MicrophoneState {
+                session: mic_session,
+                muted: true,
+                settings: MicrophoneSettings {
+                    gain: 12,
+                    monitoring: false,
+                    sidetone: 8,
+                },
+            });
+        }
+
+        // Helper: run execute_shortcut_action on a background thread and intercept the queued AudioChange.
+        let expect_audio = |action: ShortcutAction, expected: AudioChange, expected_sess: Option<u64>| {
+            let s = Arc::clone(&live);
+            let h = thread::spawn(move || execute_shortcut_action(&s, action));
+            let pending = loop {
+                if let Some(p) = live.pending_audio.lock().unwrap().take() {
+                    break p;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(pending.change, expected);
+            assert_eq!(pending.microphone_session, expected_sess);
+            let _ = pending.reply.send(IpcResponse::Ok("applied".to_owned()));
+            assert!(h.join().unwrap().is_ok());
+        };
+
+        expect_audio(
+            ShortcutAction::ChatMixTowardGame,
+            AudioChange::ChatMix { level: 127 },
+            None,
+        );
+        expect_audio(
+            ShortcutAction::ChatMixTowardChat,
+            AudioChange::ChatMix { level: 129 },
+            None,
+        );
+        expect_audio(
+            ShortcutAction::ChatMixCenter,
+            AudioChange::ChatMix { level: 128 },
+            None,
+        );
+        expect_audio(
+            ShortcutAction::TogglePlaybackMute,
+            AudioChange::PlaybackMute { muted: true },
+            None,
+        );
+        expect_audio(
+            ShortcutAction::MuteMicrophone,
+            AudioChange::Microphone(MicrophoneChange::Mute(true)),
+            Some(mic_session),
+        );
+        expect_audio(
+            ShortcutAction::UnmuteMicrophone,
+            AudioChange::Microphone(MicrophoneChange::Mute(false)),
+            Some(mic_session),
+        );
+        expect_audio(
+            ShortcutAction::ToggleMicrophoneMute,
+            AudioChange::Microphone(MicrophoneChange::Mute(false)),
+            Some(mic_session),
+        );
+        expect_audio(
+            ShortcutAction::ToggleSidetone,
+            AudioChange::Microphone(MicrophoneChange::Monitoring(true)),
+            Some(mic_session),
+        );
+
+        // Profile selection shortcut queues SelectSlot without flash writes.
+        let s = Arc::clone(&live);
+        let h = thread::spawn(move || execute_shortcut_action(&s, ShortcutAction::SelectSlot3));
+        let pending_prof = loop {
+            if let Some(p) = live.pending_profile.lock().unwrap().take() {
+                break p;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(matches!(pending_prof.op, ProfileOp::SelectSlot { slot: 3 }));
+        let _ = pending_prof.reply.send(IpcResponse::Ok("selected".to_owned()));
+        assert!(h.join().unwrap().is_ok());
+
+        // Saving shortcut config changes must not trigger EQ writes or reverse physical slot in follow mode.
+        let mut prev = Config::default();
+        prev.set_slot_curve(1, "Music", [2.0; 10]);
+        prev.onboard_slot = 1;
+        prev.lock_active_profile = false;
+        let mut onboard = OnboardProfilesState::unknown();
+        onboard.confirmed_active_slot = Some(2);
+        onboard.slots[1].hardware_gains_db = Some([-1.0; 10]);
+        let mut next = prev.clone();
+        next.shortcuts.enabled = true;
+        let (writes, explicit) = reconcile_update_config(&prev, Some(&onboard), &mut next, false);
+        assert!(writes.is_empty());
+        assert_eq!(explicit, None);
+        assert_eq!(next.onboard_slot, 2);
+        assert!(next.shortcuts.enabled);
+
         unsafe { CloseHandle(live.wake_event as HANDLE) };
     }
 }

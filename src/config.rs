@@ -6,6 +6,7 @@ use crate::protocol::{
     MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, STATION_BUTTON_COUNT,
     chat_mix_step_to_raw,
 };
+use crate::shortcuts::GlobalShortcutsConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -563,6 +564,9 @@ pub struct Config {
     /// Absent in legacy single-slot configs (migrated to `onboard_slot` without cloning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_slots: Option<[ProfileSlotConfig; ONBOARD_EQ_SLOT_COUNT]>,
+    /// Optional PC global keyboard shortcuts (disabled by default; require HyperX EQ tray).
+    #[serde(default)]
+    pub shortcuts: GlobalShortcutsConfig,
 }
 
 fn default_enabled() -> bool {
@@ -592,6 +596,7 @@ impl Default for Config {
             chat_mix: ChatMixFocusConfig::default(),
             microphone_presets: MicrophonePresets::default(),
             profile_slots: Some(default_profile_slots()),
+            shortcuts: GlobalShortcutsConfig::default(),
         }
     }
 }
@@ -862,6 +867,7 @@ impl Config {
         }
         cfg.lighting.indicators = cfg.lighting.indicators.sanitized();
         cfg.chat_mix = cfg.chat_mix.sanitized();
+        cfg.shortcuts = cfg.shortcuts.sanitized();
         Ok(cfg)
     }
 
@@ -1372,5 +1378,52 @@ mod tests {
         let serialized = toml::to_string_pretty(&stealth).unwrap();
         let reparsed = Config::from_toml_str(&serialized).unwrap();
         assert_eq!(reparsed.lighting, stealth.lighting);
+    }
+
+    #[test]
+    fn global_shortcuts_start_disabled_roundtrip_and_deduplicate_actions() {
+        use crate::shortcuts::{ShortcutAction, ShortcutCombo, ShortcutKey, ShortcutModifiers};
+
+        // Legacy config without `[shortcuts]` defaults to disabled with no bindings.
+        let legacy = r#"
+            preset_name = "Flat"
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        "#;
+        let parsed = Config::from_toml_str(legacy).unwrap();
+        assert!(!parsed.shortcuts.enabled);
+        assert!(parsed.shortcuts.bindings.is_empty());
+
+        // Configured shortcuts roundtrip cleanly through TOML.
+        let mut cfg = Config::default();
+        cfg.shortcuts.enabled = true;
+        cfg.shortcuts.set_binding(
+            ShortcutAction::MuteMicrophone,
+            ShortcutCombo::new(ShortcutModifiers::new(true, true, false, false), ShortcutKey::M),
+            true,
+        );
+        cfg.shortcuts.set_binding(
+            ShortcutAction::ChatMixCenter,
+            ShortcutCombo::new(ShortcutModifiers::new(true, true, false, false), ShortcutKey::Num0),
+            false,
+        );
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed = Config::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.shortcuts, cfg.shortcuts);
+
+        // Hand-edited duplicate action rows keep the first occurrence in canonical order.
+        let dup_toml = format!(
+            "{serialized}\n[[shortcuts.bindings]]\naction = \"MuteMicrophone\"\nenabled = false\n[shortcuts.bindings.combo]\nkey = \"Z\"\n[shortcuts.bindings.combo.modifiers]\nctrl = true\n"
+        );
+        let cleaned = Config::from_toml_str(&dup_toml).unwrap();
+        assert_eq!(cleaned.shortcuts.bindings.len(), 2);
+        assert_eq!(
+            cleaned
+                .shortcuts
+                .binding_for(ShortcutAction::MuteMicrophone)
+                .unwrap()
+                .combo
+                .key,
+            ShortcutKey::M
+        );
     }
 }

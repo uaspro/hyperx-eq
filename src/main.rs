@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod buttons;
 mod config;
 mod engine;
 mod hid;
@@ -8,6 +9,7 @@ mod ipc;
 mod log;
 mod profiles;
 mod protocol;
+mod shortcuts;
 mod startup;
 mod station;
 mod tray;

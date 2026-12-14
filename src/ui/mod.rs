@@ -24,9 +24,10 @@ use crate::ipc::{
     ConnectionState, DaemonState, IpcRequest, IpcResponse, SlotSyncStatus, send_request,
 };
 use crate::protocol::{CHAT_MIX_MAX, CHAT_MIX_MIN, ONBOARD_EQ_SLOT_COUNT};
+use crate::shortcuts::ShortcutAction;
 use crate::startup::{is_startup_enabled, to_wide};
 use history::{EditSource, History};
-use lighting::{LightsTab, LocalPreview, Zone};
+use lighting::{ActionsTab, LightsTab, LocalPreview, StationMode, Zone};
 use motion::{CurveMotion, Spring};
 use theme::icon;
 use widgets::Kind;
@@ -241,7 +242,10 @@ struct StudioApp {
     editing_slot_settings: bool,
     confirm_restore_backup: bool,
     zone: Zone,
+    station_mode: StationMode,
     lights_tab: LightsTab,
+    actions_tab: ActionsTab,
+    capturing_shortcut: Option<ShortcutAction>,
     preview_cue: Option<LocalPreview>,
 
     toast: Option<Toast>,
@@ -302,6 +306,7 @@ fn initial_state() -> DaemonState {
         last_sync_unix_seconds: None,
         station_reads: 0,
         onboard_profiles: None,
+        shortcuts: None,
     }
 }
 
@@ -372,7 +377,10 @@ impl StudioApp {
             editing_slot_settings: false,
             confirm_restore_backup: false,
             zone: Zone::Knob,
+            station_mode: StationMode::Lighting,
             lights_tab: LightsTab::Effects,
+            actions_tab: ActionsTab::StationKey,
+            capturing_shortcut: None,
             preview_cue: None,
             toast: None,
         }
@@ -970,6 +978,7 @@ impl StudioApp {
             .as_ref()
             .is_some_and(|p| p.is_animated(lights, self.reduced_motion));
         let effects_visible = self.page == Page::Lights
+            && self.station_mode == StationMode::Lighting
             && !self.reduced_motion
             && (preview_moving
                 || (Self::lighting_is_moving(lights)
@@ -998,6 +1007,9 @@ impl StudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.capturing_shortcut.is_some() {
+            return;
+        }
         let typing = ctx
             .memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
@@ -1121,6 +1133,7 @@ impl StudioApp {
             self.page_at = self.now;
             if page != Page::Lights {
                 self.preview_cue = None;
+                self.capturing_shortcut = None;
             }
             // Undo in a toast applies to the page it appeared on.
             if self.toast.as_ref().is_some_and(|t| t.undo) {

@@ -6,6 +6,7 @@ use crate::engine::AudioChange;
 use crate::protocol::{
     BatteryInfo, MicrophoneSettings, ONBOARD_EQ_SLOT_COUNT, PromptSoundMode,
 };
+use crate::shortcuts::ShortcutsRuntimeState;
 use crate::startup::to_wide;
 use serde::{Deserialize, Serialize};
 use std::ptr::{null, null_mut};
@@ -71,6 +72,9 @@ pub struct DaemonState {
     /// Multi-slot onboard hardware EQ state, backup info, and confirmed active slot cue for HX-04.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboard_profiles: Option<OnboardProfilesState>,
+    /// Live PC global shortcut registration state (absent with an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcuts: Option<ShortcutsRuntimeState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
