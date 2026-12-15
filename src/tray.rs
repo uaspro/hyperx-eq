@@ -171,7 +171,6 @@ enum ProfileOp {
         force: bool,
     },
     RestoreBackup,
-    Refresh,
 }
 
 struct PendingProfileOp {
@@ -545,8 +544,6 @@ fn handle_ipc_request(
             },
         ),
         IpcRequest::RestoreOnboardBackup => request_profile_op(shared, ProfileOp::RestoreBackup),
-        IpcRequest::RefreshProfiles => request_profile_op(shared, ProfileOp::Refresh),
-        IpcRequest::ShowBatteryCue => request_battery_cue(shared),
         IpcRequest::PreviewCue { cue } => request_preview_cue(shared, cue),
         IpcRequest::WriteStationButtons { records } => {
             request_button_op(shared, ButtonOp::Write { records })
@@ -558,9 +555,6 @@ fn handle_ipc_request(
             request_button_op(shared, ButtonOp::RestoreAll { factory })
         }
         IpcRequest::RefreshStationButtons => request_button_op(shared, ButtonOp::Refresh),
-        IpcRequest::SetPlaybackVolume { percent } => {
-            request_audio_change(shared, AudioChange::PlaybackVolume { percent }, None)
-        }
         IpcRequest::SetAudio {
             change,
             microphone_session,
@@ -853,7 +847,6 @@ fn request_profile_op(shared: &SharedState, op: ProfileOp) -> IpcResponse {
                 );
             }
         }
-        ProfileOp::Refresh => {}
     }
 
     let id = shared.next_profile_id.fetch_add(1, Ordering::Relaxed);
@@ -1501,7 +1494,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 let _ = pending.reply.send(response);
             }
 
-            // Handle explicit profile IPC commands (SelectSlot, WriteSlot, RestoreBackup, Refresh).
+            // Handle explicit profile IPC commands (SelectSlot, WriteSlot, RestoreBackup).
             let pending_profile = shared.pending_profile.lock().unwrap().take();
             if let Some(pending_profile) = pending_profile {
                 if Instant::now() >= pending_profile.start_before
@@ -1565,9 +1558,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                                 }
                                 Err(e) => Err(e),
                             }
-                        }
-                        ProfileOp::Refresh => {
-                            controller.sync(dev, &mut cfg, &info, &backup_dir, false, None)
                         }
                     };
 

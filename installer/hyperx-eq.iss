@@ -70,9 +70,47 @@ Type: files; Name: "{app}\hyperx-eq.log.old"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+const
+  // Must match SINGLETON_MUTEX_NAME in src\startup.rs: the app holds it while it runs.
+  AppMutex = 'Local\HyperXEQ_SingleInstance_v1';
+
 var
   StartupChoiceLoaded, StartupOff: Boolean;
 
+// Asks a running app to quit, so it finishes any headset write and removes its tray icon, then
+// waits up to 5 seconds for it to exit. CloseApp handles whatever still runs after that.
+procedure QuitApp(FromSetup: Boolean);
+var
+  Exe: String;
+  Code, Waited: Integer;
+begin
+  if not CheckForMutexes(AppMutex) then
+    Exit;
+  Exe := ExpandConstant('{app}\hyperx-eq.exe');
+  // Setup runs its own new copy, which also reaches an older version that has no --quit.
+  if FromSetup then
+  begin
+    try
+      ExtractTemporaryFile('hyperx-eq.exe');
+      Exe := ExpandConstant('{tmp}\hyperx-eq.exe');
+    except
+      Log('Could not extract hyperx-eq.exe: ' + GetExceptionMessage);
+    end;
+  end;
+  if not FileExists(Exe) then
+    Exit;
+  // No waiting on the command itself: if the app does not answer, this still ends after 5 seconds.
+  if not Exec(Exe, '--quit', '', SW_HIDE, ewNoWait, Code) then
+    Exit;
+  Waited := 0;
+  while CheckForMutexes(AppMutex) and (Waited < 5000) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+end;
+
+// Fallback for app windows, an older version and an app that did not quit in time.
 procedure CloseApp;
 var
   Code: Integer;
@@ -113,6 +151,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   // A silent update has no checkbox to read the choice from.
   StartupOff := WizardSilent and StartupTurnedOff;
+  QuitApp(True);
   CloseApp;
   Result := '';
 end;
@@ -121,6 +160,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
+    QuitApp(False);
     CloseApp;
     RegDeleteValue(HKCU, '{#RunKey}', 'HyperXEQ');
   end;
