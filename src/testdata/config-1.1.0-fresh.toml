@@ -1,0 +1,123 @@
+# HyperX Cloud Alpha 2 Wireless — Onboard Hardware DSP Equalizer Config
+# Bands (Hz): [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+# Gain range: -8.0 .. +8.0 dB (0.1 dB hardware precision)
+
+enabled = true
+preset_name = "Flat"
+onboard_slot = 1
+lock_active_profile = false
+with_depop = true
+gains_db = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+prompt_mode = "Tone"
+custom_presets = []
+
+[lighting]
+all_lights_enabled = true
+stealth_mode = false
+brightness = 50
+ring_enabled = true
+ring_mode = "Solid"
+ring_color = [
+    255,
+    0,
+    0,
+]
+buttons_enabled = true
+button_enabled = [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+]
+button_colors = [
+    [
+    197,
+    75,
+    140,
+],
+    [
+    45,
+    104,
+    196,
+],
+    [
+    24,
+    255,
+    240,
+],
+    [
+    231,
+    49,
+    33,
+],
+    [
+    252,
+    153,
+    29,
+],
+    [
+    150,
+    237,
+    69,
+],
+]
+volume_display = false
+
+[lighting.indicators]
+volume = true
+mic_mute = false
+sidetone = false
+steady_in_normal = true
+chat_mix = false
+profile_switch = false
+battery_check = false
+low_battery = false
+rf_disconnect = false
+charging_complete = false
+mic_mute_key = 4
+sidetone_key = 3
+
+[chat_mix]
+game_focus = -3
+chat_focus = 3
+
+[[profile_slots]]
+name = "Slot 1"
+color = [
+    255,
+    46,
+    77,
+]
+
+[[profile_slots]]
+name = "Slot 2"
+color = [
+    0,
+    220,
+    255,
+]
+
+[[profile_slots]]
+name = "Slot 3"
+color = [
+    255,
+    165,
+    0,
+]
+
+[shortcuts]
+enabled = false
+bindings = []

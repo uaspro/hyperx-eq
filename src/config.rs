@@ -1565,4 +1565,80 @@ mod tests {
         let reloaded = Config::from_toml_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(reloaded.custom_presets, cfg.custom_presets);
     }
+
+    // ---- Review wave 1: configs written by 1.1.0 ----
+
+    /// Files written by 1.1.0's `Config::save` (generated with the 1.1.0 code): its first-run
+    /// config, and one with every section edited.
+    const V1_1_0_FRESH: &str = include_str!("testdata/config-1.1.0-fresh.toml");
+    const V1_1_0_CUSTOMIZED: &str = include_str!("testdata/config-1.1.0-customized.toml");
+
+    /// Every key of `old` is still in `new`, with the same value.
+    fn assert_keeps_every_key(old: &toml::Value, new: &toml::Value, path: &str) {
+        match (old, new) {
+            (toml::Value::Table(old), toml::Value::Table(new)) => {
+                for (key, value) in old {
+                    let Some(kept) = new.get(key) else {
+                        panic!("{path}.{key} is lost");
+                    };
+                    assert_keeps_every_key(value, kept, &format!("{path}.{key}"));
+                }
+            }
+            (toml::Value::Array(old), toml::Value::Array(new)) => {
+                assert_eq!(old.len(), new.len(), "{path} changes length");
+                for (i, (value, kept)) in old.iter().zip(new).enumerate() {
+                    assert_keeps_every_key(value, kept, &format!("{path}[{i}]"));
+                }
+            }
+            _ => assert_eq!(old, new, "{path} changes"),
+        }
+    }
+
+    #[test]
+    fn configs_written_by_1_1_0_load_from_disk_and_save_without_losing_anything() {
+        let dir = std::env::temp_dir().join(format!("hyperx-eq-v110-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut loaded = Vec::new();
+        for (name, text) in [("fresh", V1_1_0_FRESH), ("customized", V1_1_0_CUSTOMIZED)] {
+            // Read back from a file, as `load_or_create` does, never from the real %APPDATA%.
+            let path = dir.join(format!("{name}.toml"));
+            fs::write(&path, text).unwrap();
+            let cfg = Config::from_toml_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(!cfg.prevent_clipping, "{name}: 1.1.0 users keep their loudness");
+
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert!(saved.contains("prevent_clipping = false"), "{name}");
+            let old: toml::Value = toml::from_str(text).unwrap();
+            let new: toml::Value = toml::from_str(&saved).unwrap();
+            assert_keeps_every_key(&old, &new, name);
+            assert_eq!(Config::from_toml_str(&saved).unwrap(), cfg, "{name}");
+            loaded.push(cfg);
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        let fresh = &loaded[0];
+        assert_eq!(fresh.preset_name, "Flat");
+        assert_eq!(fresh.gains_db, [0.0; 10]);
+
+        // Removed and renamed presets, the removed focus steps and the removed lock switch all
+        // survive, and the curves written for them stay exactly as stored.
+        let customized = &loaded[1];
+        assert_eq!(customized.onboard_slot, 2);
+        assert_eq!(customized.preset_name, "Harman Reference");
+        assert_eq!(customized.slot_name(1), "Alpha 2 Bass Slam");
+        assert_eq!(customized.slot_desired_gains(1), Some(BASS_SLAM));
+        assert_eq!(customized.gains_to_write(&BASS_SLAM), BASS_SLAM);
+        assert_eq!(customized.slot_name(3), "Movies");
+        assert_eq!(customized.slot_desired_gains(3), None);
+        assert_eq!(customized.slot_color(3), [10, 200, 30]);
+        assert!(customized.lock_active_profile);
+        assert!(!customized.with_depop);
+        assert_eq!(customized.prompt_mode, PromptSoundMode::Voice);
+        assert_eq!(customized.chat_mix.game_focus, -5);
+        assert_eq!(customized.chat_mix.chat_focus, 2);
+        assert_eq!(customized.custom_presets.len(), 1);
+        assert_eq!(customized.custom_presets[0].name, "My V");
+        assert!(customized.lighting.stealth_mode);
+        assert_eq!(customized.lighting.brightness, 70);
+    }
 }

@@ -1,0 +1,161 @@
+# HyperX Cloud Alpha 2 Wireless — Onboard Hardware DSP Equalizer Config
+# Bands (Hz): [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+# Gain range: -8.0 .. +8.0 dB (0.1 dB hardware precision)
+
+enabled = true
+preset_name = "Harman Reference"
+onboard_slot = 2
+lock_active_profile = true
+with_depop = false
+gains_db = [
+    2.799999952316284,
+    2.200000047683716,
+    0.5,
+    -1.2000000476837158,
+    -0.4000000059604645,
+    0.20000000298023224,
+    1.399999976158142,
+    2.200000047683716,
+    1.0,
+    -0.5,
+]
+prompt_mode = "Voice"
+
+[[custom_presets]]
+name = "My V"
+gains_db = [
+    4.0,
+    3.0,
+    1.0,
+    0.0,
+    -1.0,
+    0.0,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+]
+
+[lighting]
+all_lights_enabled = false
+stealth_mode = true
+brightness = 70
+ring_enabled = true
+ring_mode = "Solid"
+ring_color = [
+    255,
+    0,
+    0,
+]
+buttons_enabled = true
+button_enabled = [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+]
+button_colors = [
+    [
+    197,
+    75,
+    140,
+],
+    [
+    45,
+    104,
+    196,
+],
+    [
+    24,
+    255,
+    240,
+],
+    [
+    231,
+    49,
+    33,
+],
+    [
+    252,
+    153,
+    29,
+],
+    [
+    150,
+    237,
+    69,
+],
+]
+volume_display = false
+
+[lighting.indicators]
+volume = true
+mic_mute = false
+sidetone = false
+steady_in_normal = true
+chat_mix = false
+profile_switch = false
+battery_check = false
+low_battery = false
+rf_disconnect = false
+charging_complete = false
+mic_mute_key = 4
+sidetone_key = 3
+
+[chat_mix]
+game_focus = -5
+chat_focus = 2
+
+[[profile_slots]]
+name = "Alpha 2 Bass Slam"
+gains_db = [
+    8.0,
+    6.5,
+    3.5,
+    0.5,
+    0.5,
+    1.2000000476837158,
+    2.5999999046325684,
+    4.800000190734863,
+    5.400000095367432,
+    7.0,
+]
+color = [
+    255,
+    46,
+    77,
+]
+
+[[profile_slots]]
+name = "Harman Reference"
+gains_db = [
+    2.799999952316284,
+    2.200000047683716,
+    0.5,
+    -1.2000000476837158,
+    -0.4000000059604645,
+    0.20000000298023224,
+    1.399999976158142,
+    2.200000047683716,
+    1.0,
+    -0.5,
+]
+color = [
+    0,
+    220,
+    255,
+]
+
+[[profile_slots]]
+name = "Movies"
+color = [
+    10,
+    200,
+    30,
+]
+
+[shortcuts]
+enabled = false
+bindings = []

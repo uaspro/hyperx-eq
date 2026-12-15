@@ -2312,4 +2312,63 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ---- Review wave 1: upgrading from 1.1.0 ----
+
+    #[test]
+    fn configs_written_by_1_1_0_cause_no_writes_on_startup_and_edits_stay_as_drawn() {
+        const BASS_SLAM: [f32; 10] = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0];
+        const BALANCED: [f32; 10] = [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5];
+        let dir = temp_backup_dir("v110-upgrade");
+
+        // The headset holds what 1.1.0 wrote for this config: its stored curves, not lowered.
+        let mut dev = FakeHeadset::with_three_curves("UNIT-V110", BASS_SLAM, BALANCED, CURVE_C, 2);
+        let mut cfg =
+            Config::from_toml_str(include_str!("testdata/config-1.1.0-customized.toml")).unwrap();
+        let info = dev.info.clone();
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+
+        // Starting the new version and reconnecting write nothing.
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        ctrl.reset_connection(false);
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert!(dev.eq_writes.is_empty());
+        assert_eq!(cfg.slot_name(3), "Movies");
+        assert_eq!(cfg.slot_desired_gains(3), Some(CURVE_C));
+
+        // Prevent clipping stays off, so an edit writes the curve exactly as drawn.
+        let mut edited = BASS_SLAM;
+        edited[9] = 6.5;
+        ctrl.write_slot(
+            &mut dev,
+            &mut cfg,
+            &info,
+            &dir,
+            PendingSlotWrite {
+                slot: 1,
+                name: "Alpha 2 Bass Slam".to_owned(),
+                gains_db: edited,
+                force: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(dev.eq_writes, vec![1]);
+        assert_eq!(dev.slots[0].gains_db(), edited);
+
+        // A first-run 1.1.0 config adopts boosted headset curves without writing or lowering them.
+        let mut dev = FakeHeadset::with_three_curves("UNIT-V110-NEW", CURVE_A, CURVE_B, CURVE_C, 1);
+        let mut cfg =
+            Config::from_toml_str(include_str!("testdata/config-1.1.0-fresh.toml")).unwrap();
+        let info = dev.info.clone();
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert!(dev.eq_writes.is_empty());
+        assert!(!cfg.prevent_clipping);
+        assert_eq!(cfg.slot_desired_gains(1), Some(CURVE_A));
+        assert_eq!(cfg.gains_db, CURVE_A);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

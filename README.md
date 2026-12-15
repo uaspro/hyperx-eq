@@ -26,13 +26,13 @@
 <td width="50%" valign="top">
 
 ### 🎧 No lag, no crackle
-Your EQ is saved to the headset's own DSP chip, and sound goes straight through the standard Windows USB audio driver. You get **0 ms added latency** and **0% CPU** while listening, and a fully loaded PC can't make the audio stutter.
+Your EQ is saved to the headset's own DSP chip, and sound goes straight through the standard Windows USB audio driver. You get **0 ms added latency** and **0% CPU** while listening, and a fully loaded PC can't make the audio stutter. **Prevent clipping** lowers boosted curves so loud sounds don't distort.
 
 </td>
 <td width="50%" valign="top">
 
 ### 🎚️ Easy to use
-Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-in preset. Keep three sounds in the headset's EQ slots and switch between them with the wheel on the base station. The Gain slider next to the curve sets the headset's own hardware volume.
+Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-in preset. Keep three sounds in the headset's EQ slots and switch between them with the wheel on the base station. Works with screen readers such as Narrator and NVDA.
 
 </td>
 </tr>
@@ -54,7 +54,7 @@ Give each station key its own tap, double-tap, and hold action: mic, game/chat m
 <td valign="top">
 
 ### 🎙️ Everything at a glance
-Battery, volume, and game/chat balance, plus microphone mute, gain, and sidetone, all on one page. Optional PC shortcuts switch EQ slots, the mix, or your mic from anywhere.
+Set the volume and game/chat balance and check the battery, plus microphone mute, gain, and sidetone, all on one page. Optional PC shortcuts switch EQ slots, the mix, or your mic from anywhere.
 
 </td>
 <td valign="top">
@@ -68,13 +68,13 @@ One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window free
 <td valign="top">
 
 ### 🛡️ Built to be reliable
-Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
+Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed: once you let go of a point, or once you stop scrolling. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
 
 </td>
 <td valign="top">
 
 ### 🔒 Private and open
-No account, no internet access, no telemetry. MIT licensed, and you can bring your NGENUITY presets with you.
+No account, no internet access, no telemetry. To check for updates, **Release notes** in **Settings** opens the releases page in your browser. MIT licensed, and you can bring your NGENUITY presets with you.
 
 </td>
 </tr>
@@ -138,8 +138,11 @@ $app = "$env:LOCALAPPDATA\hyperx-eq\hyperx-eq.exe"
 & $app --import-ngenuity "<Preset Name>"    # Import a 10-band preset from NGENUITY
 & $app --install-startup                    # Start with Windows
 & $app --uninstall-startup                  # Don't start with Windows
+& $app --quit                               # Close the running tray app
 & $app --version                            # Show the app version
 ```
+
+While the tray app is running, headset commands go through it, and `--status` shows what it last read from the headset. Without it, they talk to the headset directly. A command that fails prints why and exits with a non-zero code.
 
 </details>
 
@@ -152,6 +155,8 @@ Settings are saved to `%APPDATA%\hyperx-eq\config.toml`, which is created with t
 preset_name = "Alpha 2 Clean V"
 onboard_slot = 1
 gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]   # 32 Hz to 16 kHz, ±8 dB
+prevent_clipping = true      # lower what is written so the loudest band sits at 0 dB
+lock_active_profile = false  # true turns the station wheel back to this slot
 
 [lighting]
 all_lights_enabled = true    # false turns off every light on the base station
@@ -159,7 +164,7 @@ stealth_mode = false         # true keeps the station dark until an alert lights
 volume_display = true        # while dark, still show volume changes on the ring for 2 s
 ```
 
-The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were.
+The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were. A config file from version 1.1.0 or older has no `prevent_clipping` line and loads with it off, so your sound stays as loud as before until you turn it on. `lock_active_profile` can only be set here.
 
 </details>
 
@@ -171,6 +176,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
+
+`rust-toolchain.toml` pins the Rust version that CI and releases use; rustup installs it on the first build.
 
 The app talks to the headset over HyperX's USB HID protocol (`VID_03F0&PID_08BE`, usage page `0xFF13`) and writes the EQ to the headset's onboard Airoha DSP.
 
