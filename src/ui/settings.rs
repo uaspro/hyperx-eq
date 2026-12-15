@@ -15,6 +15,9 @@ use eframe::egui::{
     WidgetType,
 };
 
+/// What's new in each version, and where updates are downloaded. The app itself never goes online.
+pub(super) const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+
 impl StudioApp {
     pub(super) fn draw_settings(&mut self, ui: &mut Ui, rect: Rect) {
         let w = (rect.width() - 16.0) * 0.5;
@@ -59,6 +62,14 @@ impl StudioApp {
                         .margin(egui::Margin::symmetric(10, 7))
                         .desired_width(ui.available_width() - 104.0),
                 );
+                // egui gives text fields no accessible name; the hint text is only painted.
+                edit.widget_info(|| {
+                    WidgetInfo::labeled(
+                        WidgetType::TextEdit,
+                        ui.is_enabled(),
+                        "NGENUITY preset name",
+                    )
+                });
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let name = self.import_name.trim().to_owned();
                 ui.add_enabled_ui(!name.is_empty(), |ui| {
@@ -113,7 +124,21 @@ impl StudioApp {
             );
             info_row(ui, "Serial number", self.state.serial.as_deref().unwrap_or("-"));
             ui.add_space(4.0);
-            widgets::section(ui, "About");
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    widgets::section(ui, "About");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::button(ui, None, "Release notes", Kind::Quiet)
+                            .on_hover_text(format!("Opens {RELEASES_URL} in your browser"))
+                            .clicked()
+                        {
+                            self.send(WorkerCommand::OpenUrl(RELEASES_URL.to_owned()));
+                        }
+                    });
+                },
+            );
         });
     }
 

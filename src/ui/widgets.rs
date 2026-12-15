@@ -420,8 +420,12 @@ pub fn color_choice(ui: &mut Ui, color: &mut [u8; 3]) {
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size = Vec2::new(44.0, 28.0);
-        ui.color_edit_button_srgb(color)
-            .on_hover_text("Pick any color");
+        let custom = ui.color_edit_button_srgb(color);
+        // egui leaves its color button unnamed for screen readers.
+        custom.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::ColorButton, ui.is_enabled(), "Custom color")
+        });
+        custom.on_hover_text("Pick any color");
         note(
             ui,
             &format!("Custom  #{:02X}{:02X}{:02X}", color[0], color[1], color[2]),
