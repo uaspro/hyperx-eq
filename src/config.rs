@@ -620,6 +620,10 @@ pub struct Config {
     /// it off so nobody's loudness changes silently; fresh configs turn it on.
     #[serde(default)]
     pub prevent_clipping: bool,
+    /// Show a Windows notification once when the headset battery drops below 15 % while not
+    /// charging. On by default, also for configs written before the setting existed.
+    #[serde(default = "default_true")]
+    pub low_battery_notification: bool,
     /// Headset notification sound mode (Tone / Beep vs Voice).
     #[serde(default)]
     pub prompt_mode: PromptSoundMode,
@@ -663,6 +667,7 @@ impl Default for Config {
             with_depop: default_with_depop(),
             gains_db: DEFAULT_PRESET_GAINS,
             prevent_clipping: true,
+            low_battery_notification: true,
             prompt_mode: PromptSoundMode::Tone,
             custom_presets: Vec::new(),
             lighting: StationLightingConfig::default(),
@@ -1836,5 +1841,23 @@ mod tests {
         let again = Config::from_toml_str(&resaved).unwrap().lighting.indicators;
         assert_eq!(again.mic_mute_key_choice(), StatusKeyChoice::LegacyDefault(4));
         assert_eq!(again.sidetone_key_choice(), StatusKeyChoice::LegacyDefault(3));
+    }
+
+    // ---- WP-F: Battery and tray ----
+
+    #[test]
+    fn the_low_battery_notification_is_on_for_fresh_and_1_1_0_configs_and_a_switch_off_sticks() {
+        assert!(Config::default().low_battery_notification);
+        for text in [V1_1_0_FRESH, V1_1_0_CUSTOMIZED] {
+            assert!(!text.contains("low_battery_notification"));
+            assert!(Config::from_toml_str(text).unwrap().low_battery_notification);
+        }
+        let off = Config {
+            low_battery_notification: false,
+            ..Config::default()
+        };
+        let saved = toml::to_string_pretty(&off).unwrap();
+        assert!(saved.contains("low_battery_notification = false"));
+        assert!(!Config::from_toml_str(&saved).unwrap().low_battery_notification);
     }
 }

@@ -4,6 +4,7 @@
 use super::theme::{self, icon};
 use super::widgets;
 use super::StudioApp;
+use crate::battery;
 use crate::protocol::{
     CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, PromptSoundMode, chat_mix_raw_to_step,
     chat_mix_step_to_raw, format_chat_mix_step,
@@ -62,9 +63,10 @@ impl StudioApp {
             None => (theme::RAISED, "Battery"),
         };
         let text = battery.map(|b| format!("{}%", b.percent));
+        let battery_center = Pos2::new(full.left() + full.width() * 0.25, y);
         draw_gauge(
             ui,
-            Pos2::new(full.left() + full.width() * 0.25, y),
+            battery_center,
             r,
             self.battery.value / 100.0,
             color,
@@ -72,6 +74,28 @@ impl StudioApp {
             caption,
             live,
         );
+        // How long the charge lasts, level with the volume slider. Known only while discharging.
+        if let Some(minutes) = self
+            .state
+            .battery_minutes_left
+            .filter(|_| live && battery.is_some_and(|b| !b.charging))
+        {
+            let left = format!("About {} left", battery::format_time_left(minutes));
+            let at = Rect::from_center_size(
+                Pos2::new(battery_center.x, y + r + 20.0),
+                Vec2::new((full.width() * 0.5 - 24.0).min(200.0), 24.0),
+            );
+            let resp = ui.interact(at, ui.id().with("battery-left"), Sense::hover());
+            resp.widget_info(|| WidgetInfo::labeled(egui::WidgetType::Label, true, &left));
+            ui.painter().text(
+                at.center(),
+                Align2::CENTER_CENTER,
+                &left,
+                theme::body(12.5),
+                theme::TEXT_SOFT,
+            );
+            resp.on_hover_text("Estimated from how fast the battery drained since the last charge");
+        }
 
         let muted = self.state.playback_muted.filter(|_| show_values) == Some(true);
         let vol_text = self

@@ -1,6 +1,7 @@
 //! Native Win32 system tray icon, USB hotplug & power-resume listener, local IPC server,
 //! and zero-CPU HID monitor (sole HID owner).
 
+use crate::battery::{BatteryWatch, Reading, format_time_left, low_battery_message};
 use crate::buttons::{
     ButtonProtocolError, StationButtonTable, hardware_remap_status, load_button_backup,
     read_station_assignments, restore_all_station_keys, restore_station_key,
@@ -14,7 +15,7 @@ use crate::engine::{
     set_audio,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
-use crate::indicators::{CueEvent, IndicatorController};
+use crate::indicators::{CueEvent, IndicatorController, LOW_BATTERY_THRESHOLD};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
     OnboardProfilesState, StationButtonsState, serve_pipe, wake_pipe_for_shutdown,
@@ -31,6 +32,7 @@ use crate::shortcuts::{
 use crate::startup::{install_startup, is_startup_enabled, to_wide, uninstall_startup};
 use crate::{log_error, log_info, log_warn};
 
+use std::cell::RefCell;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,8 +53,8 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DBT_DEVTYP_DEVICEINTERFACE,
@@ -73,6 +75,8 @@ const WM_STATUS_UPDATE: u32 = WM_APP + 2;
 const WM_SHOW_UI: u32 = WM_APP + 3;
 const WM_QUIT_DAEMON: u32 = WM_APP + 4;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 5;
+/// Show the low-battery notification; `wParam` is the charge in percent.
+const WM_BATTERY_LOW: u32 = WM_APP + 6;
 const TIMER_RETRY_TRAY: usize = 1;
 
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -89,10 +93,7 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const IDM_STATUS: usize = 1001;
 const IDM_OPEN_UI: usize = 1002;
 const IDM_TOGGLE_EQ: usize = 1003;
-const IDM_REAPPLY: usize = 1004;
 const IDM_STARTUP: usize = 1005;
-const IDM_OPEN_CONFIG: usize = 1006;
-const IDM_OPEN_LOG: usize = 1007;
 const IDM_QUIT: usize = 1008;
 const IDM_MICROPHONE: usize = 1009;
 const IDM_SLOT_1: usize = 1010;
@@ -154,6 +155,8 @@ struct SharedState {
     released: AtomicBool,
     /// Prevents overlapping global-shortcut worker dispatches from firing double actions.
     shortcut_in_flight: AtomicBool,
+    /// Low-battery notification and time-left estimate, fed by every battery reading.
+    battery_watch: Mutex<BatteryWatch>,
     wake_event: usize, // Win32 HANDLE stored as usize for Send+Sync
 }
 
@@ -224,48 +227,75 @@ impl SharedState {
 struct WindowContext {
     shared: Arc<SharedState>,
     hwnd: HWND,
-    icons: TrayIcons,
+    /// Only the window thread touches the icons.
+    icons: RefCell<TrayIcons>,
     taskbar_created_msg: u32,
     dev_notify: *mut core::ffi::c_void,
     tray_added: AtomicBool,
     hotkeys: Mutex<HotkeyManager<Win32HotkeyBackend>>,
 }
 
+impl TrayColor {
+    fn badge_rgb(self) -> (u8, u8, u8) {
+        match self {
+            TrayColor::Green => (0x22, 0xC5, 0x5E), // emerald green
+            TrayColor::Amber => (0xF5, 0x9E, 0x0B), // warm amber
+            TrayColor::Gray => (0x94, 0xA3, 0xB8),  // slate gray
+            TrayColor::Red => (0xEF, 0x44, 0x44),   // alert red
+        }
+    }
+}
+
+/// Battery bar along the bottom of the tray icon, in 10 % steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatteryBar {
+    /// Filled tenths; at least one while any charge is left.
+    tenths: u8,
+    low: bool,
+    charging: bool,
+}
+
+impl BatteryBar {
+    fn of(percent: u8, charging: bool) -> Self {
+        let percent = percent.min(100);
+        Self {
+            tenths: if percent == 0 { 0 } else { ((percent + 5) / 10).max(1) },
+            low: !charging && percent < LOW_BATTERY_THRESHOLD,
+            charging,
+        }
+    }
+}
+
+/// What the tray icon shows: the status dot and, while the headset is connected, its battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayIconKey {
+    color: TrayColor,
+    battery: Option<BatteryBar>,
+}
+
+/// Tray icons made so far; each one is made the first time it is shown.
+#[derive(Default)]
 struct TrayIcons {
-    green: HICON,
-    amber: HICON,
-    gray: HICON,
-    red: HICON,
+    made: Vec<(TrayIconKey, HICON)>,
 }
 
 impl TrayIcons {
-    fn create() -> Self {
-        Self {
-            green: make_circle_icon(0x22, 0xC5, 0x5E), // emerald green
-            amber: make_circle_icon(0xF5, 0x9E, 0x0B), // warm amber
-            gray: make_circle_icon(0x94, 0xA3, 0xB8),  // slate gray
-            red: make_circle_icon(0xEF, 0x44, 0x44),   // alert red
+    fn get(&mut self, key: TrayIconKey) -> HICON {
+        if let Some(&(_, icon)) = self.made.iter().find(|(k, _)| *k == key) {
+            return icon;
         }
-    }
-
-    fn for_color(&self, c: TrayColor) -> HICON {
-        match c {
-            TrayColor::Green => self.green,
-            TrayColor::Amber => self.amber,
-            TrayColor::Gray => self.gray,
-            TrayColor::Red => self.red,
+        let icon = make_tray_icon(key);
+        if !icon.is_null() {
+            self.made.push((key, icon));
         }
+        icon
     }
 }
 
 impl Drop for TrayIcons {
     fn drop(&mut self) {
-        unsafe {
-            for icon in [self.green, self.amber, self.gray, self.red] {
-                if !icon.is_null() {
-                    DestroyIcon(icon);
-                }
-            }
+        for &(_, icon) in &self.made {
+            unsafe { DestroyIcon(icon) };
         }
     }
 }
@@ -284,6 +314,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         mcu_fw: None,
         headset_fw: None,
         battery: None,
+        battery_minutes_left: None,
         playback_volume: None,
         playback_muted: None,
         chat_mix_level: None,
@@ -321,6 +352,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         paused_until: Mutex::new(None),
         released: AtomicBool::new(false),
         shortcut_in_flight: AtomicBool::new(false),
+        battery_watch: Mutex::new(BatteryWatch::default()),
         wake_event: wake_event as usize,
     });
 
@@ -367,7 +399,7 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
     let ctx = Box::new(WindowContext {
         shared: Arc::clone(&shared),
         hwnd,
-        icons: TrayIcons::create(),
+        icons: RefCell::new(TrayIcons::default()),
         taskbar_created_msg,
         dev_notify,
         tray_added: AtomicBool::new(false),
@@ -452,6 +484,7 @@ fn handle_ipc_request(
                     mcu_fw: None,
                     headset_fw: None,
                     battery: None,
+                    battery_minutes_left: None,
                     playback_volume: None,
                     playback_muted: None,
                     chat_mix_level: None,
@@ -1373,6 +1406,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     controller.reset_connection(true);
                     indicators.on_usb_disconnected();
                     st.battery = None;
+                    st.battery_minutes_left = None;
+                    *shared.battery_watch.lock().unwrap() = BatteryWatch::default();
                     st.playback_volume = None;
                     st.playback_muted = None;
                     st.chat_mix_level = None;
@@ -1767,6 +1802,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     )
                 } else if let Some(bat) = query_battery(dev).or(last_battery) {
                     last_battery = Some(bat);
+                    record_battery(&shared, hwnd_usize, bat, cfg.low_battery_notification);
                     if let Ok(mut st) = shared.daemon_state.lock() {
                         st.battery = Some(BatteryInfoDto::from(bat));
                         st.last_sync_unix_seconds = Some(unix_now());
@@ -2017,6 +2053,8 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             });
             match dev.wait_notification_or_signal(wake_event, timeout_ms) {
                 Ok(WaitEvent::Notification(Notification::BatteryChanged(b))) => {
+                    let minutes_left =
+                        record_battery(&shared, hwnd_usize, b, cfg.low_battery_notification);
                     if last_battery != Some(b) {
                         last_battery = Some(b);
                         log_info!("Battery update: {}% (charging={})", b.percent, b.charging);
@@ -2024,11 +2062,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                             st.battery = Some(BatteryInfoDto::from(b));
                             st.last_sync_unix_seconds = Some(unix_now());
                         }
-                        let bat_str = if b.charging {
-                            format!(" • {}% (charging)", b.percent)
-                        } else {
-                            format!(" • {}%", b.percent)
-                        };
+                        let bat_str = battery_suffix(Some(b), minutes_left);
                         let slot_label = cfg.slot_name(cfg.onboard_slot);
                         if let Ok(mut guard) = shared.status.lock() {
                             guard.headline = if cfg.enabled {
@@ -2444,6 +2478,8 @@ fn apply_sync_outcome_to_state(
     *last_synced_config = Some(cfg.clone());
     if let Some(b) = outcome.snapshot.battery {
         *last_battery = Some(b);
+        // Before `update_all_state` marks the link live, so a reconnect read is not a drop.
+        record_battery(shared, hwnd_usize, b, cfg.low_battery_notification);
     }
     if let Some(pm) = outcome.snapshot.prompt_mode {
         *last_prompt = Some(pm);
@@ -2460,11 +2496,8 @@ fn apply_sync_outcome_to_state(
             outcome.prompt_updated
         );
     }
-    let bat_str = match *last_battery {
-        Some(b) if b.charging => format!(" • {}% (charging)", b.percent),
-        Some(b) => format!(" • {}%", b.percent),
-        None => String::new(),
-    };
+    let minutes_left = shared.daemon_state.lock().unwrap().battery_minutes_left;
+    let bat_str = battery_suffix(*last_battery, minutes_left);
     let slot_label = cfg.slot_name(cfg.onboard_slot);
     let (color, conn, headline, tooltip) = if cfg.enabled {
         (
@@ -2516,6 +2549,50 @@ fn retry_delay(failures: u32) -> Duration {
     const STEPS: [u64; 5] = [2, 5, 15, 30, 60];
     let i = (failures.max(1) as usize - 1).min(STEPS.len() - 1);
     Duration::from_secs(STEPS[i])
+}
+
+/// Feed one battery reading to the low-battery notification and the time-left estimate, which
+/// lands in `DaemonState`. Returns true when the notification should show. A reading counts as a
+/// drop only when the headset link was already up; the first one after it comes back does not.
+fn observe_battery(shared: &SharedState, battery: BatteryInfo, notify: bool) -> bool {
+    let mut st = shared.daemon_state.lock().unwrap();
+    let reading = if st.connection.audio_is_live() {
+        Reading::Live
+    } else {
+        Reading::Reconnect
+    };
+    let mut watch = shared.battery_watch.lock().unwrap();
+    let show = watch.observe(battery, reading, notify, Instant::now());
+    st.battery_minutes_left = watch.minutes_left();
+    show
+}
+
+/// [`observe_battery`], then ask the tray window to show the notification when it is due.
+/// Returns the minutes left, if known.
+fn record_battery(
+    shared: &SharedState,
+    hwnd_usize: usize,
+    battery: BatteryInfo,
+    notify: bool,
+) -> Option<u32> {
+    if observe_battery(shared, battery, notify) && hwnd_usize != 0 {
+        log_info!("Battery low ({}%); showing a Windows notification", battery.percent);
+        unsafe {
+            PostMessageW(hwnd_usize as HWND, WM_BATTERY_LOW, battery.percent as WPARAM, 0)
+        };
+    }
+    shared.daemon_state.lock().unwrap().battery_minutes_left
+}
+
+/// Battery part of the tray status and tooltip: " • 64%", " • 64% (charging)" or
+/// " • 64%, about 12 h left".
+fn battery_suffix(battery: Option<BatteryInfo>, minutes_left: Option<u32>) -> String {
+    match (battery, minutes_left) {
+        (Some(b), _) if b.charging => format!(" • {}% (charging)", b.percent),
+        (Some(b), Some(m)) => format!(" • {}%, about {} left", b.percent, format_time_left(m)),
+        (Some(b), None) => format!(" • {}%", b.percent),
+        (None, _) => String::new(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2591,6 +2668,12 @@ unsafe fn add_or_update_tray_icon(ctx: &WindowContext, msg: u32) -> bool {
         Ok(s) => (s.color, s.tooltip.clone()),
         Err(_) => (TrayColor::Gray, "HyperX EQ".to_string()),
     };
+    // The battery bar shows only while the headset is connected.
+    let battery = ctx.shared.daemon_state.lock().ok().and_then(|st| {
+        st.battery
+            .filter(|_| st.connection.audio_is_live())
+            .map(|b| BatteryBar::of(b.percent, b.charging))
+    });
 
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -2598,13 +2681,8 @@ unsafe fn add_or_update_tray_icon(ctx: &WindowContext, msg: u32) -> bool {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
-    nid.hIcon = ctx.icons.for_color(color);
-
-    let wide_tip = to_wide(&tip);
-    let max_len = nid.szTip.len().saturating_sub(1);
-    let copy_len = wide_tip.len().min(max_len);
-    nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
-    nid.szTip[copy_len] = 0;
+    nid.hIcon = ctx.icons.borrow_mut().get(TrayIconKey { color, battery });
+    copy_wide(&mut nid.szTip, &tip);
 
     let actual_msg = if msg == NIM_MODIFY && !ctx.tray_added.load(Ordering::Relaxed) {
         NIM_ADD
@@ -2647,9 +2725,118 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
+/// Copy `text` into a fixed Win32 string buffer, cut to fit and always terminated.
+fn copy_wide(dst: &mut [u16], text: &str) {
+    let wide = to_wide(text);
+    let len = wide.len().min(dst.len().saturating_sub(1));
+    dst[..len].copy_from_slice(&wide[..len]);
+    dst[len] = 0;
+}
+
+/// Show the Windows low-battery notification from the tray icon.
+unsafe fn show_low_battery_notification(ctx: &WindowContext, percent: u8) {
+    let minutes_left = ctx
+        .shared
+        .daemon_state
+        .lock()
+        .ok()
+        .and_then(|st| st.battery_minutes_left);
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = ctx.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    copy_wide(&mut nid.szInfoTitle, "Headset battery is low");
+    copy_wide(&mut nid.szInfo, &low_battery_message(percent, minutes_left));
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
+        log_warn!("Could not show the low battery notification (err={})", unsafe {
+            GetLastError()
+        });
+    }
+}
+
 /// "Show battery on station" needs a live headset with a known charge, and no alert switch.
 fn battery_check_available(st: &DaemonState) -> bool {
     st.connection.audio_is_live() && st.battery.is_some()
+}
+
+/// One row of the tray menu: its command (0 for separators), Win32 flags and text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuItem {
+    id: usize,
+    flags: u32,
+    text: String,
+}
+
+impl MenuItem {
+    fn new(id: usize, flags: u32, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            flags,
+            text: text.into(),
+        }
+    }
+
+    fn separator() -> Self {
+        Self::new(0, MF_SEPARATOR, "")
+    }
+}
+
+/// The tray menu (decision D8): version, status, Open, EQ on, the three slots, the microphone,
+/// Show battery on station, Start with Windows and Quit. Settings > Troubleshooting has the rest.
+fn tray_menu(st: &DaemonState, headline: &str, startup_enabled: bool) -> Vec<MenuItem> {
+    let checked = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+    let grayed = |enabled: bool| MF_STRING | if enabled { 0 } else { MF_GRAYED };
+    let live = st.connection.audio_is_live();
+    let supported_slots = st
+        .onboard_profiles
+        .as_ref()
+        .map_or(ONBOARD_EQ_SLOT_COUNT as u8, |p| p.supported_slots);
+    let active_slot = st
+        .onboard_profiles
+        .as_ref()
+        .and_then(|p| p.confirmed_active_slot)
+        .unwrap_or(st.config.onboard_slot);
+    let (mic_label, mic_action) = tray_microphone_action(st.live_microphone());
+
+    let mut items = vec![
+        MenuItem::new(
+            IDM_STATUS,
+            MF_STRING | MF_GRAYED,
+            format!("HyperX EQ {}", env!("CARGO_PKG_VERSION")),
+        ),
+        MenuItem::new(IDM_STATUS, MF_STRING | MF_GRAYED, headline),
+        MenuItem::separator(),
+        MenuItem::new(IDM_OPEN_UI, MF_STRING, "Open HyperX EQ"),
+        MenuItem::new(IDM_TOGGLE_EQ, checked(st.config.enabled), "EQ on"),
+        MenuItem::separator(),
+    ];
+    for (slot, id) in (1..=3u8).zip([IDM_SLOT_1, IDM_SLOT_2, IDM_SLOT_3]) {
+        let mut flags = grayed(live && slot <= supported_slots);
+        if active_slot == slot {
+            flags |= MF_CHECKED;
+        }
+        items.push(MenuItem::new(
+            id,
+            flags,
+            format!("Slot {slot}: {}", st.config.slot_name(slot)),
+        ));
+    }
+    items.extend([
+        MenuItem::separator(),
+        MenuItem::new(IDM_MICROPHONE, grayed(mic_action.is_some()), mic_label),
+        MenuItem::new(
+            IDM_SHOW_BATTERY,
+            grayed(battery_check_available(st)),
+            "Show battery on station",
+        ),
+        MenuItem::separator(),
+        MenuItem::new(IDM_STARTUP, checked(startup_enabled), "Start with Windows"),
+        MenuItem::separator(),
+        MenuItem::new(IDM_QUIT, MF_STRING, "Quit"),
+    ]);
+    items
 }
 
 unsafe fn show_context_menu(ctx: &WindowContext) {
@@ -2657,136 +2844,29 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
         Ok(s) => s.headline.clone(),
         Err(_) => "HyperX EQ".to_string(),
     };
-    let (
-        eq_enabled,
-        active_slot,
-        slot_labels,
-        supported_slots,
-        live,
-        mic,
-        can_show_battery,
-    ) = ctx
-        .shared
-        .daemon_state
-        .lock()
-        .map(|s| {
-            let live = s.connection.audio_is_live();
-            let supported = s
-                .onboard_profiles
-                .as_ref()
-                .map_or(ONBOARD_EQ_SLOT_COUNT as u8, |p| p.supported_slots);
-            let active = s
-                .onboard_profiles
-                .as_ref()
-                .and_then(|p| p.confirmed_active_slot)
-                .unwrap_or(s.config.onboard_slot);
-            let labels = [
-                format!("Slot 1: {}", s.config.slot_name(1)),
-                format!("Slot 2: {}", s.config.slot_name(2)),
-                format!("Slot 3: {}", s.config.slot_name(3)),
-            ];
-            let can_show_battery = battery_check_available(&s);
-            (
-                s.config.enabled,
-                active,
-                labels,
-                supported,
-                live,
-                s.live_microphone(),
-                can_show_battery,
-            )
-        })
-        .unwrap_or((
-            true,
-            1,
-            [
-                "Slot 1".to_owned(),
-                "Slot 2".to_owned(),
-                "Slot 3".to_owned(),
-            ],
-            ONBOARD_EQ_SLOT_COUNT as u8,
-            false,
-            None,
-            false,
-        ));
-    let (mic_label, mic_action) = tray_microphone_action(mic);
+    let startup_enabled = is_startup_enabled();
+    let Ok((items, mic_action)) = ctx.shared.daemon_state.lock().map(|st| {
+        (
+            tray_menu(&st, &headline, startup_enabled),
+            tray_microphone_action(st.live_microphone()).1,
+        )
+    }) else {
+        return;
+    };
 
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
         return;
     }
 
-    let eq_flags = if eq_enabled {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING | MF_UNCHECKED
-    };
-    let startup_flags = if is_startup_enabled() {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING | MF_UNCHECKED
-    };
-
-    let version = format!("HyperX EQ {}", env!("CARGO_PKG_VERSION"));
-
     unsafe {
-        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_STATUS, to_wide(&version).as_ptr());
-        AppendMenuW(
-            hmenu,
-            MF_STRING | MF_GRAYED,
-            IDM_STATUS,
-            to_wide(&headline).as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_OPEN_UI,
-            to_wide("Open HyperX EQ").as_ptr(),
-        );
-        AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ on").as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        for (i, id) in [IDM_SLOT_1, IDM_SLOT_2, IDM_SLOT_3].into_iter().enumerate() {
-            let slot_num = i as u8 + 1;
-            let mut flags = MF_STRING;
-            if active_slot == slot_num {
-                flags |= MF_CHECKED;
+        for item in &items {
+            if item.flags & MF_SEPARATOR != 0 {
+                AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            } else {
+                AppendMenuW(hmenu, item.flags, item.id, to_wide(&item.text).as_ptr());
             }
-            if !live || slot_num > supported_slots {
-                flags |= MF_GRAYED;
-            }
-            AppendMenuW(hmenu, flags, id, to_wide(&slot_labels[i]).as_ptr());
         }
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(hmenu, MF_STRING, IDM_REAPPLY, to_wide("Re-apply EQ now").as_ptr());
-        AppendMenuW(
-            hmenu,
-            MF_STRING | if mic_action.is_some() { 0 } else { MF_GRAYED },
-            IDM_MICROPHONE,
-            to_wide(mic_label).as_ptr(),
-        );
-        AppendMenuW(
-            hmenu,
-            MF_STRING | if can_show_battery { 0 } else { MF_GRAYED },
-            IDM_SHOW_BATTERY,
-            to_wide("Show battery on station").as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            hmenu,
-            startup_flags,
-            IDM_STARTUP,
-            to_wide("Start with Windows").as_ptr(),
-        );
-        AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_OPEN_CONFIG,
-            to_wide("Open settings folder").as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_LOG, to_wide("Open log file").as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(hmenu, MF_STRING, IDM_QUIT, to_wide("Quit").as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -3151,6 +3231,10 @@ unsafe extern "system" fn wnd_proc(
                 reload_hotkeys(ctx);
                 return 0;
             }
+            WM_BATTERY_LOW => {
+                unsafe { show_low_battery_notification(ctx, wparam as u8) };
+                return 0;
+            }
             WM_HOTKEY => {
                 let hotkey_id = wparam as i32;
                 let action = ctx
@@ -3206,11 +3290,6 @@ unsafe extern "system" fn wnd_proc(
                             ctx.shared.wake();
                         }
                     }
-                    IDM_REAPPLY => {
-                        log_info!("Manual EQ re-apply requested from tray");
-                        ctx.shared.force_reapply.store(true, Ordering::Release);
-                        ctx.shared.wake();
-                    }
                     IDM_STARTUP => {
                         if is_startup_enabled() {
                             if let Err(e) = uninstall_startup() {
@@ -3224,15 +3303,6 @@ unsafe extern "system" fn wnd_proc(
                                 Err(e) => log_error!("Failed to install startup entry: {e}"),
                             }
                         }
-                    }
-                    IDM_OPEN_CONFIG => {
-                        let _ = Config::load_or_create();
-                        let dir = Config::config_dir();
-                        open_shell_path(&dir.to_string_lossy());
-                    }
-                    IDM_OPEN_LOG => {
-                        let path = crate::log::log_path();
-                        open_shell_path(&path.to_string_lossy());
                     }
                     IDM_QUIT => {
                         unsafe { DestroyWindow(hwnd) };
@@ -3255,20 +3325,132 @@ unsafe extern "system" fn wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn open_shell_path(path: &str) {
-    let op = to_wide("open");
-    let target = to_wide(path);
-    unsafe {
-        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), 1);
+const TRAY_ICON_SIZE: usize = 32;
+
+/// RGBA pixels, top row first, of the 32x32 tray icon for `key`: the HyperX EQ app icon (dark
+/// squircle, silver headphones, crimson EQ bars) with a bright status dot and the battery bar.
+fn tray_icon_rgba(key: TrayIconKey) -> Vec<u8> {
+    const W: usize = TRAY_ICON_SIZE;
+    const SS: usize = 3;
+    let (r, g, b) = key.color.badge_rgb();
+    let badge_col = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let inv = 1.0 / (W * SS) as f32;
+    let ss2 = (SS * SS) as f32;
+    let mut rgba = vec![0u8; W * W * 4];
+
+    for y in 0..W {
+        for x in 0..W {
+            let mut ar = 0.0f32;
+            let mut ag = 0.0f32;
+            let mut ab = 0.0f32;
+            let mut aa = 0.0f32;
+
+            for sy in 0..SS {
+                let v = ((y * SS + sy) as f32 + 0.5) * inv;
+                for sx in 0..SS {
+                    let u = ((x * SS + sx) as f32 + 0.5) * inv;
+                    let mut c = sample_tray_icon(u, v, Some(badge_col));
+                    if let Some(bar) = key.battery {
+                        c = sample_battery_bar(c, u, v, bar);
+                    }
+                    let (sr, sg, sb, sa) = c;
+                    ar += sr * sa;
+                    ag += sg * sa;
+                    ab += sb * sa;
+                    aa += sa;
+                }
+            }
+
+            let out_a = (aa / ss2).clamp(0.0, 1.0);
+            let (pr, pg, pb) = if out_a > 1e-5 {
+                (
+                    ((ar / ss2) / out_a).clamp(0.0, 1.0),
+                    ((ag / ss2) / out_a).clamp(0.0, 1.0),
+                    ((ab / ss2) / out_a).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let idx = (y * W + x) * 4;
+            rgba[idx] = (pr * 255.0).round() as u8;
+            rgba[idx + 1] = (pg * 255.0).round() as u8;
+            rgba[idx + 2] = (pb * 255.0).round() as u8;
+            rgba[idx + 3] = (out_a * 255.0).round() as u8;
+        }
     }
+    rgba
 }
 
-/// Generate a crisp 32x32 32-bit ARGB tray icon matching the HyperX EQ app icon
-/// (dark squircle + silver headphones + crimson V-curve EQ bars + bright status badge dot).
-fn make_circle_icon(r: u8, g: u8, b: u8) -> HICON {
-    const W: usize = 32;
-    const H: usize = 32;
-    const SS: usize = 3;
+/// Blend the battery bar over `col`: a dark track along the bottom left, clear of the status
+/// dot, filled from the left. Red when low, green while charging, silver otherwise. Its edges sit
+/// on whole pixels of the 32 px icon so it stays readable when Windows shows it at 16 px.
+fn sample_battery_bar(
+    col: (f32, f32, f32, f32),
+    u: f32,
+    v: f32,
+    bar: BatteryBar,
+) -> (f32, f32, f32, f32) {
+    const PX: f32 = 1.0 / TRAY_ICON_SIZE as f32;
+    // Track and the well inside it, in icon pixels: (left, top, right, bottom).
+    const TRACK: (f32, f32, f32, f32) = (2.0, 25.0, 18.0, 31.0);
+    const WELL: (f32, f32, f32, f32) = (3.0, 26.0, 17.0, 30.0);
+    // Even 10 % shows as two lit pixels.
+    const MIN_FILL: f32 = 2.0;
+    let aa = 0.25 * PX;
+    let rect = |(l, t, r, b): (f32, f32, f32, f32), radius: f32| {
+        let d = sdf_rounded_box(
+            u,
+            v,
+            (l + r) * 0.5 * PX,
+            (t + b) * 0.5 * PX,
+            (r - l) * 0.5 * PX,
+            (b - t) * 0.5 * PX,
+            radius * PX,
+        );
+        1.0 - smoothstep(-aa, aa, d)
+    };
+    let track_a = rect(TRACK, 1.0);
+    if track_a <= 0.0 {
+        return col;
+    }
+    let mut col = blend_rgba(col, (0.07, 0.08, 0.10, track_a));
+    let well_a = rect(WELL, 0.0);
+    if well_a <= 0.0 {
+        return col;
+    }
+    let width = WELL.2 - WELL.0;
+    let fill_px = if bar.tenths == 0 {
+        0.0
+    } else {
+        (width * f32::from(bar.tenths) / 10.0).max(MIN_FILL)
+    };
+    let filled = 1.0 - smoothstep(-aa, aa, u - (WELL.0 + fill_px) * PX);
+    let fill = if bar.low {
+        (0.94, 0.27, 0.27)
+    } else if bar.charging {
+        (0.13, 0.77, 0.37)
+    } else {
+        (0.93, 0.95, 0.98)
+    };
+    let empty = (0.25, 0.27, 0.32);
+    let mix = |a: f32, b: f32| a + (b - a) * filled;
+    col = blend_rgba(
+        col,
+        (
+            mix(empty.0, fill.0),
+            mix(empty.1, fill.1),
+            mix(empty.2, fill.2),
+            well_a,
+        ),
+    );
+    col
+}
+
+/// Make the tray icon for `key`, or null when Windows refuses.
+fn make_tray_icon(key: TrayIconKey) -> HICON {
+    const W: usize = TRAY_ICON_SIZE;
+    const H: usize = TRAY_ICON_SIZE;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -3303,49 +3485,19 @@ fn make_circle_icon(r: u8, g: u8, b: u8) -> HICON {
 
     let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, W * H * 4) };
     let mut mask_bits = [0xFFu8; (W / 8) * H];
-    let badge_col = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
-
-    let inv = 1.0 / (W * SS) as f32;
-    let ss2 = (SS * SS) as f32;
-
-    for y in 0..H {
-        for x in 0..W {
-            let mut ar = 0.0f32;
-            let mut ag = 0.0f32;
-            let mut ab = 0.0f32;
-            let mut aa = 0.0f32;
-
-            for sy in 0..SS {
-                let v = ((y * SS + sy) as f32 + 0.5) * inv;
-                for sx in 0..SS {
-                    let u = ((x * SS + sx) as f32 + 0.5) * inv;
-                    let (sr, sg, sb, sa) = sample_tray_icon(u, v, Some(badge_col));
-                    ar += sr * sa;
-                    ag += sg * sa;
-                    ab += sb * sa;
-                    aa += sa;
-                }
-            }
-
-            let out_a = (aa / ss2).clamp(0.0, 1.0);
-            let (pr, pg, pb) = if out_a > 1e-5 {
-                (
-                    ((ar / ss2) / out_a).clamp(0.0, 1.0),
-                    ((ag / ss2) / out_a).clamp(0.0, 1.0),
-                    ((ab / ss2) / out_a).clamp(0.0, 1.0),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-
-            let idx = (y * W + x) * 4;
-            pixels[idx] = (pb * 255.0).round() as u8;
-            pixels[idx + 1] = (pg * 255.0).round() as u8;
-            pixels[idx + 2] = (pr * 255.0).round() as u8;
-            pixels[idx + 3] = (out_a * 255.0).round() as u8;
-            if out_a >= 0.5 {
-                mask_bits[y * (W / 8) + (x / 8)] &= !(0x80 >> (x % 8));
-            }
+    // The DIB stores BGRA.
+    let rgba = tray_icon_rgba(key);
+    for (i, (dst, src)) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+        .enumerate()
+    {
+        *dst = [src[2], src[1], src[0], src[3]];
+        if src[3] >= 128 {
+            let (x, y) = (i % W, i / W);
+            mask_bits[y * (W / 8) + (x / 8)] &= !(0x80 >> (x % 8));
         }
     }
 
@@ -3491,6 +3643,7 @@ mod tests {
                 mcu_fw: Some(24873),
                 headset_fw: Some(0x3129),
                 battery: None,
+                battery_minutes_left: None,
                 playback_volume: Some(80),
                 playback_muted: Some(false),
                 chat_mix_level: Some(128),
@@ -3524,6 +3677,7 @@ mod tests {
             paused_until: Mutex::new(None),
             released: AtomicBool::new(false),
             shortcut_in_flight: AtomicBool::new(false),
+            battery_watch: Mutex::new(BatteryWatch::default()),
             wake_event: wake_event as usize,
         })
     }
@@ -4111,5 +4265,191 @@ mod tests {
         answer(&live);
         assert!(shortcut.join().unwrap().is_ok());
         unsafe { CloseHandle(live.wake_event as HANDLE) };
+    }
+
+    // ---- WP-F: Battery and tray ----
+
+    #[test]
+    fn the_tray_menu_has_exactly_the_d8_items_in_order() {
+        let shared = make_shared(ConnectionState::Active);
+        let mut st = shared.daemon_state.lock().unwrap().clone();
+        st.microphone = Some(MicrophoneState {
+            session: 7,
+            muted: false,
+            settings: MicrophoneSettings {
+                gain: 10,
+                monitoring: false,
+                sidetone: 0,
+            },
+        });
+        st.battery = Some(BatteryInfoDto {
+            charging: false,
+            percent: 64,
+        });
+        let menu = tray_menu(&st, "Cloud Alpha 2 • Slot 1 (Balanced) • 64%", true);
+        let texts: Vec<&str> = menu
+            .iter()
+            .map(|i| if i.flags & MF_SEPARATOR != 0 { "---" } else { i.text.as_str() })
+            .collect();
+        let version = format!("HyperX EQ {}", env!("CARGO_PKG_VERSION"));
+        let slots = [1, 2, 3].map(|s| format!("Slot {s}: {}", st.config.slot_name(s)));
+        assert_eq!(
+            texts,
+            [
+                version.as_str(),
+                "Cloud Alpha 2 • Slot 1 (Balanced) • 64%",
+                "---",
+                "Open HyperX EQ",
+                "EQ on",
+                "---",
+                slots[0].as_str(),
+                slots[1].as_str(),
+                slots[2].as_str(),
+                "---",
+                "Mute microphone (live)",
+                "Show battery on station",
+                "---",
+                "Start with Windows",
+                "---",
+                "Quit",
+            ]
+        );
+        let flags = |text: &str| menu.iter().find(|i| i.text == text).unwrap().flags;
+        assert_eq!(flags("Show battery on station") & MF_GRAYED, 0);
+        assert_ne!(flags("Start with Windows") & MF_CHECKED, 0);
+        assert_ne!(flags("EQ on") & MF_CHECKED, 0);
+
+        // Offline: the slots, the microphone and the battery check are grayed out.
+        st.connection = ConnectionState::HeadsetSleeping;
+        let menu = tray_menu(&st, "Base station ready • Headset sleeping", false);
+        let grayed: Vec<&str> = menu
+            .iter()
+            .filter(|i| i.flags & MF_GRAYED != 0)
+            .map(|i| i.text.as_str())
+            .collect();
+        assert_eq!(grayed.len(), 2 + 3 + 2, "{grayed:?}");
+        assert!(grayed.contains(&"Show battery on station"));
+        assert!(grayed.contains(&"Microphone status unavailable"));
+        assert_eq!(menu.iter().find(|i| i.id == IDM_STARTUP).unwrap().flags & MF_CHECKED, 0);
+        // The developer items moved to Settings > Troubleshooting.
+        for gone in ["Re-apply EQ now", "Open settings folder", "Open log file"] {
+            assert!(menu.iter().all(|i| i.text != gone), "{gone}");
+        }
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn the_low_battery_notification_needs_a_live_drop_and_never_replays_on_reconnect() {
+        let battery = |percent, charging| BatteryInfo { charging, percent };
+        let shared = make_shared(ConnectionState::Reconnecting);
+        let set_link = |conn| shared.daemon_state.lock().unwrap().connection = conn;
+
+        // The first reading after the link comes up only sets the level.
+        assert!(!observe_battery(&shared, battery(30, false), true));
+        set_link(ConnectionState::Active);
+        assert!(!observe_battery(&shared, battery(16, false), true));
+        assert!(observe_battery(&shared, battery(14, false), true));
+        assert!(!observe_battery(&shared, battery(14, false), true));
+
+        // The headset sleeps and comes back still low: no second notification.
+        invalidate_live_audio(&shared, "The headset lost its wireless connection");
+        assert!(!observe_battery(&shared, battery(13, false), true));
+        set_link(ConnectionState::Bypassed);
+        assert!(!observe_battery(&shared, battery(12, false), true));
+
+        // Charging re-arms it; the switch in Settings turns it off.
+        assert!(!observe_battery(&shared, battery(12, true), true));
+        assert!(!observe_battery(&shared, battery(11, false), false));
+        assert!(!observe_battery(&shared, battery(25, false), true));
+
+        // Armed, but it ran low while the headset was away: the read after it wakes is no drop.
+        set_link(ConnectionState::HeadsetSleeping);
+        assert!(!observe_battery(&shared, battery(13, false), true));
+        set_link(ConnectionState::Active);
+        assert!(!observe_battery(&shared, battery(12, false), true));
+        assert!(!observe_battery(&shared, battery(25, true), true));
+        assert!(!observe_battery(&shared, battery(25, false), true));
+        assert!(observe_battery(&shared, battery(14, false), true));
+
+        // The app starts while the battery is already low: nothing to drop from.
+        let fresh = make_shared(ConnectionState::Disconnected);
+        assert!(!observe_battery(&fresh, battery(9, false), true));
+        fresh.daemon_state.lock().unwrap().connection = ConnectionState::Active;
+        assert!(!observe_battery(&fresh, battery(8, false), true));
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
+        unsafe { CloseHandle(fresh.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn the_tray_tooltip_carries_the_charge_and_the_time_left() {
+        let on = BatteryInfo {
+            charging: false,
+            percent: 64,
+        };
+        let charging = BatteryInfo {
+            charging: true,
+            percent: 64,
+        };
+        assert_eq!(battery_suffix(Some(on), Some(12 * 60)), " • 64%, about 12 h left");
+        assert_eq!(battery_suffix(Some(on), None), " • 64%");
+        assert_eq!(battery_suffix(Some(charging), Some(600)), " • 64% (charging)");
+        assert_eq!(battery_suffix(None, Some(600)), "");
+        // The longest usual tooltip still fits the 127 characters Windows shows.
+        let tip = format!("HyperX EQ — Slot 3: Warm Immersion{}", battery_suffix(Some(on), Some(290 * 60)));
+        assert!(to_wide(&tip).len() < 128, "{tip}");
+    }
+
+    /// Pixels of row `y` in an RGBA tray icon.
+    fn icon_row(rgba: &[u8], y: usize) -> impl Iterator<Item = [u8; 4]> + '_ {
+        rgba[y * TRAY_ICON_SIZE * 4..(y + 1) * TRAY_ICON_SIZE * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+    }
+
+    #[test]
+    fn the_tray_icon_draws_a_battery_bar_with_distinct_levels() {
+        let icon = |percent: Option<u8>, charging: bool| {
+            tray_icon_rgba(TrayIconKey {
+                color: TrayColor::Green,
+                battery: percent.map(|p| BatteryBar::of(p, charging)),
+            })
+        };
+        // A row through the middle of the bar.
+        let row = 28;
+        let lit = |rgba: &[u8], is: fn([u8; 4]) -> bool| icon_row(rgba, row).filter(|&p| is(p)).count();
+        let silver = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] > 200 && p[3] > 200;
+        let red = |p: [u8; 4]| p[0] > 180 && p[1] < 110 && p[2] < 110 && p[3] > 200;
+        let green = |p: [u8; 4]| p[1] > 150 && p[0] < 90 && p[3] > 200;
+
+        let none = icon(None, false);
+        let levels: Vec<usize> = [20, 40, 60, 80, 100]
+            .into_iter()
+            .map(|p| lit(&icon(Some(p), false), silver))
+            .collect();
+        assert_eq!(lit(&none, silver), 0, "no bar without a connected headset");
+        assert!(levels.windows(2).all(|w| w[0] < w[1]), "{levels:?}");
+        assert!(levels[4] >= 13, "{levels:?}");
+        // 10 % steps: 54 % and 50 % look the same, 56 % fills one more step.
+        assert_eq!(icon(Some(54), false), icon(Some(50), false));
+        assert_ne!(icon(Some(56), false), icon(Some(50), false));
+
+        // Below 15 % it is red, while charging green; even a nearly empty bar shows two pixels.
+        let low = icon(Some(6), false);
+        assert!(lit(&low, red) >= 2 && lit(&low, silver) == 0, "{}", lit(&low, red));
+        let charging = icon(Some(6), true);
+        assert!(lit(&charging, green) >= 2 && lit(&charging, red) == 0);
+        assert!(lit(&icon(Some(14), false), red) >= 2);
+        assert_eq!(lit(&icon(Some(15), false), red), 0);
+
+        // The bar leaves the status dot and the headphones alone.
+        let full = icon(Some(100), false);
+        let at = |rgba: &[u8], x: usize, y: usize| rgba[(y * TRAY_ICON_SIZE + x) * 4..][..4].to_vec();
+        assert_eq!(at(&full, 25, 25), at(&none, 25, 25), "status dot");
+        // The track starts at row 25; its soft edge reaches into row 24.
+        for y in 0..24 {
+            assert!(icon_row(&full, y).eq(icon_row(&none, y)), "row {y} changed");
+        }
     }
 }
