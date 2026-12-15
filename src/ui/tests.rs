@@ -2007,11 +2007,12 @@ fn wheel_notch(rig: &mut Rig, band: &str) {
     rig.frames(1);
 }
 
-/// Commands sent to the daemon since the last call, without the background polls.
+/// Commands sent to the daemon since the last call, without the background polls (and the
+/// Headset page's Windows sound routing reads, which never reach the daemon).
 fn sent_commands(rig: &Rig) -> Vec<WorkerCommand> {
     rig.cmds
         .try_iter()
-        .filter(|c| !matches!(c, WorkerCommand::PollState))
+        .filter(|c| !matches!(c, WorkerCommand::PollState | WorkerCommand::CheckAudioRouting))
         .collect()
 }
 
@@ -3043,5 +3044,190 @@ fn a_1_1_0_config_still_on_harman_reference_shows_balanced_without_unsaved_chang
     );
     for edited in ["Save", "Discard"] {
         assert!(rig.harness.query_by_label(edited).is_none(), "{edited} is offered");
+    }
+}
+
+// ---- WP-H: Audio routing check ----
+
+/// Click a page tab without draining the commands it causes.
+fn switch_page(rig: &mut Rig, page: &str) {
+    rig.harness.get_by_role_and_label(Role::Button, page).click();
+    rig.frames(3);
+}
+
+/// How many times the window asked to read Windows sound routing since the last call.
+fn routing_checks(rig: &Rig) -> usize {
+    rig.cmds
+        .try_iter()
+        .filter(|c| matches!(c, WorkerCommand::CheckAudioRouting))
+        .count()
+}
+
+/// The routing read the window asked for answers with `routing`.
+fn routing_answers(rig: &mut Rig, routing: crate::audio_routing::Routing) {
+    rig.events.send(WorkerEvent::AudioRouting(routing)).unwrap();
+    rig.frames(2);
+}
+
+fn set_minimized(rig: &mut Rig, minimized: bool) {
+    rig.harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .minimized = Some(minimized);
+}
+
+#[test]
+fn windows_sound_routing_is_read_only_while_the_headset_page_is_on_screen() {
+    use crate::audio_routing::Routing;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    // Ten seconds on the Equalizer page: nothing is read.
+    rig.frames(300);
+    assert_eq!(routing_checks(&rig), 0);
+
+    // Opening the Headset page reads at once, and not again while that read is out.
+    switch_page(&mut rig, "Headset");
+    assert_eq!(routing_checks(&rig), 1);
+    rig.frames(150);
+    assert_eq!(routing_checks(&rig), 0);
+
+    // Then again 3 seconds after each answer, not sooner.
+    routing_answers(&mut rig, Routing::Ok);
+    rig.frames(80);
+    assert_eq!(routing_checks(&rig), 0);
+    rig.frames(15);
+    assert_eq!(routing_checks(&rig), 1);
+    routing_answers(&mut rig, Routing::Ok);
+
+    // A minimized window shows nothing, so it reads nothing.
+    set_minimized(&mut rig, true);
+    rig.frames(300);
+    assert_eq!(routing_checks(&rig), 0);
+    set_minimized(&mut rig, false);
+    rig.frames(2);
+    assert_eq!(routing_checks(&rig), 1);
+    routing_answers(&mut rig, Routing::Ok);
+
+    // No other page reads either.
+    for page in ["Equalizer", "Station", "Settings"] {
+        switch_page(&mut rig, page);
+        rig.frames(150);
+        assert_eq!(routing_checks(&rig), 0, "{page}");
+    }
+}
+
+#[test]
+fn the_routing_row_says_what_windows_does_and_opens_sound_settings() {
+    use crate::audio_routing::Routing;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    switch_page(&mut rig, "Headset");
+    assert!(
+        rig.harness
+            .query_by_label("Checking Windows sound. Looking for Game and Chat")
+            .is_some()
+    );
+    let named = |name: &str| Some(name.to_owned());
+    for (routing, said) in [
+        (
+            Routing::Ok,
+            "Game and Chat are set up. Sound plays on Game, calls on Chat",
+        ),
+        (
+            Routing::ChatUnused {
+                communications: named("Speakers (USB Audio Device)"),
+            },
+            "Chat is unused. Calls go to Speakers (USB Audio Device)",
+        ),
+        (
+            Routing::ChatUnused {
+                communications: named("Headphones (HyperX Cloud Alpha 2 Wireless Game)"),
+            },
+            "Chat is unused. Calls go to Headphones (HyperX Cloud Alpha 2 Wireless Game)",
+        ),
+        (
+            Routing::ChatUnused {
+                communications: None,
+            },
+            "Chat is unused. Calls go to another device",
+        ),
+        (
+            Routing::NotDefault {
+                playback: named("Monitor (NVIDIA High Definition Audio)"),
+            },
+            "Game is not the default. Sound plays on Monitor (NVIDIA High Definition Audio)",
+        ),
+        (
+            Routing::Missing,
+            "Game and Chat not found. Windows lists no headset sound devices",
+        ),
+        (
+            Routing::Unknown,
+            "Sound routing unknown. Could not read Windows sound devices",
+        ),
+    ] {
+        routing_answers(&mut rig, routing.clone());
+        assert!(
+            rig.harness.query_by_label(said).is_some(),
+            "{routing:?} should read {said:?}"
+        );
+    }
+
+    // The action hands Sound settings to the window's opener; nothing is changed in Windows.
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+    rig.click("Open Sound settings");
+    let opened: Vec<String> = rig
+        .cmds
+        .try_iter()
+        .filter_map(|c| match c {
+            WorkerCommand::OpenUrl(url) => Some(url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, [headset::SOUND_SETTINGS_URL]);
+    assert_eq!(headset::SOUND_SETTINGS_URL, "ms-settings:sound");
+}
+
+#[test]
+fn the_routing_row_fits_under_the_balance_at_both_window_sizes() {
+    use crate::audio_routing::Routing;
+    let mut asleep = daemon_state();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    let long = "Speakers (USB Audio Interface With A Very Long Product Name 2.0)";
+    let said = format!("Chat is unused. Calls go to {long}");
+    for size in [DEFAULT_SIZE, MIN_SIZE] {
+        for reduced_motion in [false, true] {
+            for (state, mode) in [(daemon_state(), "live"), (asleep.clone(), "asleep")] {
+                let tag = format!("{size:?} reduced_motion={reduced_motion} {mode}");
+                let mut rig = rig_with_motion(size, state, reduced_motion);
+                switch_page(&mut rig, "Headset");
+                routing_answers(
+                    &mut rig,
+                    Routing::ChatUnused {
+                        communications: Some(long.to_owned()),
+                    },
+                );
+                rig.frames(20);
+                let row = to_rect(rig.harness.get_by_label(&said).raw_bounds());
+                let open = rig.harness.get_by_label("Open Sound settings");
+                assert!(!open.is_disabled(), "{tag}: Sound settings works without the headset");
+                let open = to_rect(open.raw_bounds());
+                let balance = to_rect(
+                    rig.harness
+                        .get_by_role_and_label(Role::Slider, "Game and chat balance")
+                        .raw_bounds(),
+                );
+                let tones = to_rect(rig.harness.get_by_label("Tones").raw_bounds());
+
+                // Under the balance slider and above the headset sounds, and the left card still
+                // fits inside its padding at the smallest size.
+                let card_right = (size[0] - 36.0 - 16.0) * 0.5 + 18.0;
+                assert!(row.top() >= balance.bottom() && open.top() >= balance.bottom(), "{tag}");
+                assert!(row.bottom() <= tones.top() && open.bottom() <= tones.top(), "{tag}");
+                assert!(open.right() <= card_right - 18.0, "{tag}: {open:?}");
+                assert!(tones.bottom() <= size[1] - 36.0, "{tag}: {tones:?} leaves the card");
+                assert!(row.left() >= 18.0 && !row.shrink(1.0).intersects(open), "{tag}");
+            }
+        }
     }
 }

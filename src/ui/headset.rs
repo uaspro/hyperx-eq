@@ -3,7 +3,8 @@
 
 use super::theme::{self, icon};
 use super::widgets;
-use super::StudioApp;
+use super::{StudioApp, WorkerCommand};
+use crate::audio_routing::Routing;
 use crate::battery;
 use crate::protocol::{
     CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, PromptSoundMode, chat_mix_raw_to_step,
@@ -19,6 +20,78 @@ use eframe::egui::{
 const WHEEL_STEP: f32 = 30.0;
 /// The headset has 21 volume levels (0..=20), so volume moves in 5 % steps.
 const VOLUME_STEP: f32 = 5.0;
+/// Windows' Sound settings page, where the default devices are chosen.
+pub(super) const SOUND_SETTINGS_URL: &str = "ms-settings:sound";
+const ROUTING_ROW_HEIGHT: f32 = 32.0;
+const ROUTING_TIP: &str = "The balance mixes voice chat only when Windows plays sound on \
+HyperX Cloud Alpha 2 Wireless Game and voice apps use its Chat device.";
+
+/// What the routing row under the balance says.
+struct RoutingStatus {
+    glyph: &'static str,
+    tint: Color32,
+    title: &'static str,
+    detail: String,
+    /// More on hover: what to change.
+    tip: &'static str,
+}
+
+fn routing_status(routing: Option<&Routing>) -> RoutingStatus {
+    let device = |name: &Option<String>| name.as_deref().unwrap_or("another device").to_owned();
+    let (glyph, tint, title, detail, tip) = match routing {
+        None => (
+            icon::INFO,
+            theme::TEXT_MUTED,
+            "Checking Windows sound",
+            "Looking for Game and Chat".to_owned(),
+            ROUTING_TIP,
+        ),
+        Some(Routing::Ok) => (
+            icon::CHECK,
+            theme::GREEN,
+            "Game and Chat are set up",
+            "Sound plays on Game, calls on Chat".to_owned(),
+            ROUTING_TIP,
+        ),
+        Some(Routing::ChatUnused { communications }) => (
+            icon::WARNING,
+            theme::AMBER,
+            "Chat is unused",
+            format!("Calls go to {}", device(communications)),
+            "Voice apps use the default communication device, so the balance cannot reach them. \
+             Make HyperX Cloud Alpha 2 Wireless Chat the default communication device.",
+        ),
+        Some(Routing::NotDefault { playback }) => (
+            icon::WARNING,
+            theme::AMBER,
+            "Game is not the default",
+            format!("Sound plays on {}", device(playback)),
+            "Make HyperX Cloud Alpha 2 Wireless Game the default device, and its Chat device the \
+             default communication device.",
+        ),
+        Some(Routing::Missing) => (
+            icon::WARNING,
+            theme::AMBER,
+            "Game and Chat not found",
+            "Windows lists no headset sound devices".to_owned(),
+            "Plug in the base station, or turn its Game and Chat devices back on in Sound settings.",
+        ),
+        Some(Routing::Unknown) => (
+            icon::INFO,
+            theme::TEXT_MUTED,
+            "Sound routing unknown",
+            "Could not read Windows sound devices".to_owned(),
+            ROUTING_TIP,
+        ),
+    };
+    RoutingStatus {
+        glyph,
+        tint,
+        title,
+        detail,
+        tip,
+    }
+}
 
 impl StudioApp {
     pub(super) fn draw_headset(&mut self, ui: &mut Ui, rect: Rect) {
@@ -583,7 +656,54 @@ impl StudioApp {
                         "Connect the headset to adjust volume, mute or balance."
                     },
                 );
+                self.draw_audio_routing(ui);
             });
+    }
+
+    /// Whether Windows plays sound on Game and sends calls to Chat, which the balance needs.
+    /// Read only: the user changes the devices in Sound settings.
+    fn draw_audio_routing(&mut self, ui: &mut Ui) {
+        let status = routing_status(self.audio_routing.as_ref());
+        ui.allocate_ui(Vec2::new(ui.available_width(), ROUTING_ROW_HEIGHT), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let open = ui.scope(|ui| {
+                    widgets::chip(ui, "Sound settings", "Open Sound settings", true, false)
+                });
+                open.response.on_hover_text("Choose the default devices in Windows");
+                if open.inner {
+                    self.send(WorkerCommand::OpenUrl(SOUND_SETTINGS_URL.to_owned()));
+                }
+
+                let w = ui.available_width();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(w, ROUTING_ROW_HEIGHT), Sense::hover());
+                let spoken = format!("{}. {}", status.title, status.detail);
+                resp.widget_info(|| WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
+                widgets::icon_badge(
+                    ui.painter(),
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    status.glyph,
+                    status.tint,
+                );
+                let text_w = w - 38.0;
+                let title =
+                    widgets::elided(ui, status.title, theme::strong(12.5), theme::TEXT, text_w);
+                let detail = widgets::elided(
+                    ui,
+                    &status.detail,
+                    theme::body(12.0),
+                    theme::TEXT_MUTED,
+                    text_w,
+                );
+                let top = rect.center().y - (title.size().y + detail.size().y) * 0.5;
+                let x = rect.left() + 38.0;
+                let below = top + title.size().y;
+                ui.painter().galley(Pos2::new(x, top), title, theme::TEXT);
+                ui.painter()
+                    .galley(Pos2::new(x, below), detail, theme::TEXT_MUTED);
+                resp.on_hover_text(format!("{}\n{}", status.detail, status.tip));
+            });
+        });
     }
 
     /// Beeps or spoken words for power, mute and low battery, as one compact row.
