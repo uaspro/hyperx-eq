@@ -913,7 +913,7 @@ fn microphone_keyboard_edits_coalesce_and_sleep_cancels_the_unsent_edit() {
 
 #[test]
 fn microphone_and_tray_follow_the_same_confirmed_state_and_monitoring_remembers_level() {
-    use crate::tray::tray_microphone_action;
+    use crate::tray::menu::tray_microphone_action;
 
     let mut state = daemon_state();
     let mut rig = Rig::new(DEFAULT_SIZE, state.clone());
@@ -2272,9 +2272,22 @@ fn the_equalizer_drops_gain_wheel_lock_center_and_smooth_and_the_tray_drops_the_
             .is_some()
     );
     // The tray menu is built inline with Win32 calls, so its source is checked instead.
-    let tray = include_str!("../tray.rs");
-    assert!(!tray.contains("Follow station wheel"));
-    assert!(!tray.contains("IDM_LOCK_PROFILE"));
+    for tray in [
+        include_str!("../tray.rs"),
+        include_str!("../tray/auto_slots.rs"),
+        include_str!("../tray/hotkeys.rs"),
+        include_str!("../tray/icon.rs"),
+        include_str!("../tray/menu.rs"),
+        include_str!("../tray/monitor.rs"),
+        include_str!("../tray/monitor/events.rs"),
+        include_str!("../tray/monitor/pass.rs"),
+        include_str!("../tray/requests.rs"),
+        include_str!("../tray/state.rs"),
+        include_str!("../tray/window.rs"),
+    ] {
+        assert!(!tray.contains("Follow station wheel"));
+        assert!(!tray.contains("IDM_LOCK_PROFILE"));
+    }
 
     // Scrolling on the curve edits a band and never the headset volume.
     let pos = to_rect(rig.harness.get_by_label("32 Hz").raw_bounds()).center();
