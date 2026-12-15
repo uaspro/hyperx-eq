@@ -913,6 +913,11 @@ impl Config {
     }
 
     pub fn config_dir() -> PathBuf {
+        // Tests never read or write the real settings or backups, even through a path they do not
+        // expect to reach (a mutated test once overwrote the user's config.toml).
+        if cfg!(test) {
+            return std::env::temp_dir().join(format!("hyperx-eq-test-{}", std::process::id()));
+        }
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -2019,5 +2024,18 @@ mod tests {
         let typed = Config::from_toml_str(&typed).unwrap();
         assert!(!typed.auto_slots.enabled);
         assert_eq!(typed.auto_slots.slot_for("game.exe"), Some(2));
+    }
+
+    // ---- Coordinator: tests stay away from the real settings ----
+
+    #[test]
+    fn tests_never_read_or_write_the_real_settings_or_backups() {
+        let temp = std::env::temp_dir();
+        for path in [Config::config_dir(), Config::config_path(), Config::backup_dir()] {
+            assert!(path.starts_with(&temp), "{} is outside the temp folder", path.display());
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert!(!Config::config_path().starts_with(PathBuf::from(appdata)));
+        }
     }
 }
