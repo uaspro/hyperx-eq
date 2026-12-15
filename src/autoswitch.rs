@@ -660,9 +660,15 @@ mod tests {
             tidy_app_names(names, "HyperX-EQ.exe"),
             ["Game.exe", "racer.exe", "voice.exe"]
         );
-        // The real list follows the same rules (read-only; whatever apps are open).
+        // The real list follows the same rules (read-only; whatever apps are open). It leaves out
+        // the running executable, which under test is the test binary; an installed HyperX EQ with
+        // a window open is just another app here.
         let open = window_apps();
-        assert_eq!(tidy_app_names(open.clone(), "hyperx-eq.exe"), open);
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        assert_eq!(tidy_app_names(open.clone(), &own), open);
     }
 
     /// A waitable stand-in for a process: signalling it is the process ending.
