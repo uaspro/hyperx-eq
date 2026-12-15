@@ -31,17 +31,12 @@ pub struct BuiltinPreset {
 pub const BUILTIN_PRESETS: &[BuiltinPreset] = &[
     BuiltinPreset {
         name: "Alpha 2 Clean V",
-        subtitle: "Punchy V, 4 kHz dip fixed",
+        subtitle: "Big bass, bright treble",
         gains_db: [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8],
     },
     BuiltinPreset {
-        name: "Alpha 2 Bass Slam",
-        subtitle: "Max impact bass and sparkle",
-        gains_db: [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0],
-    },
-    BuiltinPreset {
-        name: "Harman Reference",
-        subtitle: "Balanced, studio-like",
+        name: "Balanced",
+        subtitle: "A little extra bass and clarity",
         gains_db: [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5],
     },
     BuiltinPreset {
@@ -529,6 +524,7 @@ pub struct Config {
     pub onboard_slot: u8,
     /// When false (default), physical station wheel profile changes are followed.
     /// When true, the daemon restores `onboard_slot` if the physical slot changes.
+    /// Set by hand in `config.toml`; the app has no switch for it.
     #[serde(default)]
     pub lock_active_profile: bool,
     /// Whether to request hardware depop ramp when updating onboard EQ bands.
@@ -537,6 +533,11 @@ pub struct Config {
     /// 10-band gains in dB (clamped to ±8.0 dB, 0.1 dB hardware resolution) for:
     /// [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] Hz.
     pub gains_db: [f32; 10],
+    /// Lower every curve written to a slot so its loudest band sits at 0 dB ("Prevent clipping").
+    /// Stored curves keep the user's shape. Missing in configs written by 1.1.0, which load with
+    /// it off so nobody's loudness changes silently; fresh configs turn it on.
+    #[serde(default)]
+    pub prevent_clipping: bool,
     /// Headset notification sound mode (Tone / Beep vs Voice).
     #[serde(default)]
     pub prompt_mode: PromptSoundMode,
@@ -579,6 +580,7 @@ impl Default for Config {
             lock_active_profile: false,
             with_depop: default_with_depop(),
             gains_db: DEFAULT_PRESET_GAINS,
+            prevent_clipping: true,
             prompt_mode: PromptSoundMode::Tone,
             custom_presets: Vec::new(),
             lighting: StationLightingConfig::default(),
@@ -593,9 +595,20 @@ impl Config {
     /// Gains to program into the headset hardware DSP (all 0.0 dB when EQ is disabled).
     pub fn effective_gains(&self) -> [f32; 10] {
         if self.enabled {
-            self.gains_db
+            self.gains_to_write(&self.gains_db)
         } else {
             [0.0; 10]
+        }
+    }
+
+    /// Gains actually written to a slot for the stored curve `gains`: lowered so the loudest band
+    /// sits at 0 dB while Prevent clipping is on, unchanged otherwise. Every slot write and every
+    /// "is this slot already written?" check goes through here.
+    pub fn gains_to_write(&self, gains: &[f32; 10]) -> [f32; 10] {
+        if self.prevent_clipping {
+            with_headroom(gains)
+        } else {
+            *gains
         }
     }
 
@@ -889,31 +902,29 @@ impl Config {
     }
 }
 
-/// Apply gentle [w, 1-2w, w] smoothing across adjacent EQ bands.
-pub fn smooth_curve(gains: &[f32; 10], neighbor_weight: f32) -> [f32; 10] {
-    let w = neighbor_weight.clamp(0.0, 0.35);
-    let c = 1.0 - 2.0 * w;
-    let mut out = [0.0f32; 10];
-    for i in 0..10 {
-        let prev = if i > 0 { gains[i - 1] } else { gains[i] };
-        let next = if i + 1 < 10 { gains[i + 1] } else { gains[i] };
-        let v = (w * prev + c * gains[i] + w * next).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-        out[i] = (v * 10.0).round() / 10.0;
-    }
-    out
+/// Round to the headset's 0.1 dB step.
+fn tenth(db: f32) -> f32 {
+    (db * 10.0).round() / 10.0
 }
 
-/// Center a curve around 0 dB average to maximize dynamic headroom without altering tonal balance.
-pub fn normalize_headroom(gains: &[f32; 10]) -> [f32; 10] {
-    let min_v = gains.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_v = gains.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mid = (min_v + max_v) * 0.5;
-    let mut out = [0.0f32; 10];
-    for i in 0..10 {
-        let v = (gains[i] - mid).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-        out[i] = (v * 10.0).round() / 10.0;
+/// How far `gains` must be lowered so the loudest band sits at 0 dB; 0 when no band is above 0 dB.
+pub fn headroom_shift_db(gains: &[f32; 10]) -> f32 {
+    gains
+        .iter()
+        .map(|&g| tenth(g))
+        .fold(f32::NEG_INFINITY, f32::max)
+        .max(0.0)
+}
+
+/// Lower the whole curve by [`headroom_shift_db`], so boosted bands cannot push loud sounds past
+/// full scale in the headset DSP. Differences between bands are kept; a band pushed below
+/// −8 dB is clamped there. Curves with no band above 0 dB come back unchanged.
+pub fn with_headroom(gains: &[f32; 10]) -> [f32; 10] {
+    let shift = headroom_shift_db(gains);
+    if shift == 0.0 {
+        return *gains;
     }
-    out
+    gains.map(|g| tenth(tenth(g) - shift).clamp(MIN_GAIN_DB, MAX_GAIN_DB))
 }
 
 /// Default path to HyperX NGENUITY's Base64-encoded `preferences.json`.
@@ -1098,7 +1109,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.gains_db[0] = 4.0;
         assert!(cfg.enabled);
-        assert_eq!(cfg.effective_gains()[0], 4.0);
+        // Prevent clipping (on in fresh configs) lowers the +4 dB peak to 0 dB.
+        assert_eq!(cfg.effective_gains()[0], 0.0);
+        assert_eq!(cfg.effective_gains()[1], -4.0);
 
         cfg.enabled = false;
         assert_eq!(cfg.effective_gains(), [0.0; 10]);
@@ -1152,11 +1165,6 @@ mod tests {
         lights.brightness = 0;
         lights.restore_all_defaults();
         assert_eq!(lights, StationLightingConfig::default());
-
-        let normed = normalize_headroom(&[7.0, 5.0, 3.0, 1.0, 1.0, 1.0, 3.0, 5.0, 6.0, 7.0]);
-        let min_v = normed.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_v = normed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!((min_v + max_v).abs() < 0.2);
     }
 
     #[test]
@@ -1390,5 +1398,151 @@ mod tests {
                 .key,
             ShortcutKey::M
         );
+    }
+
+    // ---- WP-A: EQ headroom and presets ----
+
+    const CLEAN_V: [f32; 10] = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8];
+    const BASS_SLAM: [f32; 10] = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0];
+
+    fn peak(gains: &[f32; 10]) -> f32 {
+        gains.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    #[test]
+    fn headroom_moves_the_peak_to_zero_keeps_the_shape_and_clamps_at_minus_eight() {
+        assert_eq!(headroom_shift_db(&CLEAN_V), 7.5);
+        let shifted = with_headroom(&CLEAN_V);
+        assert_eq!(peak(&shifted), 0.0);
+        assert_eq!(
+            shifted,
+            [0.0, -1.7, -4.7, -7.3, -7.1, -6.3, -4.7, -2.5, -2.3, -0.7]
+        );
+        for i in 0..10 {
+            for j in 0..10 {
+                let before = CLEAN_V[i] - CLEAN_V[j];
+                let after = shifted[i] - shifted[j];
+                assert!((before - after).abs() < 1e-4, "bands {i} and {j}: {before} vs {after}");
+            }
+        }
+
+        // Curves whose loudest band is at or below 0 dB are never moved.
+        let quiet = [-3.0, -2.0, -1.0, 0.0, -0.5, -1.5, -2.5, -3.5, -6.0, -8.0];
+        for curve in [quiet, [0.0; 10], [-8.0; 10], [-0.3; 10]] {
+            assert_eq!(headroom_shift_db(&curve), 0.0);
+            assert_eq!(with_headroom(&curve), curve);
+        }
+
+        // Bands pushed below the hardware floor stop at -8 dB; the rest keep their spacing.
+        let wide = [8.0, 4.0, 0.0, -4.0, -8.0, -8.0, 0.0, 2.0, 6.0, 8.0];
+        assert_eq!(
+            with_headroom(&wide),
+            [0.0, -4.0, -8.0, -8.0, -8.0, -8.0, -8.0, -6.0, -2.0, 0.0]
+        );
+
+        // Imported curves with extra decimals land on the 0.1 dB grid, peak at exactly 0 dB.
+        let imported = [7.04, 5.01, 2.46, 0.93, 0.58, 1.12, 2.27, 3.64, 5.32, 6.88];
+        let shifted = with_headroom(&imported);
+        assert_eq!(peak(&shifted), 0.0);
+        for (i, g) in shifted.iter().enumerate() {
+            assert_eq!((g * 10.0).round() / 10.0, *g, "band {i} is off the 0.1 dB grid");
+            assert!((g - (imported[i] - 7.04)).abs() <= 0.11, "band {i}: {g}");
+        }
+    }
+
+    #[test]
+    fn prevent_clipping_is_off_for_1_1_0_configs_on_for_fresh_ones_and_only_shapes_written_bytes() {
+        // A config written by 1.1.0 has no `prevent_clipping` key: it loads with the setting off
+        // and its curve is written exactly as stored.
+        let v1_1_0 = r#"
+            enabled = true
+            preset_name = "Alpha 2 Clean V"
+            onboard_slot = 1
+            lock_active_profile = false
+            with_depop = true
+            gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]
+            prompt_mode = "Tone"
+        "#;
+        let old = Config::from_toml_str(v1_1_0).unwrap();
+        assert!(!old.prevent_clipping);
+        assert_eq!(old.gains_to_write(&CLEAN_V), CLEAN_V);
+        assert_eq!(old.effective_gains(), CLEAN_V);
+
+        // Fresh configs start with it on, and it survives a save.
+        let fresh = Config::default();
+        assert!(fresh.prevent_clipping);
+        let text = toml::to_string_pretty(&fresh).unwrap();
+        assert!(text.contains("prevent_clipping = true"));
+        assert!(Config::from_toml_str(&text).unwrap().prevent_clipping);
+
+        // On: the written bytes are shifted, the stored curve keeps the user's shape.
+        let mut on = old.clone();
+        on.prevent_clipping = true;
+        assert_eq!(on.gains_to_write(&CLEAN_V), with_headroom(&CLEAN_V));
+        assert_eq!(on.effective_gains(), with_headroom(&CLEAN_V));
+        assert_eq!(on.gains_db, CLEAN_V);
+        assert_eq!(on.slot_desired_gains(1), Some(CLEAN_V));
+        on.enabled = false;
+        assert_eq!(on.effective_gains(), [0.0; 10]);
+    }
+
+    #[test]
+    fn configs_naming_removed_or_renamed_presets_still_load_and_keep_their_curves() {
+        assert!(BUILTIN_PRESETS.iter().all(|p| p.name != "Alpha 2 Bass Slam"));
+        assert!(BUILTIN_PRESETS.iter().all(|p| p.name != "Harman Reference"));
+        let balanced = BUILTIN_PRESETS.iter().find(|p| p.name == "Balanced").unwrap();
+        assert_eq!(
+            balanced.gains_db,
+            [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5]
+        );
+        // Subtitles describe the sound; they do not claim a measurement.
+        for p in BUILTIN_PRESETS {
+            let s = p.subtitle.to_ascii_lowercase();
+            for claim in ["khz", "dip", "fixed", "harman", "reference", "studio"] {
+                assert!(!s.contains(claim), "{}: {}", p.name, p.subtitle);
+            }
+        }
+
+        // Active preset named after the removed built-in, in a 1.1.0 multi-slot config.
+        let active = r#"
+            preset_name = "Alpha 2 Bass Slam"
+            onboard_slot = 2
+            gains_db = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0]
+
+            [[profile_slots]]
+            name = "Harman Reference"
+            gains_db = [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5]
+
+            [[profile_slots]]
+            name = "Alpha 2 Bass Slam"
+            gains_db = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0]
+
+            [[profile_slots]]
+            name = "Slot 3"
+        "#;
+        let cfg = Config::from_toml_str(active).unwrap();
+        assert_eq!(cfg.preset_name, "Alpha 2 Bass Slam");
+        assert_eq!(cfg.gains_db, BASS_SLAM);
+        assert_eq!(cfg.slot_name(2), "Alpha 2 Bass Slam");
+        assert_eq!(cfg.slot_desired_gains(2), Some(BASS_SLAM));
+        assert_eq!(cfg.slot_name(1), "Harman Reference");
+        assert_eq!(cfg.slot_desired_gains(3), None);
+        assert!(!cfg.prevent_clipping);
+
+        // A saved version of the removed built-in becomes an ordinary preset of the user's.
+        let custom = r#"
+            preset_name = "Alpha 2 Bass Slam"
+            gains_db = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0]
+
+            [[custom_presets]]
+            name = "Alpha 2 Bass Slam"
+            gains_db = [8.0, 6.5, 3.5, 0.5, 0.5, 1.2, 2.6, 4.8, 5.4, 7.0]
+        "#;
+        let cfg = Config::from_toml_str(custom).unwrap();
+        assert_eq!(cfg.saved_gains_for_preset("Alpha 2 Bass Slam"), Some(BASS_SLAM));
+        assert!(!cfg.is_current_preset_modified());
+        assert_eq!(cfg.slot_desired_gains(1), Some(BASS_SLAM));
+        let reloaded = Config::from_toml_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(reloaded.custom_presets, cfg.custom_presets);
     }
 }

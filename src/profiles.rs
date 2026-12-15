@@ -709,7 +709,7 @@ impl ProfileSyncController {
         active_slot: u8,
         target_slot: u8,
         gains_db: &[f32; 10],
-        with_depop: bool,
+        cfg: &Config,
         force: bool,
     ) -> Result<bool, EngineError> {
         if !(1..=ONBOARD_EQ_SLOT_COUNT as u8).contains(&target_slot) {
@@ -731,7 +731,9 @@ impl ProfileSyncController {
             ));
         }
 
-        let desired_bands = gains_to_wire_bands(gains_db);
+        // The stored curve keeps the user's shape; what reaches the slot may be lowered for
+        // headroom. Both the write and the "already written" check use those bytes.
+        let desired_bands = gains_to_wire_bands(&cfg.gains_to_write(gains_db));
         let already_matches = self.validated_slots[target_slot as usize - 1]
             .as_ref()
             .is_some_and(|s| s.bands == desired_bands);
@@ -746,7 +748,7 @@ impl ProfileSyncController {
             dev,
             target_slot,
             &desired_bands,
-            with_depop,
+            cfg.with_depop,
             force,
             self.poll_delay,
         )?;
@@ -785,7 +787,7 @@ impl ProfileSyncController {
             active_slot,
             old_slot,
             &restore_gains,
-            cfg.with_depop,
+            cfg,
             false,
         )?;
         self.bypassed_slot = None;
@@ -876,7 +878,7 @@ impl ProfileSyncController {
                         audio.playback_eq_index,
                         pending.slot,
                         &pending.gains_db,
-                        cfg.with_depop,
+                        cfg,
                         pending.force,
                     )?;
                     if wrote {
@@ -1001,7 +1003,7 @@ impl ProfileSyncController {
                     confirmed_slot,
                     confirmed_slot,
                     &[0.0; 10],
-                    cfg.with_depop,
+                    cfg,
                     force,
                 )?;
                 if wrote {
@@ -1019,7 +1021,7 @@ impl ProfileSyncController {
                     confirmed_slot,
                     confirmed_slot,
                     &desired,
-                    cfg.with_depop,
+                    cfg,
                     true,
                 )?;
                 if wrote {
@@ -1478,7 +1480,11 @@ mod tests {
     fn three_distinct_curves_load_without_writes_and_select_only_changes_active_index() {
         let dir = temp_backup_dir("three-curves");
         let mut dev = FakeHeadset::with_three_curves("UNIT0001", CURVE_A, CURVE_B, CURVE_C, 1);
-        let mut cfg = Config::default();
+        // These checks compare raw slot bytes; headroom has its own tests below.
+        let mut cfg = Config {
+            prevent_clipping: false,
+            ..Config::default()
+        };
         let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
         let info = dev.info.clone();
 
@@ -1712,7 +1718,10 @@ mod tests {
     fn follow_vs_lock_missed_event_restart_rapid_turns_sleeping_and_pending_switch() {
         let dir = temp_backup_dir("sync-scenarios");
         let mut dev = FakeHeadset::with_three_curves("UNIT-SYNC", CURVE_A, CURVE_B, CURVE_C, 1);
-        let mut cfg = Config::default();
+        let mut cfg = Config {
+            prevent_clipping: false,
+            ..Config::default()
+        };
         let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
         let info = dev.info.clone();
 
@@ -1831,7 +1840,10 @@ mod tests {
     fn bypass_preserves_stored_curves_never_leaks_flat_and_failed_readback_errors() {
         let dir = temp_backup_dir("bypass-and-verify");
         let mut dev = FakeHeadset::with_three_curves("UNIT-BYP", CURVE_A, CURVE_B, CURVE_C, 1);
-        let mut cfg = Config::default();
+        let mut cfg = Config {
+            prevent_clipping: false,
+            ..Config::default()
+        };
         let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
         let info = dev.info.clone();
 
@@ -1921,6 +1933,136 @@ mod tests {
         assert!(matches!(err, EngineError::UnsupportedFirmware { .. }));
         assert!(dev.eq_writes.is_empty());
         assert!(dev.audio_writes.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- WP-A: EQ headroom and presets ----
+
+    fn write(slot: u8, gains_db: [f32; 10]) -> PendingSlotWrite {
+        PendingSlotWrite {
+            slot,
+            name: format!("Curve {slot}"),
+            gains_db,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn prevent_clipping_writes_the_lowered_curve_once_and_keeps_the_users_shape() {
+        use crate::config::with_headroom;
+        let dir = temp_backup_dir("headroom");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-HEAD", CURVE_A, CURVE_B, CURVE_C, 1);
+        let mut cfg = Config::default();
+        assert!(cfg.prevent_clipping);
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        let info = dev.info.clone();
+
+        // Connecting never writes, even though the adopted curves peak above 0 dB.
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        let mut restarted = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        restarted.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert!(dev.eq_writes.is_empty());
+
+        // Writing slot 1 puts the lowered bytes on the headset; config keeps the user's curve.
+        let out = ctrl
+            .write_slot(&mut dev, &mut cfg, &info, &dir, write(1, CURVE_A), false)
+            .unwrap();
+        assert_eq!(out.bands_written, 1);
+        assert_eq!(dev.eq_writes, vec![1]);
+        let lowered = with_headroom(&CURVE_A);
+        assert_eq!(dev.slots[0].gains_db(), lowered);
+        assert_eq!(lowered[0], 0.0);
+        assert_eq!(cfg.slot_desired_gains(1), Some(CURVE_A));
+        assert_eq!(cfg.gains_db, CURVE_A);
+        assert_eq!(out.profiles.slots[0].hardware_gains_db, Some(lowered));
+
+        // A slot that already holds the lowered curve is not written again.
+        let again = ctrl
+            .write_slot(&mut dev, &mut cfg, &info, &dir, write(1, CURVE_A), false)
+            .unwrap();
+        assert_eq!(again.bands_written, 0);
+        assert_eq!(dev.eq_writes, vec![1]);
+
+        // EQ off writes flat; EQ on restores the lowered curve, not the raw one.
+        cfg.enabled = false;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.slots[0].gains_db(), [0.0; 10]);
+        cfg.enabled = true;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![1, 1, 1]);
+        assert_eq!(dev.slots[0].gains_db(), lowered);
+
+        // Re-apply (force) also writes the lowered curve.
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, true, None).unwrap();
+        assert_eq!(dev.slots[0].gains_db(), lowered);
+
+        // A curve that never goes above 0 dB is written exactly as drawn.
+        let quiet = [-3.0, -2.0, -1.0, 0.0, -0.5, -1.5, -2.5, -3.5, -6.0, -8.0];
+        ctrl.write_slot(&mut dev, &mut cfg, &info, &dir, write(3, quiet), false)
+            .unwrap();
+        assert_eq!(dev.slots[2].gains_db(), quiet);
+
+        // With Prevent clipping off nothing changes: the raw curve is written.
+        cfg.prevent_clipping = false;
+        let writes = dev.eq_writes.len();
+        ctrl.write_slot(&mut dev, &mut cfg, &info, &dir, write(2, CURVE_C), false)
+            .unwrap();
+        assert_eq!(dev.eq_writes.len(), writes + 1);
+        assert_eq!(dev.slots[1].gains_db(), CURVE_C);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_apply_writes_the_lowered_curve_and_skips_a_slot_that_already_holds_it() {
+        use crate::config::with_headroom;
+        use crate::engine::apply_preset_with_backup_dir;
+        let dir = temp_backup_dir("headroom-apply");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-APPLY", CURVE_A, CURVE_B, CURVE_C, 1);
+        let info = dev.info.clone();
+        let mut cfg = Config::default();
+        cfg.set_slot_curve(1, "Mine", CURVE_A);
+
+        let first = apply_preset_with_backup_dir(&mut dev, &cfg, false, info.clone(), &dir).unwrap();
+        assert!(first.bands_written);
+        assert_eq!(dev.eq_writes, vec![1]);
+        assert_eq!(dev.slots[0].gains_db(), with_headroom(&CURVE_A));
+
+        let second = apply_preset_with_backup_dir(&mut dev, &cfg, false, info, &dir).unwrap();
+        assert!(!second.bands_written);
+        assert_eq!(dev.eq_writes, vec![1]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_active_profile_set_in_toml_still_pins_the_slot() {
+        let dir = temp_backup_dir("lock-toml");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-LOCK", CURVE_A, CURVE_B, CURVE_C, 2);
+        let mut cfg = Config::from_toml_str(
+            r#"
+            preset_name = "Pinned"
+            onboard_slot = 2
+            lock_active_profile = true
+            gains_db = [-2.5, -2.0, -1.5, -0.5, 0.5, 1.5, 3.0, 4.5, 3.0, 1.0]
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.lock_active_profile);
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        let info = dev.info.clone();
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+
+        // Turning the station wheel to slot 3 is reversed, with no flash write.
+        dev.audio.playback_eq_index = 3;
+        let out = ctrl
+            .handle_physical_slot_change(&mut dev, &mut cfg, &info, &dir)
+            .unwrap();
+        assert!(out.slot_switched);
+        assert_eq!(dev.audio.playback_eq_index, 2);
+        assert_eq!(cfg.onboard_slot, 2);
+        assert!(dev.eq_writes.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -98,7 +98,6 @@ const IDM_MICROPHONE: usize = 1009;
 const IDM_SLOT_1: usize = 1010;
 const IDM_SLOT_2: usize = 1011;
 const IDM_SLOT_3: usize = 1012;
-const IDM_LOCK_PROFILE: usize = 1013;
 const IDM_SHOW_BATTERY: usize = 1014;
 const PROFILE_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
 const BUTTON_OP_REPLY_LIMIT: Duration = Duration::from_secs(12);
@@ -753,6 +752,26 @@ fn reconcile_update_config(
                 gains_db: gains,
                 force,
             });
+        }
+    }
+
+    // Prevent clipping changes the bytes written for every stored curve, not the curves
+    // themselves. Slots whose bytes already match are skipped when the write runs.
+    if config.prevent_clipping != prev.prevent_clipping {
+        for idx in 1..=ONBOARD_EQ_SLOT_COUNT as u8 {
+            // A bypassed slot plays flat; it gets the new bytes when EQ is turned back on.
+            let bypassed = !config.enabled && idx == config.onboard_slot;
+            if bypassed || deferred_writes.iter().any(|w| w.slot == idx) {
+                continue;
+            }
+            if let Some(gains) = config.slot_desired_gains(idx) {
+                deferred_writes.push(PendingSlotWrite {
+                    slot: idx,
+                    name: config.slot_name(idx),
+                    gains_db: gains,
+                    force,
+                });
+            }
         }
     }
 
@@ -2602,7 +2621,6 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
     };
     let (
         eq_enabled,
-        lock_profile,
         active_slot,
         slot_labels,
         supported_slots,
@@ -2634,7 +2652,6 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                 && allows_cue(&s.config.lighting, CueKind::BatteryCheck);
             (
                 s.config.enabled,
-                s.config.lock_active_profile,
                 active,
                 labels,
                 supported,
@@ -2645,7 +2662,6 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
         })
         .unwrap_or((
             true,
-            false,
             1,
             [
                 "Slot 1".to_owned(),
@@ -2665,11 +2681,6 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
     }
 
     let eq_flags = if eq_enabled {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING | MF_UNCHECKED
-    };
-    let follow_flags = if !lock_profile {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING | MF_UNCHECKED
@@ -2698,12 +2709,6 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
             to_wide("Open HyperX EQ").as_ptr(),
         );
         AppendMenuW(hmenu, eq_flags, IDM_TOGGLE_EQ, to_wide("EQ on").as_ptr());
-        AppendMenuW(
-            hmenu,
-            follow_flags,
-            IDM_LOCK_PROFILE,
-            to_wide("Follow station wheel").as_ptr(),
-        );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         for (i, id) in [IDM_SLOT_1, IDM_SLOT_2, IDM_SLOT_3].into_iter().enumerate() {
             let slot_num = i as u8 + 1;
@@ -3159,27 +3164,6 @@ unsafe extern "system" fn wnd_proc(
                             log_error!("Failed to save EQ toggle: {e}");
                         } else {
                             log_info!("Tray toggled EQ enabled={}", cfg.enabled);
-                            if let Ok(mut st) = ctx.shared.daemon_state.lock() {
-                                st.config = cfg;
-                            }
-                            ctx.shared.wake();
-                        }
-                    }
-                    IDM_LOCK_PROFILE => {
-                        let mut cfg = ctx
-                            .shared
-                            .daemon_state
-                            .lock()
-                            .map(|s| s.config.clone())
-                            .unwrap_or_else(|_| Config::load_or_create().unwrap_or_default());
-                        cfg.lock_active_profile = !cfg.lock_active_profile;
-                        if let Err(e) = cfg.save() {
-                            log_error!("Failed to save profile lock toggle: {e}");
-                        } else {
-                            log_info!(
-                                "Tray toggled lock_active_profile={}",
-                                cfg.lock_active_profile
-                            );
                             if let Ok(mut st) = ctx.shared.daemon_state.lock() {
                                 st.config = cfg;
                             }
@@ -4012,5 +3996,51 @@ mod tests {
         assert!(matches!(resp, IpcResponse::Error(ref m) if m.contains("disconnected")));
         assert!(sleeping.pending_button.lock().unwrap().is_none());
         unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
+    }
+
+    // ---- WP-A: EQ headroom and presets ----
+
+    #[test]
+    fn toggling_prevent_clipping_rewrites_stored_curves_but_not_a_bypassed_slot() {
+        let slots = |writes: &[PendingSlotWrite]| writes.iter().map(|w| w.slot).collect::<Vec<_>>();
+        let mut prev = Config {
+            prevent_clipping: false,
+            ..Config::default()
+        };
+        prev.set_slot_curve(1, "Music", [2.0; 10]);
+        prev.set_slot_curve(2, "Gaming", [-1.0; 10]);
+
+        // Saves that leave the setting alone queue nothing.
+        let mut lights = prev.clone();
+        lights.lighting.brightness = 70;
+        let (writes, _) = reconcile_update_config(&prev, None, &mut lights, false);
+        assert!(writes.is_empty());
+
+        // Turning it on queues each stored curve once, as the user drew it; the write lowers it
+        // and skips slots whose bytes already match. Slot 3 has no stored curve.
+        let mut on = prev.clone();
+        on.prevent_clipping = true;
+        let (writes, explicit) = reconcile_update_config(&prev, None, &mut on, false);
+        assert_eq!(explicit, None);
+        assert_eq!(slots(&writes), [1, 2]);
+        assert_eq!(writes[0].gains_db, [2.0; 10]);
+        assert_eq!(writes[1].gains_db, [-1.0; 10]);
+        assert_eq!(on.slot_desired_gains(1), Some([2.0; 10]));
+
+        // With EQ off the active slot plays flat; it is lowered when EQ comes back on.
+        let mut bypassed = on.clone();
+        bypassed.enabled = false;
+        let mut off = bypassed.clone();
+        off.prevent_clipping = false;
+        let (writes, _) = reconcile_update_config(&bypassed, None, &mut off, false);
+        assert_eq!(slots(&writes), [2]);
+
+        // An edit saved together with the toggle writes that slot once, with the new curve.
+        let mut both = prev.clone();
+        both.prevent_clipping = true;
+        both.set_slot_curve(1, "Music", [3.0; 10]);
+        let (writes, _) = reconcile_update_config(&prev, None, &mut both, false);
+        assert_eq!(slots(&writes), [1, 2]);
+        assert_eq!(writes[0].gains_db, [3.0; 10]);
     }
 }
