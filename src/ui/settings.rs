@@ -5,6 +5,7 @@ use super::widgets::{self, Kind};
 use super::headset::info_row;
 use super::{StudioApp, WorkerCommand};
 use crate::buttons::ActionHostDependency;
+use crate::config::Config;
 use crate::shortcuts::{
     ALL_SHORTCUT_ACTIONS, ShortcutAction, ShortcutCombo, ShortcutKey, ShortcutModifiers,
     ShortcutRegistrationState,
@@ -50,6 +51,20 @@ impl StudioApp {
                 self.send(WorkerCommand::SetStartup(!on));
             }
         });
+        let notify = self.state.config.low_battery_notification;
+        widgets::well(ui, |ui| {
+            if widgets::icon_switch_row(
+                ui,
+                icon::BATTERY_LOW,
+                theme::TEXT_SOFT,
+                "Low battery notification",
+                "A Windows notification once the headset drops below 15%",
+                notify,
+                |_| {},
+            ) {
+                self.state.config.low_battery_notification = !notify;
+            }
+        });
         widgets::well(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 34.0), Sense::hover());
@@ -82,6 +97,7 @@ impl StudioApp {
                 });
             });
         });
+        widgets::section(ui, "Troubleshooting");
         widgets::well(ui, |ui| {
             ui.allocate_ui(Vec2::new(ui.available_width(), 36.0), |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -105,6 +121,7 @@ impl StudioApp {
                 });
             });
         });
+        self.draw_troubleshooting_actions(ui);
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -139,6 +156,37 @@ impl StudioApp {
                     });
                 },
             );
+        });
+    }
+
+    /// The tray menu's former developer items: force-write the EQ, open the settings folder and
+    /// the log file.
+    fn draw_troubleshooting_actions(&mut self, ui: &mut Ui) {
+        widgets::well(ui, |ui| {
+            ui.horizontal(|ui| {
+                let chip = |ui: &mut Ui, label: &str, enabled: bool, tip: &str| {
+                    let resp = ui.scope(|ui| widgets::chip(ui, label, label, enabled, false));
+                    resp.response.on_hover_text(tip);
+                    resp.inner
+                };
+                let live = self.connected();
+                let tip = if live {
+                    "Writes the active slot to the headset again, even if it already matches"
+                } else {
+                    "Available when the headset is connected"
+                };
+                if chip(ui, "Re-apply EQ now", live, tip) {
+                    self.reapply_eq();
+                }
+                if chip(ui, "Open settings folder", true, "config.toml and the headset backups") {
+                    let folder = Config::config_dir();
+                    self.send(WorkerCommand::OpenUrl(folder.to_string_lossy().into_owned()));
+                }
+                if chip(ui, "Open log file", true, "What the background service did, for bug reports") {
+                    let log = crate::log::log_path();
+                    self.send(WorkerCommand::OpenUrl(log.to_string_lossy().into_owned()));
+                }
+            });
         });
     }
 

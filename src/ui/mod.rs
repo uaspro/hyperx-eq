@@ -76,6 +76,8 @@ const PAGES: [Page; 4] = [Page::Equalizer, Page::Headset, Page::Station, Page::S
 enum WorkerCommand {
     PollState,
     ApplyConfig(Box<Config>),
+    /// Apply the config and rewrite the active slot even if it already matches (`--force-apply`).
+    ReapplyConfig(Box<Config>),
     SelectSlot(u8),
     WriteSlot {
         slot: u8,
@@ -330,6 +332,7 @@ fn initial_state() -> DaemonState {
         mcu_fw: None,
         headset_fw: None,
         battery: None,
+        battery_minutes_left: None,
         playback_volume: None,
         playback_muted: None,
         chat_mix_level: None,
@@ -755,6 +758,18 @@ impl StudioApp {
         self.pending_applies += 1;
         self.confirm_since = Some(self.now);
         self.send(WorkerCommand::ApplyConfig(Box::new(self.state.config.clone())));
+    }
+
+    /// Settings > Troubleshooting: write the active slot to the headset again even if it already
+    /// matches, like `--force-apply`. A waiting edit goes out with it.
+    fn reapply_eq(&mut self) {
+        self.dirty_since = None;
+        self.dirty_slot = None;
+        self.unsent = false;
+        self.pending_applies += 1;
+        self.confirm_since = Some(self.now);
+        self.send(WorkerCommand::ReapplyConfig(Box::new(self.state.config.clone())));
+        self.toast("Re-applying EQ to the headset");
     }
 
     /// Software replug of the base station; Windows asks for admin rights first.
@@ -1818,6 +1833,13 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 IpcRequest::UpdateConfig {
                     config,
                     force: false,
+                },
+                Origin::Apply,
+            ),
+            WorkerCommand::ReapplyConfig(config) => (
+                IpcRequest::UpdateConfig {
+                    config,
+                    force: true,
                 },
                 Origin::Apply,
             ),

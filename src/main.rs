@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod battery;
 mod buttons;
 mod config;
 mod engine;

@@ -424,6 +424,7 @@ mod tests {
             mcu_fw: Some(24873),
             headset_fw: Some(0x3129),
             battery: None,
+            battery_minutes_left: None,
             playback_volume: None,
             playback_muted: None,
             chat_mix_level: None,

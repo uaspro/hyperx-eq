@@ -62,6 +62,10 @@ pub struct DaemonState {
     pub mcu_fw: Option<u16>,
     pub headset_fw: Option<u16>,
     pub battery: Option<BatteryInfoDto>,
+    /// Estimated minutes until the battery is empty, once the discharge rate is known (absent
+    /// while charging, before 30 minutes and a 3 % drop, and with an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_minutes_left: Option<u32>,
     pub playback_volume: Option<u8>,
     pub playback_muted: Option<bool>,
     pub chat_mix_level: Option<u8>,

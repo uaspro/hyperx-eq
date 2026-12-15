@@ -51,6 +51,7 @@ fn daemon_state() -> DaemonState {
             charging: false,
             percent: 64,
         }),
+        battery_minutes_left: None,
         playback_volume: Some(80),
         playback_muted: Some(false),
         chat_mix_level: Some(128),
@@ -2616,5 +2617,179 @@ fn the_alerts_tab_fits_both_window_sizes_with_more_alerts_closed_and_open() {
                 }
             }
         }
+    }
+}
+
+// ---- WP-F: Battery and tray ----
+
+const TROUBLESHOOTING: [&str; 4] = [
+    "Restart base station",
+    "Re-apply EQ now",
+    "Open settings folder",
+    "Open log file",
+];
+
+fn open_page(rig: &mut Rig, page: &str) {
+    rig.harness.get_by_role_and_label(Role::Button, page).click();
+    rig.frames(15);
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+}
+
+#[test]
+fn settings_troubleshooting_reapplies_the_eq_and_opens_the_settings_folder_and_the_log() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    open_page(&mut rig, "Settings");
+    assert!(rig.harness.query_by_label("Troubleshooting").is_some());
+
+    // Re-apply writes the active slot again: one forced apply of the current config, like
+    // `--force-apply`, and no ordinary apply next to it.
+    rig.click("Re-apply EQ now");
+    let sent = sent_commands(&rig);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(&sent[0], WorkerCommand::ReapplyConfig(c) if **c == *rig.config()));
+
+    let opened = |rig: &mut Rig, label: &str| -> Vec<String> {
+        rig.click(label);
+        sent_commands(rig)
+            .into_iter()
+            .map(|c| match c {
+                WorkerCommand::OpenUrl(target) => target,
+                _ => panic!("{label} sent something other than a path to open"),
+            })
+            .collect()
+    };
+    let folder = Config::config_dir().to_string_lossy().into_owned();
+    let log = crate::log::log_path().to_string_lossy().into_owned();
+    assert_eq!(opened(&mut rig, "Open settings folder"), std::slice::from_ref(&folder));
+    assert_eq!(opened(&mut rig, "Open log file"), std::slice::from_ref(&log));
+
+    // With the headset asleep there is nothing to write to; the files still open.
+    let mut asleep = daemon_state();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    let mut rig = Rig::new(DEFAULT_SIZE, asleep);
+    open_page(&mut rig, "Settings");
+    let reapply = rig.harness.get_by_role_and_label(Role::Button, "Re-apply EQ now");
+    assert!(reapply.is_disabled());
+    reapply.click();
+    rig.frames(3);
+    assert!(sent_commands(&rig).is_empty());
+    assert_eq!(opened(&mut rig, "Open settings folder"), [folder]);
+    assert_eq!(opened(&mut rig, "Open log file"), [log]);
+}
+
+#[test]
+fn the_low_battery_notification_switch_is_on_by_default_and_saves_when_flipped() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    open_page(&mut rig, "Settings");
+    let switch = || {
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Low battery notification")
+            .toggled()
+    };
+    assert_eq!(switch(), Some(Toggled::True));
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Low battery notification")
+        .click();
+    rig.frames(3);
+    assert!(!rig.config().low_battery_notification);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].low_battery_notification);
+    assert_eq!(
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Low battery notification")
+            .toggled(),
+        Some(Toggled::False)
+    );
+}
+
+/// The left Settings card holds App and Troubleshooting above the device details and About, at
+/// both window sizes, live or with the asleep notice taking space.
+#[test]
+fn settings_fits_both_window_sizes_with_the_troubleshooting_section() {
+    let mut asleep = daemon_state();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        for (state, mode) in [(daemon_state(), "live"), (asleep.clone(), "asleep")] {
+            let tag = format!("{size:?} reduced_motion={reduced_motion} {mode}");
+            let mut rig = rig_with_motion(size, state, reduced_motion);
+            open_page(&mut rig, "Settings");
+            rig.frames(60);
+            let card_right = (size[0] - 36.0 - 16.0) * 0.5 + 18.0;
+            // The header and the asleep notice sit above the cards.
+            let card_top = to_rect(rig.harness.get_by_label("App").raw_bounds()).top();
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [Role::Button, Role::CheckBox, Role::Label, Role::TextInput] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let name = node.label().or(node.value()).unwrap_or_default();
+                    let r = to_rect(node.raw_bounds());
+                    // The left card only.
+                    if r.left() >= card_right || r.top() < card_top {
+                        continue;
+                    }
+                    assert!(
+                        r.right() <= card_right && r.bottom() <= size[1] - 18.0,
+                        "{tag}: {name} leaves the card: {r:?}"
+                    );
+                    seen.push((name, r.shrink(1.0)));
+                }
+            }
+            let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+            for expected in TROUBLESHOOTING
+                .into_iter()
+                .chain(["Start with Windows", "Low battery notification", "Release notes"])
+            {
+                assert!(names.contains(&expected), "{tag}: {expected} missing in {names:?}");
+            }
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} {ra:?} overlaps {b} {rb:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_headset_page_shows_the_time_left_under_the_battery_gauge() {
+    const LEFT: &str = "About 12 h left";
+    let mut state = daemon_state();
+    state.battery_minutes_left = Some(12 * 60 + 5);
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        let tag = format!("{size:?} reduced_motion={reduced_motion}");
+        let mut rig = rig_with_motion(size, state.clone(), reduced_motion);
+        open_page(&mut rig, "Headset");
+        let left = to_rect(rig.harness.get_by_label(LEFT).raw_bounds());
+        let slider = to_rect(
+            rig.harness
+                .get_by_role_and_label(Role::Slider, "Headset volume")
+                .raw_bounds(),
+        );
+        let mute = to_rect(
+            rig.harness
+                .get_by_role_and_label(Role::CheckBox, "Mute playback")
+                .raw_bounds(),
+        );
+        // Under the battery gauge in the left half of the card, level with the volume slider.
+        let card_mid = (18.0 + (size[0] - 36.0 - 16.0) * 0.5 + 18.0) * 0.5;
+        assert!(left.left() >= 18.0 && left.right() < card_mid, "{tag}: {left:?}");
+        assert!((left.center().y - slider.center().y).abs() < 1.0, "{tag}");
+        assert!(!left.intersects(slider) && left.bottom() <= mute.top(), "{tag}: {left:?}");
+    }
+
+    // Only while the headset is connected and discharging, and once there is an estimate.
+    let mut charging = state.clone();
+    charging.battery = Some(BatteryInfoDto {
+        charging: true,
+        percent: 64,
+    });
+    let mut asleep = state.clone();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    let mut unknown = state.clone();
+    unknown.battery_minutes_left = None;
+    for (state, mode) in [(charging, "charging"), (asleep, "asleep"), (unknown, "no estimate")] {
+        let mut rig = Rig::new(DEFAULT_SIZE, state);
+        open_page(&mut rig, "Headset");
+        assert!(rig.harness.query_by_label_contains("left").is_none(), "{mode}");
     }
 }

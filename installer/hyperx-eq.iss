@@ -41,7 +41,7 @@ SolidCompression=yes
 ; The task list is the only page, so its button installs.
 ButtonNext=&Install
 WizardSelectTasks=Install HyperX EQ
-SelectTasksDesc=Equalizer, gain and lights for HyperX Cloud Alpha 2 Wireless.
+SelectTasksDesc=Equalizer, lights and keys for HyperX Cloud Alpha 2 Wireless.
 SelectTasksLabel2=Click Install. The app opens when it is done.
 
 [Tasks]
