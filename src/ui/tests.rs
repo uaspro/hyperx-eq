@@ -230,24 +230,24 @@ fn to_rect(bounds: Option<egui::accesskit::Rect>) -> Rect {
 
 const DEFAULT_SIZE: [f32; 2] = [1080.0, 720.0];
 
-/// Switch labels of every opt-in station cue on the Lights > Indicators tab.
-const INDICATOR_CUES: [&str; 9] = [
+/// Switch labels of every station alert on the Station > Alerts tab: the first four are always
+/// shown, the rest sit under "More alerts".
+const INDICATOR_CUES: [&str; 8] = [
     "Volume changes",
     "Mic is muted",
+    "Battery is low",
+    "Headset disconnects",
     "Sidetone is on",
     "Game/Chat mix changes",
     "EQ slot changes",
-    "You check the battery",
-    "Battery is low",
-    "Headset disconnects",
     "Charging finishes",
 ];
 
 fn in_indicator_list(name: &str) -> bool {
     INDICATOR_CUES.contains(&name)
         || name.starts_with("Preview ")
-        || name.starts_with("Mic mute indicator on")
-        || name.starts_with("Sidetone indicator on")
+        || name.starts_with("Mic mute indicator")
+        || name.starts_with("Sidetone indicator")
         || name == "Keep them lit"
 }
 const MIN_SIZE: [f32; 2] = [920.0, 640.0];
@@ -551,6 +551,8 @@ fn all_controls_fit_the_smallest_window() {
             rig.click("Alerts");
             rig.frames(5);
             check_layout(&rig, "Station (alerts)");
+            rig.click("More alerts");
+            rig.frames(5);
             rig.click("Preview Game/Chat mix changes");
             rig.frames(3);
             check_layout(&rig, "Station (preview active)");
@@ -1178,6 +1180,9 @@ fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_ligh
             .is_disabled()
     );
 
+    // Each switch flips exactly its own alert.
+    let before = rig.config().lighting.clone();
+    rig.click("More alerts");
     for cue in INDICATOR_CUES {
         rig.harness
             .get_by_role_and_label(Role::CheckBox, cue)
@@ -1185,15 +1190,16 @@ fn smart_indicators_stealth_battery_action_and_local_preview_preserve_saved_ligh
         rig.frames(2);
     }
     let lights = &rig.config().lighting;
-    assert!(lights.volume_display);
-    assert!(lights.indicators.mic_mute);
-    assert!(lights.indicators.sidetone);
-    assert!(lights.indicators.chat_mix);
-    assert!(lights.indicators.profile_switch);
-    assert!(lights.indicators.battery_check);
-    assert!(lights.indicators.low_battery);
-    assert!(lights.indicators.rf_disconnect);
-    assert!(lights.indicators.charging_complete);
+    let (was, now) = (&before.indicators, &lights.indicators);
+    assert_eq!(lights.volume_display, !before.volume_display);
+    assert_eq!(now.mic_mute, !was.mic_mute);
+    assert_eq!(now.sidetone, !was.sidetone);
+    assert_eq!(now.chat_mix, !was.chat_mix);
+    assert_eq!(now.profile_switch, !was.profile_switch);
+    assert_eq!(now.low_battery, !was.low_battery);
+    assert_eq!(now.rf_disconnect, !was.rf_disconnect);
+    assert_eq!(now.charging_complete, !was.charging_complete);
+    assert_eq!(now.battery_check, was.battery_check);
 
     // Pick remap-safe indicator key positions by physical key number.
     rig.click("Mic mute indicator on Key 5");
@@ -1349,12 +1355,23 @@ fn actions_mode_edits_applies_cancels_restores_station_keys_and_configures_globa
     rig.reply(updated, Origin::Buttons);
     assert!(!rig.harness.state().has_button_draft_changes());
 
-    // Assign Mic mute to K1 Tap -> explicit opt-in HX-04 indicator sync chip appears and links K1.
+    // Assign Mic mute to K1 Tap: the automatic mic light already follows it, so nothing to link.
     rig.click("Tap");
     rig.click("Assign Mic mute");
-    assert_eq!(rig.config().lighting.indicators.mic_mute_key, 4);
+    assert_eq!(rig.config().lighting.indicators.mic_mute_key, 0);
+    assert!(rig.harness.query_by_label("Link Mic LED").is_none());
+    // With the light fixed on another key, the explicit opt-in chip appears and links K1.
+    rig.harness
+        .state_mut()
+        .state
+        .config
+        .lighting
+        .indicators
+        .choose_mic_mute_key(4);
+    rig.frames(2);
     rig.click("Link Mic LED");
     assert_eq!(rig.config().lighting.indicators.mic_mute_key, 1);
+    assert!(rig.config().lighting.indicators.mic_mute_key_chosen);
     rig.click("Cancel");
 
     // Restore single key sends RestoreStationKey (uses backup when present -> factory=false).
@@ -2434,6 +2451,165 @@ fn headroom_states_fit_the_default_and_smallest_windows() {
                     seen.push((name, r.shrink(1.0)));
                 }
             }
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} overlaps {b}");
+                }
+            }
+        }
+    }
+}
+
+// ---- WP-E: Station alerts and defaults ----
+
+fn open_alerts(rig: &mut Rig) {
+    rig.click("Station");
+    rig.frames(10);
+    rig.click("Alerts");
+    rig.frames(5);
+}
+
+fn alert_shown(rig: &Rig, label: &str) -> bool {
+    rig.harness
+        .query_by_role_and_label(Role::CheckBox, label)
+        .is_some()
+}
+
+#[test]
+fn the_alerts_tab_shows_four_alerts_and_folds_the_rest_under_more_alerts() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    open_alerts(&mut rig);
+    let (visible, folded) = INDICATOR_CUES.split_at(4);
+    assert_eq!(
+        visible,
+        ["Volume changes", "Mic is muted", "Battery is low", "Headset disconnects"]
+    );
+    assert!(visible.iter().all(|cue| alert_shown(&rig, cue)));
+    assert!(folded.iter().all(|cue| !alert_shown(&rig, cue)));
+    // Showing the battery is a tray and shortcut action, not an alert.
+    assert!(!alert_shown(&rig, "You check the battery"));
+
+    rig.click("More alerts");
+    assert!(INDICATOR_CUES.iter().all(|cue| alert_shown(&rig, cue)));
+    assert!(!alert_shown(&rig, "You check the battery"));
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Charging finishes")
+        .click();
+    rig.frames(3);
+    assert!(rig.applied().pop().unwrap().lighting.indicators.charging_complete);
+
+    // Folding them away again keeps their switches.
+    rig.click("More alerts");
+    assert!(folded.iter().all(|cue| !alert_shown(&rig, cue)));
+    assert!(rig.config().lighting.indicators.charging_complete);
+}
+
+#[test]
+fn status_keys_start_on_auto_and_a_picked_key_wins() {
+    use crate::config::StatusKeyChoice;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    open_alerts(&mut rig);
+    let ind = rig.config().lighting.indicators;
+    assert_eq!(ind.mic_mute_key_choice(), StatusKeyChoice::Auto);
+    assert_eq!(ind.sidetone_key_choice(), StatusKeyChoice::Auto);
+
+    // Picking 1.1.0's default key is now a real choice that reaches the daemon.
+    rig.click("Mic mute indicator on Key 4");
+    assert_eq!(
+        rig.config().lighting.indicators.mic_mute_key_choice(),
+        StatusKeyChoice::Key(4)
+    );
+    let sent = rig.applied().pop().unwrap().lighting.indicators;
+    assert_eq!(sent.mic_mute_key_choice(), StatusKeyChoice::Key(4));
+
+    // Auto hands the light back to the station's key actions.
+    rig.click("Mic mute indicator: Auto");
+    assert_eq!(
+        rig.config().lighting.indicators.mic_mute_key_choice(),
+        StatusKeyChoice::Auto
+    );
+    rig.click("Sidetone indicator on Key 6");
+    assert_eq!(
+        rig.config().lighting.indicators.sidetone_key_choice(),
+        StatusKeyChoice::Key(6)
+    );
+}
+
+#[test]
+fn the_first_switch_into_stealth_with_every_alert_off_turns_on_the_recommended_set_once() {
+    use crate::config::StationLightingMode;
+    const TOAST: &str = "Turned on the recommended Stealth alerts";
+    // A 1.1.0 user: every alert off.
+    let mut state = daemon_state();
+    let ind = &mut state.config.lighting.indicators;
+    ind.mic_mute = false;
+    ind.low_battery = false;
+    ind.rf_disconnect = false;
+    let mut rig = Rig::new(DEFAULT_SIZE, state);
+    open_alerts(&mut rig);
+
+    rig.click("Stealth");
+    let lights = rig.config().lighting.clone();
+    assert_eq!(lights.mode(), StationLightingMode::Stealth);
+    let ind = lights.indicators;
+    assert!(lights.volume_display && ind.mic_mute && ind.low_battery && ind.rf_disconnect);
+    assert!(!ind.sidetone && !ind.chat_mix && !ind.profile_switch && !ind.charging_complete);
+    assert!(rig.harness.query_by_label(TOAST).is_some());
+    assert_eq!(rig.applied().pop().unwrap().lighting, lights);
+
+    // The user turns them off again; coming back into Stealth leaves them off, without a toast.
+    for cue in &INDICATOR_CUES[..4] {
+        rig.harness.get_by_role_and_label(Role::CheckBox, cue).click();
+        rig.frames(2);
+    }
+    rig.click("On");
+    rig.frames(90);
+    assert!(rig.harness.query_by_label(TOAST).is_none());
+    rig.click("Stealth");
+    let lights = &rig.config().lighting;
+    assert_eq!(lights.mode(), StationLightingMode::Stealth);
+    let ind = lights.indicators;
+    assert!(!lights.volume_display && !ind.mic_mute && !ind.low_battery && !ind.rf_disconnect);
+    assert!(rig.harness.query_by_label(TOAST).is_none());
+}
+
+/// The Alerts tab stays inside the inspector at both window sizes, with More alerts closed and
+/// open; closed, everything fits without scrolling.
+#[test]
+fn the_alerts_tab_fits_both_window_sizes_with_more_alerts_closed_and_open() {
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        let mut rig = rig_with_motion(size, daemon_state(), reduced_motion);
+        open_alerts(&mut rig);
+        // The inspector is as wide as its tab strip, whose tabs sit 4 px inside it.
+        let tab = |label: &str| to_rect(rig.harness.get_by_label(label).raw_bounds());
+        let inspector_x = tab("Light").left() - 4.0..=tab("Alerts").right() + 4.0;
+        for open in [false, true] {
+            let tag = format!("{size:?} reduced_motion={reduced_motion} open={open}");
+            if open {
+                rig.click("More alerts");
+                rig.frames(10);
+            }
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [Role::Button, Role::CheckBox] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let name = node.label().unwrap_or_default();
+                    if !in_indicator_list(&name) && name != "More alerts" {
+                        continue;
+                    }
+                    let r = to_rect(node.raw_bounds());
+                    assert!(
+                        inspector_x.contains(&r.left()) && inspector_x.contains(&r.right()),
+                        "{tag}: {name} leaves the inspector: {r:?}"
+                    );
+                    if !open {
+                        assert!(r.bottom() <= size[1], "{tag}: {name} is cut off: {r:?}");
+                    }
+                    seen.push((name, r.shrink(1.0)));
+                }
+            }
+            // Each alert with its preview, More alerts, Keep them lit and 2 x 7 key chips.
+            let alerts = if open { 8 } else { 4 };
+            assert_eq!(seen.len(), alerts * 2 + 2 + 14, "{tag}");
             for (i, (a, ra)) in seen.iter().enumerate() {
                 for (b, rb) in &seen[i + 1..] {
                     assert!(!ra.intersects(*rb), "{tag}: {a} overlaps {b}");

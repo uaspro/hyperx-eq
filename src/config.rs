@@ -82,25 +82,47 @@ pub enum StationLightingMode {
     Off,
 }
 
-/// Default 1-based station key positions for Smart RGB key indicators.
-/// Stored as physical key numbers (`1..=6`) rather than fixed function names so remapped
-/// buttons never display misleading labels.
-pub const DEFAULT_MIC_MUTE_KEY: u8 = 4;
-pub const DEFAULT_SIDETONE_KEY: u8 = 3;
+/// Status key setting meaning "pick the key from the station's key actions" (the default).
+pub const AUTO_STATUS_KEY: u8 = 0;
+/// The Mic mute and Sidetone keys 1.1.0 stored by default. Factory Key 4 is Playback mute, so a
+/// stored 4 the user never picked counts as automatic (see [`StatusKeyChoice::LegacyDefault`]).
+pub const LEGACY_MIC_MUTE_KEY: u8 = 4;
+pub const LEGACY_SIDETONE_KEY: u8 = 3;
+
+/// How the station key for the Mic is muted or Sidetone is on alert is picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKeyChoice {
+    /// The key whose action matches the alert.
+    Auto,
+    /// This physical key (`1..=6`), picked by the user.
+    Key(u8),
+    /// 1.1.0's default key, never picked by the user: used while that key carries a matching
+    /// action, automatic otherwise.
+    LegacyDefault(u8),
+}
+
+fn status_key_choice(key: u8, chosen: bool, legacy: u8) -> StatusKeyChoice {
+    match key.min(STATION_BUTTON_COUNT as u8) {
+        AUTO_STATUS_KEY => StatusKeyChoice::Auto,
+        k if k == legacy && !chosen => StatusKeyChoice::LegacyDefault(k),
+        k => StatusKeyChoice::Key(k),
+    }
+}
 
 /// Per-event Smart RGB indicator controls, kept strictly separate from permanent lighting colors
-/// and effects. Every newly introduced cue is opt-in (`false` by default); `volume` defaults to
-/// `true` in normal lights-on mode to preserve existing volume feedback on upgrade.
+/// and effects. Fresh configs turn on Mic is muted, Battery is low and Headset disconnects; a key
+/// missing from an older file reads as off, so an upgrade lights nothing new. `volume` defaults
+/// to `true` in normal lights-on mode to preserve existing volume feedback on upgrade.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SmartIndicatorsConfig {
     /// Show volume changes on the ring while station lights are on.
     /// (Lights-off and Stealth use `StationLightingConfig::volume_display`.)
     #[serde(default = "default_true")]
     pub volume: bool,
-    /// Indicate confirmed microphone input mute in red on `mic_mute_key`.
+    /// Indicate confirmed microphone input mute in red on the Mic mute key.
     #[serde(default)]
     pub mic_mute: bool,
-    /// Indicate confirmed sidetone (monitoring) in purple on `sidetone_key`.
+    /// Indicate confirmed sidetone (monitoring) in purple on the Sidetone key.
     #[serde(default)]
     pub sidetone: bool,
     /// Hold Mic mute and Sidetone key indicators steady in normal lights-on mode instead of
@@ -113,7 +135,8 @@ pub struct SmartIndicatorsConfig {
     /// Briefly flash the ring in the selected slot's color on a confirmed onboard profile change.
     #[serde(default)]
     pub profile_switch: bool,
-    /// Allow showing a proportional green battery ring on demand from the app or tray.
+    /// Unused: "Show battery on station" is an action that works without a switch. Still parsed
+    /// and saved so config files keep loading and round-trip unchanged.
     #[serde(default)]
     pub battery_check: bool,
     /// Briefly pulse amber on the ring when charge drops below 15% while not charging.
@@ -125,56 +148,81 @@ pub struct SmartIndicatorsConfig {
     /// Briefly show a green cue on the ring on a genuine charging transition to 100%.
     #[serde(default)]
     pub charging_complete: bool,
-    /// 1-based station key (`1..=6`) for the Mic mute indicator.
-    #[serde(default = "default_mic_mute_key")]
+    /// 1-based station key (`1..=6`) for the Mic mute indicator, or `0` (the default) for the key
+    /// whose action is Mic mute, else Mic gain (see `indicators::StatusKeys`).
+    #[serde(default)]
     pub mic_mute_key: u8,
-    /// 1-based station key (`1..=6`) for the Sidetone indicator.
-    #[serde(default = "default_sidetone_key")]
+    /// 1-based station key (`1..=6`) for the Sidetone indicator, or `0` (the default) for the key
+    /// whose action toggles sidetone, else changes it.
+    #[serde(default)]
     pub sidetone_key: u8,
-}
-
-fn default_mic_mute_key() -> u8 {
-    DEFAULT_MIC_MUTE_KEY
-}
-
-fn default_sidetone_key() -> u8 {
-    DEFAULT_SIDETONE_KEY
+    /// The user picked `mic_mute_key` in this version. Files written by 1.1.0 lack it, so their
+    /// stored 4 (that version's default) is read as [`StatusKeyChoice::LegacyDefault`].
+    #[serde(default)]
+    pub mic_mute_key_chosen: bool,
+    /// The user picked `sidetone_key` in this version (see `mic_mute_key_chosen`).
+    #[serde(default)]
+    pub sidetone_key_chosen: bool,
 }
 
 impl Default for SmartIndicatorsConfig {
     fn default() -> Self {
         Self {
             volume: true,
-            mic_mute: false,
+            mic_mute: true,
             sidetone: false,
             steady_in_normal: true,
             chat_mix: false,
             profile_switch: false,
             battery_check: false,
-            low_battery: false,
-            rf_disconnect: false,
+            low_battery: true,
+            rf_disconnect: true,
             charging_complete: false,
-            mic_mute_key: default_mic_mute_key(),
-            sidetone_key: default_sidetone_key(),
+            mic_mute_key: AUTO_STATUS_KEY,
+            sidetone_key: AUTO_STATUS_KEY,
+            mic_mute_key_chosen: false,
+            sidetone_key_chosen: false,
         }
+    }
+}
+
+/// Alerts for a config saved before they existed: all off, so an upgrade lights nothing new.
+fn upgrade_indicators() -> SmartIndicatorsConfig {
+    SmartIndicatorsConfig {
+        mic_mute: false,
+        low_battery: false,
+        rf_disconnect: false,
+        ..SmartIndicatorsConfig::default()
     }
 }
 
 impl SmartIndicatorsConfig {
     pub fn sanitized(self) -> Self {
         Self {
-            mic_mute_key: self.mic_mute_key.clamp(1, STATION_BUTTON_COUNT as u8),
-            sidetone_key: self.sidetone_key.clamp(1, STATION_BUTTON_COUNT as u8),
+            mic_mute_key: self.mic_mute_key.min(STATION_BUTTON_COUNT as u8),
+            sidetone_key: self.sidetone_key.min(STATION_BUTTON_COUNT as u8),
             ..self
         }
     }
 
-    pub fn mic_mute_key_index(&self) -> usize {
-        self.mic_mute_key.clamp(1, STATION_BUTTON_COUNT as u8) as usize - 1
+    pub fn mic_mute_key_choice(&self) -> StatusKeyChoice {
+        status_key_choice(self.mic_mute_key, self.mic_mute_key_chosen, LEGACY_MIC_MUTE_KEY)
     }
 
-    pub fn sidetone_key_index(&self) -> usize {
-        self.sidetone_key.clamp(1, STATION_BUTTON_COUNT as u8) as usize - 1
+    pub fn sidetone_key_choice(&self) -> StatusKeyChoice {
+        status_key_choice(self.sidetone_key, self.sidetone_key_chosen, LEGACY_SIDETONE_KEY)
+    }
+
+    /// The user picks the Mic mute key: `1..=6`, or [`AUTO_STATUS_KEY`].
+    pub fn choose_mic_mute_key(&mut self, key: u8) {
+        self.mic_mute_key = key.min(STATION_BUTTON_COUNT as u8);
+        self.mic_mute_key_chosen = true;
+    }
+
+    /// The user picks the Sidetone key: `1..=6`, or [`AUTO_STATUS_KEY`].
+    pub fn choose_sidetone_key(&mut self, key: u8) {
+        self.sidetone_key = key.min(STATION_BUTTON_COUNT as u8);
+        self.sidetone_key_chosen = true;
     }
 }
 
@@ -214,9 +262,12 @@ pub struct StationLightingConfig {
     /// (Off or Stealth). With the lights on, `indicators.volume` controls volume feedback.
     #[serde(default)]
     pub volume_display: bool,
-    /// Independent opt-in Smart RGB indicator controls.
-    #[serde(default)]
+    /// Independent Smart RGB indicator controls.
+    #[serde(default = "upgrade_indicators")]
     pub indicators: SmartIndicatorsConfig,
+    /// Set by the first switch into Stealth (see [`Self::enter_stealth_mode`]).
+    #[serde(default)]
+    pub stealth_alerts_suggested: bool,
 }
 
 /// Factory default colors for the 6 Cloud Alpha 2 Wireless base station buttons
@@ -265,7 +316,16 @@ impl Default for StationLightingConfig {
             button_colors: default_button_colors(),
             volume_display: false,
             indicators: SmartIndicatorsConfig::default(),
+            stealth_alerts_suggested: false,
         }
+    }
+}
+
+/// Lighting for a config saved before the `[lighting]` section existed (alerts off).
+fn upgrade_lighting() -> StationLightingConfig {
+    StationLightingConfig {
+        indicators: upgrade_indicators(),
+        ..StationLightingConfig::default()
     }
 }
 
@@ -289,6 +349,36 @@ impl StationLightingConfig {
     pub fn set_stealth_mode(&mut self) {
         self.all_lights_enabled = false;
         self.stealth_mode = true;
+    }
+
+    /// Switch into Stealth from On or Off. On the first switch ever, if no alert would light the
+    /// dark station, turn on the recommended ones (Mic is muted, Battery is low, Headset
+    /// disconnects, Volume changes) and return true, so the caller can say so.
+    pub fn enter_stealth_mode(&mut self) -> bool {
+        if self.mode() == StationLightingMode::Stealth {
+            return false;
+        }
+        self.set_stealth_mode();
+        if std::mem::replace(&mut self.stealth_alerts_suggested, true) {
+            return false;
+        }
+        let ind = &self.indicators;
+        let any_alert = self.volume_display
+            || ind.mic_mute
+            || ind.sidetone
+            || ind.chat_mix
+            || ind.profile_switch
+            || ind.low_battery
+            || ind.rf_disconnect
+            || ind.charging_complete;
+        if any_alert {
+            return false;
+        }
+        self.volume_display = true;
+        self.indicators.mic_mute = true;
+        self.indicators.low_battery = true;
+        self.indicators.rf_disconnect = true;
+        true
     }
 
     pub fn set_all_off_mode(&mut self) {
@@ -537,7 +627,7 @@ pub struct Config {
     #[serde(default)]
     pub custom_presets: Vec<SavedPreset>,
     /// Base station LED lighting configuration (volume control circle + 6 individual buttons).
-    #[serde(default)]
+    #[serde(default = "upgrade_lighting")]
     pub lighting: StationLightingConfig,
     /// Unused since the focus buttons were removed; still parsed and saved (see the type).
     #[serde(default)]
@@ -1287,8 +1377,8 @@ mod tests {
         assert!(!cfg.lighting.indicators.low_battery);
         assert!(!cfg.lighting.indicators.rf_disconnect);
         assert!(!cfg.lighting.indicators.charging_complete);
-        assert_eq!(cfg.lighting.indicators.mic_mute_key, DEFAULT_MIC_MUTE_KEY);
-        assert_eq!(cfg.lighting.indicators.sidetone_key, DEFAULT_SIDETONE_KEY);
+        assert_eq!(cfg.lighting.indicators.mic_mute_key_choice(), StatusKeyChoice::Auto);
+        assert_eq!(cfg.lighting.indicators.sidetone_key_choice(), StatusKeyChoice::Auto);
 
         // Legacy dark config with volume_display = true keeps volume feedback and blocks new cues.
         let legacy_off = r#"
@@ -1306,7 +1396,8 @@ mod tests {
         assert!(!dark.lighting.allows_smart_cues());
         assert!(!dark.lighting.steady_keys_active());
 
-        // Stealth mode keeps station dark at rest, disables steady keys, and clamps bad key numbers.
+        // Stealth mode keeps station dark at rest, disables steady keys, and clamps bad key numbers
+        // (0 means automatic).
         let stealth_toml = r#"
             preset_name = "Flat"
             gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -1332,7 +1423,7 @@ mod tests {
         assert!(stealth.lighting.allows_smart_cues());
         assert!(!stealth.lighting.steady_keys_active());
         assert_eq!(stealth.lighting.effective_button_colors(), [[0, 0, 0]; 6]);
-        assert_eq!(stealth.lighting.indicators.mic_mute_key, 1);
+        assert_eq!(stealth.lighting.indicators.mic_mute_key_choice(), StatusKeyChoice::Auto);
         assert_eq!(stealth.lighting.indicators.sidetone_key, 6);
 
         // Roundtrip serialization preserves Stealth and every independent cue toggle.
@@ -1640,5 +1731,110 @@ mod tests {
         assert_eq!(customized.custom_presets[0].name, "My V");
         assert!(customized.lighting.stealth_mode);
         assert_eq!(customized.lighting.brightness, 70);
+    }
+
+    // ---- WP-E: Station alerts and defaults ----
+
+    #[test]
+    fn fresh_configs_turn_on_the_key_alerts_and_older_files_keep_theirs() {
+        let fresh = Config::default();
+        let ind = fresh.lighting.indicators;
+        assert!(ind.mic_mute && ind.low_battery && ind.rf_disconnect);
+        assert!(ind.volume, "volume feedback with the lights on stays on");
+        assert!(!ind.sidetone && !ind.chat_mix && !ind.profile_switch && !ind.charging_complete);
+        assert!(!fresh.lighting.volume_display);
+        assert_eq!(ind.mic_mute_key_choice(), StatusKeyChoice::Auto);
+        assert_eq!(ind.sidetone_key_choice(), StatusKeyChoice::Auto);
+        let saved = toml::to_string_pretty(&fresh).unwrap();
+        assert_eq!(Config::from_toml_str(&saved).unwrap().lighting, fresh.lighting);
+
+        // Files saved before the alerts, or before lighting, existed light nothing new.
+        let gains = "preset_name = \"Flat\"\ngains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n";
+        for text in [gains.to_owned(), format!("{gains}[lighting]\nbrightness = 60\n")] {
+            let ind = Config::from_toml_str(&text).unwrap().lighting.indicators;
+            assert!(!ind.mic_mute && !ind.low_battery && !ind.rf_disconnect, "{text}");
+        }
+        // A 1.1.0 file keeps every switch as it was saved.
+        let v110 = Config::from_toml_str(V1_1_0_FRESH).unwrap().lighting.indicators;
+        assert!(!v110.mic_mute && !v110.low_battery && !v110.rf_disconnect);
+    }
+
+    #[test]
+    fn the_first_switch_into_stealth_with_every_alert_off_turns_on_the_recommended_set_once() {
+        let all_off = |l: &StationLightingConfig| {
+            let i = l.indicators;
+            !l.volume_display && !i.mic_mute && !i.low_battery && !i.rf_disconnect
+        };
+        // A 1.1.0 user with the lights on and every alert off.
+        let mut lights = Config::from_toml_str(V1_1_0_FRESH).unwrap().lighting;
+        assert!(lights.enter_stealth_mode());
+        assert_eq!(lights.mode(), StationLightingMode::Stealth);
+        let ind = lights.indicators;
+        assert!(lights.volume_display && ind.mic_mute && ind.low_battery && ind.rf_disconnect);
+        assert!(!ind.sidetone && !ind.chat_mix && !ind.profile_switch && !ind.charging_complete);
+
+        // The user turns them off again: later switches, also after a restart, leave them off.
+        lights.volume_display = false;
+        lights.indicators.mic_mute = false;
+        lights.indicators.low_battery = false;
+        lights.indicators.rf_disconnect = false;
+        lights.set_normal_mode();
+        let cfg = Config {
+            lighting: lights,
+            ..Config::default()
+        };
+        let mut lights = Config::from_toml_str(&toml::to_string_pretty(&cfg).unwrap())
+            .unwrap()
+            .lighting;
+        assert!(!lights.enter_stealth_mode());
+        assert_eq!(lights.mode(), StationLightingMode::Stealth);
+        assert!(all_off(&lights));
+
+        // Picking Stealth while already in it is no switch; leaving and coming back is.
+        let mut already = Config::from_toml_str(V1_1_0_CUSTOMIZED).unwrap().lighting;
+        assert_eq!(already.mode(), StationLightingMode::Stealth);
+        assert!(!already.enter_stealth_mode());
+        assert!(all_off(&already));
+        already.set_all_off_mode();
+        assert!(already.enter_stealth_mode());
+        assert!(already.indicators.mic_mute);
+
+        // A first switch with an alert already on keeps the user's choice, and was the one switch.
+        let mut chosen = Config::from_toml_str(V1_1_0_FRESH).unwrap().lighting;
+        chosen.indicators.charging_complete = true;
+        assert!(!chosen.enter_stealth_mode());
+        assert!(all_off(&chosen));
+        chosen.indicators.charging_complete = false;
+        chosen.set_normal_mode();
+        assert!(!chosen.enter_stealth_mode());
+        assert!(all_off(&chosen));
+    }
+
+    #[test]
+    fn a_stored_1_1_0_default_status_key_reads_as_automatic_until_the_user_picks_one() {
+        let v110 = Config::from_toml_str(V1_1_0_FRESH).unwrap().lighting.indicators;
+        assert_eq!(v110.mic_mute_key_choice(), StatusKeyChoice::LegacyDefault(4));
+        assert_eq!(v110.sidetone_key_choice(), StatusKeyChoice::LegacyDefault(3));
+
+        // Another key in a 1.1.0 file was the user's pick and stays fixed.
+        let other = V1_1_0_FRESH.replace("mic_mute_key = 4", "mic_mute_key = 2");
+        let other = Config::from_toml_str(&other).unwrap().lighting.indicators;
+        assert_eq!(other.mic_mute_key_choice(), StatusKeyChoice::Key(2));
+
+        // Picking a key, 1.1.0's default included, is a choice that survives saving.
+        let mut cfg = Config::default();
+        cfg.lighting.indicators = v110;
+        cfg.lighting.indicators.choose_mic_mute_key(4);
+        cfg.lighting.indicators.choose_sidetone_key(AUTO_STATUS_KEY);
+        let reloaded = Config::from_toml_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        let ind = reloaded.lighting.indicators;
+        assert_eq!(ind.mic_mute_key_choice(), StatusKeyChoice::Key(4));
+        assert_eq!(ind.sidetone_key_choice(), StatusKeyChoice::Auto);
+
+        // Loading and saving a 1.1.0 file does not turn its stored keys into choices.
+        let resaved = toml::to_string_pretty(&Config::from_toml_str(V1_1_0_FRESH).unwrap()).unwrap();
+        let again = Config::from_toml_str(&resaved).unwrap().lighting.indicators;
+        assert_eq!(again.mic_mute_key_choice(), StatusKeyChoice::LegacyDefault(4));
+        assert_eq!(again.sidetone_key_choice(), StatusKeyChoice::LegacyDefault(3));
     }
 }

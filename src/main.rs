@@ -346,8 +346,11 @@ fn cmd_set_lights(mode: config::StationLightingMode) -> ExitCode {
             "fully disabled"
         }
         config::StationLightingMode::Stealth => {
-            cfg.lighting.set_stealth_mode();
-            "set to Stealth mode"
+            if cfg.lighting.enter_stealth_mode() {
+                "set to Stealth mode with the recommended alerts turned on"
+            } else {
+                "set to Stealth mode"
+            }
         }
     };
     if let Err(e) = cfg.save() {

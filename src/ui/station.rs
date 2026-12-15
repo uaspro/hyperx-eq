@@ -5,11 +5,12 @@ use super::theme::{self, icon, mix};
 use super::widgets::{self, Kind};
 use super::{StudioApp, WorkerCommand};
 use crate::buttons::{HardwareRemapStatus, STANDARD_GESTURES, hardware_remap_status};
-use crate::config::{RingLightMode, StationLightingConfig, StationLightingMode};
+use crate::config::{AUTO_STATUS_KEY, RingLightMode, StationLightingConfig, StationLightingMode};
 use crate::indicators::{
-    COLOR_BATTERY_OK, COLOR_CHARGING_COMPLETE, COLOR_LOW_BATTERY, COLOR_MIC_MUTE, COLOR_MIX_GAME,
+    COLOR_CHARGING_COMPLETE, COLOR_LOW_BATTERY, COLOR_MIC_MUTE, COLOR_MIX_GAME,
     COLOR_RF_DISCONNECT, COLOR_SIDETONE, CUE_HOLD, ConfirmedAudioIndicators, CueEvent,
-    compose_button_colors, dim_key_srgb, render_preview_srgb,
+    StatusAlert, StatusKeys, compose_button_colors, dim_key_srgb, render_preview_srgb,
+    status_key_setting,
 };
 use crate::protocol::{STATION_BUTTON_COUNT, STATION_RING_LED_COUNT};
 
@@ -50,7 +51,8 @@ impl LocalPreview {
     }
 
     pub(super) fn is_animated(&self, lights: &StationLightingConfig, reduced_motion: bool) -> bool {
-        !reduced_motion && render_preview_srgb(lights, self.cue, 0.0, false).animated
+        !reduced_motion
+            && render_preview_srgb(lights, StatusKeys::default(), self.cue, 0.0, false).animated
     }
 
     pub(super) fn is_over(&self, now: f64) -> bool {
@@ -123,10 +125,19 @@ impl StudioApp {
                 let (mode_rect, _) = ui.allocate_exact_size(Vec2::new(258.0, 34.0), Sense::hover());
                 if let Some(i) = widgets::segmented(ui, mode_rect, "lights-mode", &modes, selected) {
                     let lights = &mut self.state.config.lighting;
-                    match i {
-                        0 => lights.set_normal_mode(),
-                        1 => lights.set_stealth_mode(),
-                        _ => lights.set_all_off_mode(),
+                    let alerts_turned_on = match i {
+                        0 => {
+                            lights.set_normal_mode();
+                            false
+                        }
+                        1 => lights.enter_stealth_mode(),
+                        _ => {
+                            lights.set_all_off_mode();
+                            false
+                        }
+                    };
+                    if alerts_turned_on {
+                        self.toast("Turned on the recommended Stealth alerts");
                     }
                 }
                 ui.interact(mode_rect, ui.id().with("lights-mode-tip"), Sense::hover())
@@ -183,9 +194,11 @@ impl StudioApp {
         painter.rect_filled(stage, CornerRadius::same(14), theme::WELL);
 
         let lights = self.state.config.lighting.clone();
+        let confirmed_buttons = self.confirmed_button_table();
+        let keys = StatusKeys::resolve(&lights.indicators, confirmed_buttons.as_ref());
         let active_preview = self.preview_cue.clone();
         let preview_frame = active_preview.as_ref().map(|p| {
-            render_preview_srgb(&lights, p.cue, p.elapsed(self.now), self.reduced_motion)
+            render_preview_srgb(&lights, keys, p.cue, p.elapsed(self.now), self.reduced_motion)
         });
 
         let target = if let Some(pf) = preview_frame {
@@ -350,10 +363,9 @@ impl StudioApp {
         let effective_buttons = if let Some(pf) = preview_frame {
             pf.buttons
         } else {
-            compose_button_colors(&lights, steady_audio, None)
+            compose_button_colors(&lights, keys, steady_audio, None)
         };
 
-        let confirmed_buttons = self.confirmed_button_table();
         let display_buttons = self.effective_button_table();
 
         let gap = 12.0;
@@ -469,10 +481,8 @@ impl StudioApp {
                 theme::TEXT,
             );
             let cue_key = match active_preview.as_ref().map(|p| p.cue) {
-                Some(CueEvent::MicMuted) => Some((lights.indicators.mic_mute_key_index(), COLOR_MIC_MUTE)),
-                Some(CueEvent::SidetoneEnabled) => {
-                    Some((lights.indicators.sidetone_key_index(), COLOR_SIDETONE))
-                }
+                Some(CueEvent::MicMuted) => keys.mic_mute.map(|k| (k, COLOR_MIC_MUTE)),
+                Some(CueEvent::SidetoneEnabled) => keys.sidetone.map(|k| (k, COLOR_SIDETONE)),
                 _ => None,
             };
             if let Some((key, c)) = cue_key
@@ -697,6 +707,19 @@ impl StudioApp {
         let slot_color = self.state.config.slot_color(slot);
         let ring_color = self.state.config.lighting.ring_color;
         let names = self.confirmed_button_table();
+        let keys = StatusKeys::resolve(&self.state.config.lighting.indicators, names.as_ref());
+        let face = |key: u8| {
+            names
+                .as_ref()
+                .map(|t| t.button_face_label(key))
+                .unwrap_or_else(|| BUTTONS[key as usize - 1].1.to_owned())
+        };
+        let key_tip = |key: Option<usize>, color: &str| match key {
+            Some(k) => format!("Key {} turns {color}", k + 1),
+            None => "Pick its key under Status keys".to_owned(),
+        };
+        let mic_tip = key_tip(keys.mic_mute, "red");
+        let sidetone_tip = key_tip(keys.sidetone, "purple");
         let samples = [
             CueEvent::Volume {
                 percent: self.state.playback_volume.unwrap_or(60).min(100),
@@ -714,13 +737,11 @@ impl StudioApp {
                 slot,
                 color: slot_color,
             },
-            CueEvent::BatteryCheck {
-                percent: self.state.battery.map_or(64, |b| b.percent),
-            },
             CueEvent::LowBattery { percent: 12 },
             CueEvent::RfDisconnect,
             CueEvent::ChargingComplete,
         ];
+        let mut more_alerts = self.more_alerts;
         let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
         let mut preview: Option<Option<CueEvent>> = None;
         // One row per alert: what it looks like, a preview button and the on/off switch.
@@ -769,15 +790,10 @@ impl StudioApp {
                 }
                 ui.add_enabled_ui(cues_allowed, |ui| {
                     let ind = &mut lights.indicators;
-                    let rows: [(&str, Color32, &str, &str, &mut bool, CueEvent); 8] = [
-                        (icon::MIC_OFF, rgb(COLOR_MIC_MUTE), "Mic is muted", "The mic-mute key turns red", &mut ind.mic_mute, samples[1]),
-                        (icon::HEADSET, rgb(COLOR_SIDETONE), "Sidetone is on", "The sidetone key turns purple", &mut ind.sidetone, samples[2]),
-                        (icon::GAME, rgb(COLOR_MIX_GAME), "Game/Chat mix changes", "The ring shows the balance", &mut ind.chat_mix, samples[3]),
-                        (icon::EQUALIZER, rgb(slot_color), "EQ slot changes", "The ring flashes the slot color", &mut ind.profile_switch, samples[4]),
-                        (icon::BATTERY, rgb(COLOR_BATTERY_OK), "You check the battery", "From the tray menu or a shortcut", &mut ind.battery_check, samples[5]),
-                        (icon::BATTERY_LOW, rgb(COLOR_LOW_BATTERY), "Battery is low", "Amber pulse below 15%", &mut ind.low_battery, samples[6]),
-                        (icon::WIRELESS, rgb(COLOR_RF_DISCONNECT), "Headset disconnects", "Red pulse when the wireless link drops", &mut ind.rf_disconnect, samples[7]),
-                        (icon::BATTERY_CHARGED, rgb(COLOR_CHARGING_COMPLETE), "Charging finishes", "Green glow at 100%", &mut ind.charging_complete, samples[8]),
+                    let rows: [(&str, Color32, &str, &str, &mut bool, CueEvent); 3] = [
+                        (icon::MIC_OFF, rgb(COLOR_MIC_MUTE), "Mic is muted", &mic_tip, &mut ind.mic_mute, samples[1]),
+                        (icon::BATTERY_LOW, rgb(COLOR_LOW_BATTERY), "Battery is low", "Amber pulse below 15%", &mut ind.low_battery, samples[5]),
+                        (icon::WIRELESS, rgb(COLOR_RF_DISCONNECT), "Headset disconnects", "Red pulse when the wireless link drops", &mut ind.rf_disconnect, samples[6]),
                     ];
                     for (glyph, tint, label, tip, flag, cue) in rows {
                         if row(ui, glyph, tint, label, tip, *flag, cue) {
@@ -785,6 +801,31 @@ impl StudioApp {
                         }
                     }
                 });
+
+                // The less common alerts fold away under one row.
+                let ind = &mut lights.indicators;
+                let hidden_on = [ind.sidetone, ind.chat_mix, ind.profile_switch, ind.charging_complete]
+                    .into_iter()
+                    .filter(|on| *on)
+                    .count();
+                if more_alerts_row(ui, more_alerts, hidden_on) {
+                    more_alerts = !more_alerts;
+                }
+                if more_alerts {
+                    ui.add_enabled_ui(cues_allowed, |ui| {
+                        let rows: [(&str, Color32, &str, &str, &mut bool, CueEvent); 4] = [
+                            (icon::HEADSET, rgb(COLOR_SIDETONE), "Sidetone is on", &sidetone_tip, &mut ind.sidetone, samples[2]),
+                            (icon::GAME, rgb(COLOR_MIX_GAME), "Game/Chat mix changes", "The ring shows the balance", &mut ind.chat_mix, samples[3]),
+                            (icon::EQUALIZER, rgb(slot_color), "EQ slot changes", "The ring flashes the slot color", &mut ind.profile_switch, samples[4]),
+                            (icon::BATTERY_CHARGED, rgb(COLOR_CHARGING_COMPLETE), "Charging finishes", "Green glow at 100%", &mut ind.charging_complete, samples[7]),
+                        ];
+                        for (glyph, tint, label, tip, flag, cue) in rows {
+                            if row(ui, glyph, tint, label, tip, *flag, cue) {
+                                *flag = !*flag;
+                            }
+                        }
+                    });
+                }
                 if !cues_allowed {
                     widgets::note(ui, "Alerts need the lights On or in Stealth.");
                 }
@@ -798,45 +839,55 @@ impl StudioApp {
                     }
                 });
                 ui.add_enabled_ui(cues_allowed, |ui| {
-                    let ind = &mut lights.indicators;
-                    for (glyph, tint, aria, key) in [
-                        (icon::MIC_OFF, rgb(COLOR_MIC_MUTE), "Mic mute indicator", &mut ind.mic_mute_key),
-                        (icon::HEADSET, rgb(COLOR_SIDETONE), "Sidetone indicator", &mut ind.sidetone_key),
+                    for (alert, glyph, tint, aria, tip, resolved) in [
+                        (StatusAlert::MicMute, icon::MIC_OFF, rgb(COLOR_MIC_MUTE), "Mic mute indicator", "Key that turns red when the mic is muted", keys.mic_mute),
+                        (StatusAlert::Sidetone, icon::HEADSET, rgb(COLOR_SIDETONE), "Sidetone indicator", "Key that turns purple when sidetone is on", keys.sidetone),
                     ] {
+                        // `None`: Auto, the key follows the station's key actions.
+                        let setting = status_key_setting(alert, &lights.indicators, names.as_ref());
+                        let mut picked = None;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (r, resp) =
                                 ui.allocate_exact_size(Vec2::new(40.0, 28.0), Sense::hover());
                             widgets::icon_badge(ui.painter(), r.left_center() + Vec2::new(14.0, 0.0), glyph, tint);
-                            resp.on_hover_text(if aria.starts_with("Mic") {
-                                "Key that turns red when the mic is muted"
-                            } else {
-                                "Key that turns purple when sidetone is on"
+                            resp.on_hover_text(tip);
+                            let auto = ui.scope(|ui| {
+                                widgets::chip(ui, "Auto", &format!("{aria}: Auto"), true, setting.is_none())
+                            });
+                            if auto.inner {
+                                picked = Some(AUTO_STATUS_KEY);
+                            }
+                            auto.response.on_hover_text(match resolved {
+                                Some(k) => format!("Follows the station keys, now Key {}: {}", k + 1, face(k as u8 + 1)),
+                                None => "Follows the station keys, none fits now".to_owned(),
                             });
                             for k in 1..=STATION_BUTTON_COUNT as u8 {
-                                let selected = (*key).clamp(1, STATION_BUTTON_COUNT as u8) == k;
-                                let face = names
-                                    .as_ref()
-                                    .map(|t| t.button_face_label(k))
-                                    .unwrap_or_else(|| BUTTONS[k as usize - 1].1.to_owned());
                                 let resp = ui.scope(|ui| {
                                     widgets::chip(
                                         ui,
                                         &k.to_string(),
                                         &format!("{aria} on Key {k}"),
                                         true,
-                                        selected,
+                                        setting == Some(k),
                                     )
                                 });
                                 if resp.inner {
-                                    *key = k;
+                                    picked = Some(k);
                                 }
-                                resp.response.on_hover_text(format!("Key {k}: {face}"));
+                                resp.response.on_hover_text(format!("Key {k}: {}", face(k)));
                             }
                         });
+                        if let Some(key) = picked {
+                            match alert {
+                                StatusAlert::MicMute => lights.indicators.choose_mic_mute_key(key),
+                                StatusAlert::Sidetone => lights.indicators.choose_sidetone_key(key),
+                            }
+                        }
                     }
                 });
             });
+        self.more_alerts = more_alerts;
         if let Some(next) = preview {
             match next {
                 Some(cue) => self.preview_on_station(cue),
@@ -850,6 +901,45 @@ impl StudioApp {
         lights.mode() == StationLightingMode::Normal && lights.ring_enabled && lights.brightness > 0
     }
 
+}
+
+/// Row that shows or hides the less common alerts; `on` counts the hidden ones switched on.
+/// Returns true when clicked.
+fn more_alerts_row(ui: &mut Ui, open: bool, on: usize) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "More alerts"));
+    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    let turn = ui.ctx().animate_bool_responsive(resp.id.with("open"), open);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), theme::alpha(theme::HOVER, hover));
+    // A chevron that points right while closed and turns to point down when open.
+    let center = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let rot = egui::emath::Rot2::from_angle(turn * std::f32::consts::FRAC_PI_2);
+    let [a, b, c] = [Vec2::new(-2.0, -4.5), Vec2::new(2.5, 0.0), Vec2::new(-2.0, 4.5)]
+        .map(|v| center + rot * v);
+    let stroke = Stroke::new(1.6_f32, theme::TEXT_SOFT);
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
+    painter.text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "More alerts",
+        theme::strong(13.0),
+        theme::TEXT,
+    );
+    if on > 0 {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{on} on"),
+            theme::body(12.0),
+            theme::TEXT_MUTED,
+        );
+    }
+    widgets::focus_ring(ui, &resp, rect, 8);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Big value and caption shown in the knob while a cue plays.

@@ -61,7 +61,6 @@ pub mod icon {
     pub const POWER: &str = "\u{E7E8}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const MINUS: &str = "\u{E738}";
-    pub const BATTERY: &str = "\u{E859}";
     pub const BATTERY_LOW: &str = "\u{E850}";
     pub const BATTERY_CHARGED: &str = "\u{E83E}";
     pub const MIC_OFF: &str = "\u{EC54}";

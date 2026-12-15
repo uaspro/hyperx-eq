@@ -10,6 +10,7 @@ use crate::buttons::{
     STATION_KEYS, StationAction, StationButtonTable, StationGesture, hardware_remap_status,
     station_key_info,
 };
+use crate::indicators::StatusKeys;
 use crate::protocol::STATION_BUTTON_COUNT;
 
 use eframe::egui::{self, Align, Layout, Sense, Ui, Vec2};
@@ -361,17 +362,21 @@ impl StudioApp {
                 });
             });
             let ind = &mut self.state.config.lighting.indicators;
+            // Automatic status keys already follow the key with this action; offer a link only
+            // when the light would stay on another key.
+            let lit = StatusKeys::resolve(ind, effective.as_ref());
+            let lights_here = |key: Option<usize>| key == Some(key_num as usize - 1);
             let mut linked = None;
-            if suggested_mic == Some(key_num) && ind.mic_mute_key != key_num {
+            if suggested_mic == Some(key_num) && !lights_here(lit.mic_mute) {
                 if widgets::chip(ui, "Light red when mic is muted", "Link Mic LED", true, false) {
-                    ind.mic_mute_key = key_num;
+                    ind.choose_mic_mute_key(key_num);
                     linked = Some("Mic-mute light");
                 }
             } else if suggested_side == Some(key_num)
-                && ind.sidetone_key != key_num
+                && !lights_here(lit.sidetone)
                 && widgets::chip(ui, "Light purple with sidetone", "Link Sidetone LED", true, false)
             {
-                ind.sidetone_key = key_num;
+                ind.choose_sidetone_key(key_num);
                 linked = Some("Sidetone light");
             }
             if let Some(what) = linked {

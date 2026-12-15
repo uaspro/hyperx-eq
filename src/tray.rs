@@ -14,7 +14,7 @@ use crate::engine::{
     set_audio,
 };
 use crate::hid::{HidDevice, HidError, WaitEvent};
-use crate::indicators::{CueEvent, CueKind, IndicatorController, allows_cue};
+use crate::indicators::{CueEvent, IndicatorController};
 use crate::ipc::{
     BatteryInfoDto, ConnectionState, DaemonState, IpcRequest, IpcResponse, MicrophoneState,
     OnboardProfilesState, StationButtonsState, serve_pipe, wake_pipe_for_shutdown,
@@ -1030,11 +1030,6 @@ fn request_battery_cue(shared: &SharedState) -> IpcResponse {
                 "Connect the headset to check battery on the base station".to_owned(),
             );
         }
-        if !allows_cue(&st.config.lighting, CueKind::BatteryCheck) {
-            return IpcResponse::Error(
-                "Enable the Battery check indicator in Lights first".to_owned(),
-            );
-        }
     }
     let id = shared.next_battery_cue_id.fetch_add(1, Ordering::Relaxed);
     let (reply, result) = mpsc::channel();
@@ -1398,6 +1393,7 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             if !station_buttons_loaded {
                 match read_station_buttons_state(dev, &info, &backup_dir) {
                     Ok(btn_state) => {
+                        indicators.set_station_buttons(Some(&btn_state));
                         if let Ok(mut st) = shared.daemon_state.lock() {
                             st.station_buttons = Some(btn_state);
                         }
@@ -1698,14 +1694,16 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     };
                     match op_res {
                         Ok((table, backup)) => {
+                            let buttons = StationButtonsState {
+                                supported: true,
+                                records: table.to_raw_records(),
+                                backup,
+                                error: None,
+                            };
+                            indicators.set_station_buttons(Some(&buttons));
                             let snapshot = {
                                 let mut st = shared.daemon_state.lock().unwrap();
-                                st.station_buttons = Some(StationButtonsState {
-                                    supported: true,
-                                    records: table.to_raw_records(),
-                                    backup,
-                                    error: None,
-                                });
+                                st.station_buttons = Some(buttons);
                                 st.last_sync_unix_seconds = Some(unix_now());
                                 st.clone()
                             };
@@ -1713,6 +1711,17 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                             let _ = pending_button
                                 .reply
                                 .send(IpcResponse::State(Box::new(snapshot)));
+                            // A remap or restore can move the Mic mute and Sidetone lights.
+                            if let Err(EngineError::Hid(HidError::Disconnected)) = sync_indicators(
+                                dev,
+                                &mut indicators,
+                                &cfg.lighting,
+                                &mut last_brightness,
+                                &shared,
+                            ) {
+                                invalidate_live_audio(&shared, "The base station disconnected");
+                                return Err(EngineError::Hid(HidError::Disconnected));
+                            }
                             if !force
                                 && explicit_select.is_none()
                                 && !controller.has_pending_writes()
@@ -1755,10 +1764,6 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                 {
                     IpcResponse::Error(
                         "Connect the headset to check battery on the base station".to_owned(),
-                    )
-                } else if !allows_cue(&cfg.lighting, CueKind::BatteryCheck) {
-                    IpcResponse::Error(
-                        "Enable the Battery check indicator in Lights first".to_owned(),
                     )
                 } else if let Some(bat) = query_battery(dev).or(last_battery) {
                     last_battery = Some(bat);
@@ -2642,6 +2647,11 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
+/// "Show battery on station" needs a live headset with a known charge, and no alert switch.
+fn battery_check_available(st: &DaemonState) -> bool {
+    st.connection.audio_is_live() && st.battery.is_some()
+}
+
 unsafe fn show_context_menu(ctx: &WindowContext) {
     let headline = match ctx.shared.status.lock() {
         Ok(s) => s.headline.clone(),
@@ -2675,9 +2685,7 @@ unsafe fn show_context_menu(ctx: &WindowContext) {
                 format!("Slot 2: {}", s.config.slot_name(2)),
                 format!("Slot 3: {}", s.config.slot_name(3)),
             ];
-            let can_show_battery = live
-                && s.battery.is_some()
-                && allows_cue(&s.config.lighting, CueKind::BatteryCheck);
+            let can_show_battery = battery_check_available(&s);
             (
                 s.config.enabled,
                 active,
@@ -3780,16 +3788,8 @@ mod tests {
         unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
     }
     #[test]
-    fn battery_cue_request_checks_live_and_opt_in_and_cancels_on_disconnect() {
+    fn battery_cue_request_checks_live_and_cancels_on_disconnect() {
         let sleeping = make_shared(ConnectionState::HeadsetSleeping);
-        sleeping
-            .daemon_state
-            .lock()
-            .unwrap()
-            .config
-            .lighting
-            .indicators
-            .battery_check = true;
         assert!(matches!(
             request_battery_cue(&sleeping),
             IpcResponse::Error(_)
@@ -3797,20 +3797,9 @@ mod tests {
         assert!(sleeping.pending_battery_cue.lock().unwrap().is_none());
         unsafe { CloseHandle(sleeping.wake_event as HANDLE) };
 
+        // Stealth mode, enqueue, then disconnect -> rejects without replay.
         let live = make_shared(ConnectionState::Active);
-        // Default battery_check is false (opt-in): rejected before queuing.
-        assert!(matches!(
-            request_battery_cue(&live),
-            IpcResponse::Error(ref msg) if msg.contains("Battery check")
-        ));
-        assert!(live.pending_battery_cue.lock().unwrap().is_none());
-
-        // Enable battery_check in Stealth mode, enqueue, then disconnect -> rejects without replay.
-        {
-            let mut st = live.daemon_state.lock().unwrap();
-            st.config.lighting.set_stealth_mode();
-            st.config.lighting.indicators.battery_check = true;
-        }
+        live.daemon_state.lock().unwrap().config.lighting.set_stealth_mode();
         let worker_shared = Arc::clone(&live);
         let handle = thread::spawn(move || request_battery_cue(&worker_shared));
         while live.pending_battery_cue.lock().unwrap().is_none() {
@@ -4070,5 +4059,57 @@ mod tests {
         let (writes, _) = reconcile_update_config(&prev, None, &mut both, false);
         assert_eq!(slots(&writes), [1, 2]);
         assert_eq!(writes[0].gains_db, [3.0; 10]);
+    }
+
+    // ---- WP-E: Station alerts and defaults ----
+
+    #[test]
+    fn show_battery_on_station_works_from_the_tray_and_a_shortcut_without_an_alert_switch() {
+        let live = make_shared(ConnectionState::Active);
+        {
+            // "You check the battery" was never turned on, and the lights are off.
+            let mut st = live.daemon_state.lock().unwrap();
+            st.config.lighting.indicators.battery_check = false;
+            st.config.lighting.set_all_off_mode();
+            st.battery = Some(BatteryInfoDto {
+                charging: false,
+                percent: 42,
+            });
+        }
+        // The tray item only needs a live headset with a known charge.
+        let mut state = live.daemon_state.lock().unwrap().clone();
+        assert!(battery_check_available(&state));
+        state.connection = ConnectionState::HeadsetSleeping;
+        assert!(!battery_check_available(&state));
+        state.connection = ConnectionState::Active;
+        state.battery = None;
+        assert!(!battery_check_available(&state));
+
+        // The tray item and the shortcut both reach the monitor loop instead of being refused.
+        let answer = |shared: &Arc<SharedState>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(pending) = shared.pending_battery_cue.lock().unwrap().take() {
+                    let _ = pending
+                        .reply
+                        .send(IpcResponse::Ok("Showing battery (42%) on base station".to_owned()));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the request was refused, not queued");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let s = Arc::clone(&live);
+        let tray = thread::spawn(move || request_battery_cue(&s));
+        answer(&live);
+        assert!(matches!(tray.join().unwrap(), IpcResponse::Ok(_)));
+
+        let s = Arc::clone(&live);
+        let shortcut = thread::spawn(move || {
+            execute_shortcut_action(&s, ShortcutAction::ShowBatteryOnStation)
+        });
+        answer(&live);
+        assert!(shortcut.join().unwrap().is_ok());
+        unsafe { CloseHandle(live.wake_event as HANDLE) };
     }
 }

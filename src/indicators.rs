@@ -14,14 +14,21 @@
 //! Higher or equal priority replaces the active brief cue with a fresh 2-second deadline and
 //! monotonically increasing generation token; lower priority does not interrupt a higher-priority
 //! active cue. Expired timers only clear the cue whose own deadline has elapsed.
+//!
+//! ## Status keys
+//! Mic is muted and Sidetone is on light one station key each. By default that key follows the
+//! station's key table ([`StatusKeys::resolve`]), so a remap or restore moves the light with it.
 
-use crate::config::{StationLightingConfig, StationLightingMode};
+use crate::buttons::{MediaDacAction, StationAction, StationButtonTable};
+use crate::config::{
+    SmartIndicatorsConfig, StationLightingConfig, StationLightingMode, StatusKeyChoice,
+};
 use crate::engine::{
     EngineError, StationHardwareFrame, apply_station_frame_diff, build_rotary_knob_frames,
     volume_meter_frame,
 };
 use crate::hid::{HidError, HidTransport};
-use crate::ipc::ActiveProfileCue;
+use crate::ipc::{ActiveProfileCue, StationButtonsState};
 use crate::protocol::{
     BatteryInfo, GenericAudioSettings, STATION_BUTTON_COUNT, STATION_RING_LED_COUNT,
     chat_mix_raw_to_step, srgb_to_linear_led,
@@ -123,22 +130,152 @@ impl CueEvent {
 
 /// Returns true when `lighting` permits displaying `kind` right now.
 pub fn allows_cue(lighting: &StationLightingConfig, kind: CueKind) -> bool {
-    if kind == CueKind::Volume {
-        return lighting.shows_volume();
+    match kind {
+        CueKind::Volume => return lighting.shows_volume(),
+        // "Show battery on station" is something the user asks for, not an alert: it shows in
+        // every lights mode, like a preview.
+        CueKind::BatteryCheck => return true,
+        _ => {}
     }
     if !lighting.allows_smart_cues() {
         return false;
     }
     match kind {
-        CueKind::Volume => lighting.shows_volume(),
+        CueKind::Volume | CueKind::BatteryCheck => true,
         CueKind::MicMute => lighting.indicators.mic_mute,
         CueKind::Sidetone => lighting.indicators.sidetone,
         CueKind::ChatMix => lighting.indicators.chat_mix,
         CueKind::ProfileSwitch => lighting.indicators.profile_switch,
-        CueKind::BatteryCheck => lighting.indicators.battery_check,
         CueKind::LowBattery => lighting.indicators.low_battery,
         CueKind::RfDisconnect => lighting.indicators.rf_disconnect,
         CueKind::ChargingComplete => lighting.indicators.charging_complete,
+    }
+}
+
+/// An alert that lights one station key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusAlert {
+    MicMute,
+    Sidetone,
+}
+
+impl StatusAlert {
+    fn choice(self, indicators: &SmartIndicatorsConfig) -> StatusKeyChoice {
+        match self {
+            Self::MicMute => indicators.mic_mute_key_choice(),
+            Self::Sidetone => indicators.sidetone_key_choice(),
+        }
+    }
+
+    /// The action that is this alert (Mic mute, Toggle sidetone).
+    fn is_main_action(self, action: StationAction) -> bool {
+        let wanted = match self {
+            Self::MicMute => MediaDacAction::MicMute,
+            Self::Sidetone => MediaDacAction::SidetoneToggle,
+        };
+        action == StationAction::MediaDac(wanted)
+    }
+
+    /// Any action on the same control (mic gain, sidetone level), including the main one.
+    fn is_related_action(self, action: StationAction) -> bool {
+        use MediaDacAction as M;
+        let StationAction::MediaDac(action) = action else {
+            return false;
+        };
+        match self {
+            Self::MicMute => {
+                matches!(action, M::MicMute | M::MicGainPage | M::MicVolumeUp | M::MicVolumeDown)
+            }
+            Self::Sidetone => matches!(
+                action,
+                M::SidetoneToggle | M::SidetonePage | M::SidetoneUp | M::SidetoneDown
+            ),
+        }
+    }
+
+    /// First key (`1..=6`) in `table` whose record passes `wanted`.
+    fn find_key(table: &StationButtonTable, wanted: impl Fn(StationAction) -> bool) -> Option<u8> {
+        table
+            .records
+            .iter()
+            .filter(|r| (1..=STATION_BUTTON_COUNT as u8).contains(&r.source_key()))
+            .find(|r| wanted(r.action()))
+            .map(|r| r.source_key())
+    }
+
+    /// The automatic key: the one carrying the main action (Mic mute), else one carrying a related
+    /// action (Mic gain; factory Key 1), else none. Sidetone likewise (factory Key 3).
+    fn auto_key(self, table: &StationButtonTable) -> Option<u8> {
+        Self::find_key(table, |a| self.is_main_action(a))
+            .or_else(|| Self::find_key(table, |a| self.is_related_action(a)))
+    }
+
+    fn key_has_action(self, table: &StationButtonTable, key: u8) -> bool {
+        table
+            .records
+            .iter()
+            .any(|r| r.source_key() == key && self.is_related_action(r.action()))
+    }
+}
+
+/// Run `f` on `table`, or on the factory table when the station's table is unknown (not read
+/// yet, firmware that cannot report it, or a failed read).
+fn with_table<R>(table: Option<&StationButtonTable>, f: impl FnOnce(&StationButtonTable) -> R) -> R {
+    match table {
+        Some(table) => f(table),
+        None => f(&StationButtonTable::factory_default()),
+    }
+}
+
+/// The key setting for `alert` as the user sees it: `Some(1..=6)` for a fixed key, `None` for
+/// automatic. 1.1.0's stored default only counts as a fixed key while it carries a matching action.
+pub fn status_key_setting(
+    alert: StatusAlert,
+    indicators: &SmartIndicatorsConfig,
+    table: Option<&StationButtonTable>,
+) -> Option<u8> {
+    match alert.choice(indicators) {
+        StatusKeyChoice::Auto => None,
+        StatusKeyChoice::Key(key) => Some(key),
+        StatusKeyChoice::LegacyDefault(key) => {
+            with_table(table, |t| alert.key_has_action(t, key)).then_some(key)
+        }
+    }
+}
+
+/// Physical key (`1..=6`) that lights for `alert`, or `None` when no key fits.
+pub fn status_key(
+    alert: StatusAlert,
+    indicators: &SmartIndicatorsConfig,
+    table: Option<&StationButtonTable>,
+) -> Option<u8> {
+    status_key_setting(alert, indicators, table).or_else(|| with_table(table, |t| alert.auto_key(t)))
+}
+
+/// 0-based station keys lit by Mic is muted and Sidetone is on (`None`: no key fits).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusKeys {
+    pub mic_mute: Option<usize>,
+    pub sidetone: Option<usize>,
+}
+
+impl StatusKeys {
+    /// Resolve the configured keys against the station's current key `table` (`None` = unknown,
+    /// so the factory table is assumed).
+    pub fn resolve(indicators: &SmartIndicatorsConfig, table: Option<&StationButtonTable>) -> Self {
+        let index = |alert| status_key(alert, indicators, table).map(|key| key as usize - 1);
+        Self {
+            mic_mute: index(StatusAlert::MicMute),
+            sidetone: index(StatusAlert::Sidetone),
+        }
+    }
+
+    fn for_cue(self, event: CueEvent) -> Option<Option<usize>> {
+        match event {
+            CueEvent::MicMuted => Some(self.mic_mute),
+            CueEvent::SidetoneEnabled => Some(self.sidetone),
+            _ => None,
+        }
     }
 }
 
@@ -278,10 +415,12 @@ pub fn srgb_frames_to_linear(
 }
 
 /// Compose effective sRGB colors for all 6 station buttons by layering optional steady indicators
-/// (Normal mode only) and any active brief key cue on top of permanent button settings.
-/// Never mutates `lighting`; returns `[0, 0, 0]` for dark keys (`BUTTON_OFF_RGB` on wire).
+/// (Normal mode only) and any active brief key cue on top of permanent button settings, on the
+/// status `keys`. Never mutates `lighting`; returns `[0, 0, 0]` for dark keys (`BUTTON_OFF_RGB`
+/// on wire).
 pub fn compose_button_colors(
     lighting: &StationLightingConfig,
+    keys: StatusKeys,
     steady_audio: Option<ConfirmedAudioIndicators>,
     active_cue: Option<CueEvent>,
 ) -> [[u8; 3]; STATION_BUTTON_COUNT] {
@@ -293,21 +432,31 @@ pub fn compose_button_colors(
     if lighting.steady_keys_active()
         && let Some(audio) = steady_audio
     {
-        if lighting.indicators.sidetone && audio.sidetone_enabled {
-            buttons[lighting.indicators.sidetone_key_index()] = COLOR_SIDETONE;
+        if lighting.indicators.sidetone
+            && audio.sidetone_enabled
+            && let Some(key) = keys.sidetone
+        {
+            buttons[key] = COLOR_SIDETONE;
         }
         // Mic mute takes precedence if both indicators target the same key.
-        if lighting.indicators.mic_mute && audio.mic_muted {
-            buttons[lighting.indicators.mic_mute_key_index()] = COLOR_MIC_MUTE;
+        if lighting.indicators.mic_mute
+            && audio.mic_muted
+            && let Some(key) = keys.mic_mute
+        {
+            buttons[key] = COLOR_MIC_MUTE;
         }
     }
 
     match active_cue {
         Some(CueEvent::SidetoneEnabled) => {
-            buttons[lighting.indicators.sidetone_key_index()] = COLOR_SIDETONE;
+            if let Some(key) = keys.sidetone {
+                buttons[key] = COLOR_SIDETONE;
+            }
         }
         Some(CueEvent::MicMuted) => {
-            buttons[lighting.indicators.mic_mute_key_index()] = COLOR_MIC_MUTE;
+            if let Some(key) = keys.mic_mute {
+                buttons[key] = COLOR_MIC_MUTE;
+            }
         }
         _ => {}
     }
@@ -316,13 +465,15 @@ pub fn compose_button_colors(
 }
 
 /// Render the complete hardware state (`brightness`, Profile 1 ring frames, Profile 2 button colors)
-/// for the latest `lighting` config, optional confirmed live audio state, and optional active cue.
+/// for the latest `lighting` config, its status `keys`, optional confirmed live audio state, and
+/// optional active cue.
 pub fn render_hardware_frame(
     lighting: &StationLightingConfig,
+    keys: StatusKeys,
     steady_audio: Option<ConfirmedAudioIndicators>,
     active_cue: Option<CueEvent>,
 ) -> StationHardwareFrame {
-    let button_colors = compose_button_colors(lighting, steady_audio, active_cue);
+    let button_colors = compose_button_colors(lighting, keys, steady_audio, active_cue);
 
     if let Some(cue) = active_cue {
         let brightness = if lighting.mode() == StationLightingMode::Normal && lighting.brightness > 0
@@ -402,6 +553,7 @@ pub struct PreviewFrame {
 /// hardware encoder. Respects `reduced_motion` by freezing animated pulse frames on frame 0.
 pub fn render_preview_srgb(
     lighting: &StationLightingConfig,
+    keys: StatusKeys,
     cue: CueEvent,
     elapsed_secs: f32,
     reduced_motion: bool,
@@ -422,7 +574,7 @@ pub fn render_preview_srgb(
     } else {
         lighting.volume_brightness()
     };
-    let buttons = compose_button_colors(lighting, None, Some(cue));
+    let buttons = compose_button_colors(lighting, keys, None, Some(cue));
 
     let (ring, animated) = match cue {
         CueEvent::Volume { percent } => (volume_ring_srgb(lighting.ring_color, percent), false),
@@ -532,6 +684,8 @@ pub struct IndicatorController {
     last_confirmed_slot: Option<(u8, u64)>,
     battery_tracker: BatteryCueTracker,
     packet_delay: Duration,
+    /// Key table read from the station on this USB connection, for the automatic status keys.
+    station_table: Option<StationButtonTable>,
 }
 
 impl Default for IndicatorController {
@@ -555,7 +709,21 @@ impl IndicatorController {
             last_confirmed_slot: None,
             battery_tracker: BatteryCueTracker::default(),
             packet_delay,
+            station_table: None,
         }
+    }
+
+    /// Use the station's latest key table (after a read, remap or restore) for the automatic
+    /// status keys. A table that could not be read counts as unknown (factory table assumed).
+    pub fn set_station_buttons(&mut self, buttons: Option<&StationButtonsState>) {
+        self.station_table = buttons
+            .filter(|b| b.supported && !b.records.is_empty())
+            .map(|b| StationButtonTable::from_raw_records(b.records.clone()));
+    }
+
+    /// Keys lit by Mic is muted and Sidetone is on, resolved on the latest key table.
+    pub fn status_keys(&self, lighting: &StationLightingConfig) -> StatusKeys {
+        StatusKeys::resolve(&lighting.indicators, self.station_table.as_ref())
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -577,7 +745,12 @@ impl IndicatorController {
     }
 
     pub fn current_frame(&self, lighting: &StationLightingConfig) -> StationHardwareFrame {
-        render_hardware_frame(lighting, self.live_audio, self.active_cue.map(|c| c.event))
+        render_hardware_frame(
+            lighting,
+            self.status_keys(lighting),
+            self.live_audio,
+            self.active_cue.map(|c| c.event),
+        )
     }
 
     /// Synchronize the computed hardware frame to `dev`, issuing HID writes only when something
@@ -618,6 +791,10 @@ impl IndicatorController {
             self.active_cue = None;
         }
         if !allows_cue(lighting, event.kind()) {
+            return false;
+        }
+        // A key cue with no key to light would only hold the station awake for nothing.
+        if self.status_keys(lighting).for_cue(event) == Some(None) {
             return false;
         }
         if let Some(current) = self.active_cue
@@ -693,6 +870,8 @@ impl IndicatorController {
         self.trigger_cue(CueEvent::ChatMix { raw }, lighting, now)
     }
 
+    /// Show the charge on the ring because the user asked ("Show battery on station" in the tray
+    /// or a shortcut). No alert switch gates it.
     pub fn on_battery_check(
         &mut self,
         percent: u8,
@@ -807,6 +986,7 @@ impl IndicatorController {
 
     /// Handle USB base station disconnect, restart pause, or I/O reset.
     /// Clears all transient state and cached hardware writes without issuing any HID writes.
+    /// The key table is read again on the next connection.
     pub fn on_usb_disconnected(&mut self) {
         self.active_cue = None;
         self.last_written = None;
@@ -814,12 +994,14 @@ impl IndicatorController {
         self.live_audio = None;
         self.last_confirmed_slot = None;
         self.battery_tracker.reset();
+        self.station_table = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buttons::StationGesture;
     use crate::config::{DEFAULT_SLOT_COLORS, FACTORY_BUTTON_COLORS, RingLightMode};
     use crate::protocol::{
         BUTTON_OFF_RGB, CMD_FRAME_LIGHT, CMD_LED_BRIGHTNESS, CMD_LIGHTING_PRESET, REPORT_LEN,
@@ -1001,6 +1183,7 @@ mod tests {
             assert_eq!(frames[0][0], *slot_color);
             let hw = render_hardware_frame(
                 &StationLightingConfig::default(),
+                StatusKeys::default(),
                 None,
                 Some(CueEvent::ProfileSelected {
                     slot: idx as u8 + 1,
@@ -1017,27 +1200,30 @@ mod tests {
         lights.indicators.mic_mute = true;
         lights.indicators.sidetone = true;
         lights.indicators.steady_in_normal = true;
+        // The user put the mic light on Key 4 (Playback mute on a factory station).
+        lights.indicators.choose_mic_mute_key(4);
+        let keys = StatusKeys::resolve(&lights.indicators, None);
 
         // Playback muted (`playback_unmuted = false`), mic live (`mic_muted = false`): NO red mic key!
         let playback_muted_only = ConfirmedAudioIndicators::from(&sample_audio(false, false, false));
-        let btns = compose_button_colors(&lights, Some(playback_muted_only), None);
+        let btns = compose_button_colors(&lights, keys, Some(playback_muted_only), None);
         assert_eq!(btns[3], [40, 80, 220], "playback mute must never trigger red mic key");
         assert_eq!(btns[2], [10, 200, 180]);
 
         // Mic muted (`mic_muted = true`) + sidetone active (`sidetone_enabled = true`):
         let mic_and_sidetone = ConfirmedAudioIndicators::from(&sample_audio(true, true, true));
-        let btns_active = compose_button_colors(&lights, Some(mic_and_sidetone), None);
+        let btns_active = compose_button_colors(&lights, keys, Some(mic_and_sidetone), None);
         assert_eq!(btns_active[3], COLOR_MIC_MUTE);
         assert_eq!(btns_active[2], COLOR_SIDETONE);
 
         // Sidetone turns off -> restores exact user color on Key 3 while Key 4 stays red!
         let mic_only = ConfirmedAudioIndicators::from(&sample_audio(true, false, true));
-        let btns_restored = compose_button_colors(&lights, Some(mic_only), None);
+        let btns_restored = compose_button_colors(&lights, keys, Some(mic_only), None);
         assert_eq!(btns_restored[3], COLOR_MIC_MUTE);
         assert_eq!(btns_restored[2], [10, 200, 180]);
 
         // Stale / unknown audio (`None`): NEVER shows confirmed red mute or purple sidetone!
-        let btns_stale = compose_button_colors(&lights, None, None);
+        let btns_stale = compose_button_colors(&lights, keys, None, None);
         assert_eq!(btns_stale[3], [40, 80, 220]);
         assert_eq!(btns_stale[2], [10, 200, 180]);
     }
@@ -1088,7 +1274,8 @@ mod tests {
         assert_eq!(frame_rest.brightness, 0);
         assert_eq!(frame_rest.button_colors, [[0, 0, 0]; 6]);
 
-        // Unmute then mute again -> triggers 2-second brief red key cue ONLY on Key 4 (other 5 keys off).
+        // Unmute then mute again -> triggers 2-second brief red key cue ONLY on the mic key
+        // (automatic: factory Key 1, Mic gain), other 5 keys off.
         ctrl.on_live_audio_confirmed(&sample_audio(false, false, true), &stealth, t0);
         ctrl.on_live_audio_confirmed(&sample_audio(true, false, true), &stealth, t0);
         assert_eq!(ctrl.active_cue(), Some(CueEvent::MicMuted));
@@ -1097,10 +1284,10 @@ mod tests {
         assert_eq!(dev.last_brightness_raw(), Some(brightness_percent_to_raw(70)));
         let wire_btns = dev.last_button_wire_colors().unwrap();
         assert_eq!(
-            wire_btns[3],
+            wire_btns[0],
             srgb_to_linear_led(dim_key_srgb(COLOR_MIC_MUTE, 70))
         );
-        for i in [0, 1, 2, 4, 5] {
+        for i in [1, 2, 3, 4, 5] {
             assert_eq!(wire_btns[i], BUTTON_OFF_RGB, "unused Stealth key {i} must stay dark");
         }
         // Check brightness was written AFTER button frames when waking from dark (no flash!).
@@ -1265,7 +1452,7 @@ mod tests {
         ));
         assert_eq!(ctrl.active_cue(), None);
         assert_eq!(
-            ctrl.current_frame(&lights).button_colors[3],
+            ctrl.current_frame(&lights).button_colors[0],
             dim_key_srgb(COLOR_MIC_MUTE, lights.brightness)
         );
 
@@ -1296,8 +1483,8 @@ mod tests {
         assert_eq!(ctrl.active_cue(), Some(CueEvent::RfDisconnect));
         let rf_frame = ctrl.current_frame(&lights);
         assert_eq!(
-            rf_frame.button_colors[3],
-            dim_key_srgb(FACTORY_BUTTON_COLORS[3], lights.brightness),
+            rf_frame.button_colors[0],
+            dim_key_srgb(FACTORY_BUTTON_COLORS[0], lights.brightness),
             "stale mic mute must clear immediately on RF disconnect"
         );
         assert!(ctrl.sync_to_device(&mut dev, &lights).unwrap());
@@ -1496,17 +1683,18 @@ mod tests {
         lights.set_normal_mode();
         lights.button_colors[0] = [255, 0, 0];
         lights.brightness = 100;
-        assert_eq!(render_hardware_frame(&lights, None, None).button_colors[0], [255, 0, 0]);
+        let keys = StatusKeys::default();
+        assert_eq!(render_hardware_frame(&lights, keys, None, None).button_colors[0], [255, 0, 0]);
 
         // The ring dims in hardware; keys are scaled so they emit the same share of light.
         lights.brightness = 50;
-        let half = render_hardware_frame(&lights, None, None);
+        let half = render_hardware_frame(&lights, keys, None, None);
         assert_eq!(half.brightness, 50);
         let wire = srgb_to_linear_led(half.button_colors[0])[0] as f32;
         assert!((wire - 127.5).abs() <= 2.0, "50% key emits half the light, got {wire}");
 
         lights.brightness = 10;
-        let dim = render_hardware_frame(&lights, None, None).button_colors[0];
+        let dim = render_hardware_frame(&lights, keys, None, None).button_colors[0];
         assert!(dim[0] < half.button_colors[0][0] && dim[0] > 0);
         // A switched-off key stays off at any brightness.
         assert_eq!(dim_key_srgb([0, 0, 0], 40), [0, 0, 0]);
@@ -1541,5 +1729,180 @@ mod tests {
         assert!(!ctrl.poll_expired(t0 + Duration::from_millis(2500)));
         assert!(ctrl.poll_expired(t0 + Duration::from_secs(3)));
         assert_eq!(ctrl.active_cue(), None);
+    }
+
+    // ---- WP-E: Station alerts and defaults ----
+
+    /// The factory key table with `changes` applied.
+    fn table_with(changes: &[(u8, StationGesture, StationAction)]) -> StationButtonTable {
+        let mut table = StationButtonTable::factory_default();
+        for &(key, gesture, action) in changes {
+            table.set(key, gesture, action).unwrap();
+        }
+        table
+    }
+
+    fn buttons_state(table: &StationButtonTable) -> StationButtonsState {
+        StationButtonsState {
+            supported: true,
+            records: table.to_raw_records(),
+            backup: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn automatic_status_keys_follow_the_station_key_table() {
+        use MediaDacAction as M;
+        use StationGesture::{DoubleTap, Hold, Tap};
+        let ind = SmartIndicatorsConfig::default();
+        let resolve = |table: Option<&StationButtonTable>| StatusKeys::resolve(&ind, table);
+
+        // Factory station: no key mutes the mic, so the Mic gain key (Key 1) shows it; the
+        // sidetone key is Key 3. Until the station's table is read, the factory one is assumed.
+        let factory = StatusKeys {
+            mic_mute: Some(0),
+            sidetone: Some(2),
+        };
+        assert_eq!(resolve(Some(&StationButtonTable::factory_default())), factory);
+        assert_eq!(resolve(None), factory);
+
+        // Remapped: a Mic mute key wins over the Mic gain key, sidetone follows its toggle.
+        let remapped = table_with(&[
+            (5, Hold, StationAction::MediaDac(M::MicMute)),
+            (3, Tap, StationAction::MediaDac(M::EqSelectPage)),
+            (3, Hold, StationAction::None),
+            (6, DoubleTap, StationAction::MediaDac(M::SidetoneToggle)),
+        ]);
+        assert_eq!(
+            resolve(Some(&remapped)),
+            StatusKeys {
+                mic_mute: Some(4),
+                sidetone: Some(5),
+            }
+        );
+
+        // No mic or sidetone action on any key: nothing to light.
+        let none = table_with(&[
+            (1, Tap, StationAction::MediaDac(M::PlaybackMute)),
+            (3, Tap, StationAction::None),
+            (3, Hold, StationAction::None),
+        ]);
+        assert_eq!(resolve(Some(&none)), StatusKeys::default());
+    }
+
+    #[test]
+    fn a_stored_1_1_0_default_key_counts_as_automatic_unless_it_has_a_mic_action() {
+        use MediaDacAction as M;
+        use StationGesture::{Hold, Tap};
+        // A 1.1.0 file stores mic key 4 and sidetone key 3 that the user never picked.
+        let legacy = SmartIndicatorsConfig {
+            mic_mute_key: 4,
+            sidetone_key: 3,
+            ..SmartIndicatorsConfig::default()
+        };
+        let factory = StationButtonTable::factory_default();
+        // Factory Key 4 is Playback mute: the mic light goes to the Mic gain key (Key 1).
+        assert_eq!(
+            StatusKeys::resolve(&legacy, Some(&factory)),
+            StatusKeys {
+                mic_mute: Some(0),
+                sidetone: Some(2),
+            }
+        );
+        assert_eq!(status_key_setting(StatusAlert::MicMute, &legacy, Some(&factory)), None);
+        assert_eq!(status_key_setting(StatusAlert::Sidetone, &legacy, Some(&factory)), Some(3));
+
+        // Key 4 with a mic action keeps the light, although Key 1 still has Mic gain.
+        let mic_on_4 = table_with(&[(4, Tap, StationAction::MediaDac(M::MicVolumeUp))]);
+        assert_eq!(StatusKeys::resolve(&legacy, Some(&mic_on_4)).mic_mute, Some(3));
+        assert_eq!(status_key_setting(StatusAlert::MicMute, &legacy, Some(&mic_on_4)), Some(4));
+        // Key 3 without a sidetone action: the light follows the sidetone toggle elsewhere.
+        let sidetone_moved = table_with(&[
+            (3, Tap, StationAction::MediaDac(M::EqSelectPage)),
+            (3, Hold, StationAction::None),
+            (6, Hold, StationAction::MediaDac(M::SidetoneToggle)),
+        ]);
+        assert_eq!(StatusKeys::resolve(&legacy, Some(&sidetone_moved)).sidetone, Some(5));
+
+        // A key the user picks wins over the key actions, Playback mute key included.
+        let mut chosen = legacy;
+        chosen.choose_mic_mute_key(4);
+        chosen.choose_sidetone_key(2);
+        let picked = StatusKeys {
+            mic_mute: Some(3),
+            sidetone: Some(1),
+        };
+        assert_eq!(StatusKeys::resolve(&chosen, Some(&factory)), picked);
+        assert_eq!(StatusKeys::resolve(&chosen, Some(&sidetone_moved)), picked);
+        assert_eq!(status_key_setting(StatusAlert::MicMute, &chosen, Some(&factory)), Some(4));
+    }
+
+    #[test]
+    fn the_daemon_moves_the_mic_light_when_the_station_keys_change() {
+        use MediaDacAction as M;
+        use StationGesture::Tap;
+        let mut ctrl = IndicatorController::with_packet_delay(Duration::ZERO);
+        let lights = StationLightingConfig::default();
+        let red = dim_key_srgb(COLOR_MIC_MUTE, lights.brightness);
+        let t0 = Instant::now();
+        ctrl.set_station_buttons(Some(&buttons_state(&StationButtonTable::factory_default())));
+        ctrl.on_live_audio_confirmed(&sample_audio(true, false, true), &lights, t0);
+        assert_eq!(ctrl.current_frame(&lights).button_colors[0], red);
+
+        // Mic mute is mapped to Key 5: the steady light moves there, Key 1 gets its color back.
+        let on_5 = table_with(&[(5, Tap, StationAction::MediaDac(M::MicMute))]);
+        ctrl.set_station_buttons(Some(&buttons_state(&on_5)));
+        let frame = ctrl.current_frame(&lights);
+        assert_eq!(frame.button_colors[4], red);
+        assert_eq!(
+            frame.button_colors[0],
+            dim_key_srgb(FACTORY_BUTTON_COLORS[0], lights.brightness)
+        );
+
+        // A table the station could not report counts as the factory one.
+        ctrl.set_station_buttons(Some(&StationButtonsState {
+            supported: false,
+            records: Vec::new(),
+            backup: None,
+            error: Some("old firmware".to_owned()),
+        }));
+        assert_eq!(ctrl.current_frame(&lights).button_colors[0], red);
+
+        // No mic action on any key: neither the steady light nor the Stealth cue has a key.
+        let no_mic = table_with(&[(1, Tap, StationAction::MediaDac(M::PlaybackMute))]);
+        ctrl.set_station_buttons(Some(&buttons_state(&no_mic)));
+        assert!(ctrl.current_frame(&lights).button_colors.iter().all(|c| *c != red));
+        let mut stealth = lights.clone();
+        stealth.set_stealth_mode();
+        assert!(!ctrl.trigger_cue(CueEvent::MicMuted, &stealth, t0));
+        ctrl.set_station_buttons(Some(&buttons_state(&on_5)));
+        assert!(ctrl.trigger_cue(CueEvent::MicMuted, &stealth, t0));
+
+        // A new USB connection reads the table again; until then the factory table applies.
+        ctrl.set_station_buttons(Some(&buttons_state(&no_mic)));
+        ctrl.on_usb_disconnected();
+        assert_eq!(ctrl.status_keys(&lights).mic_mute, Some(0));
+    }
+
+    #[test]
+    fn showing_the_battery_is_an_action_that_needs_no_alert_switch() {
+        let t0 = Instant::now();
+        let mut lights = StationLightingConfig::default();
+        assert!(!lights.indicators.battery_check);
+        let modes: [fn(&mut StationLightingConfig); 3] = [
+            StationLightingConfig::set_normal_mode,
+            StationLightingConfig::set_stealth_mode,
+            StationLightingConfig::set_all_off_mode,
+        ];
+        for set_mode in modes {
+            set_mode(&mut lights);
+            assert!(allows_cue(&lights, CueKind::BatteryCheck), "{:?}", lights.mode());
+            let mut ctrl = IndicatorController::with_packet_delay(Duration::ZERO);
+            assert!(ctrl.on_battery_check(64, &lights, t0));
+            let frame = ctrl.current_frame(&lights);
+            assert!(frame.brightness > 0, "{:?}: the charge must show", lights.mode());
+            assert_eq!(frame.ring_frames, srgb_frames_to_linear(&[battery_ring_srgb(64)]));
+        }
     }
 }
