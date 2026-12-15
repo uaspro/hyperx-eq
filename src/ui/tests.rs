@@ -22,10 +22,18 @@ struct Rig {
     events: Sender<WorkerEvent>,
 }
 
+fn builtin_gains(name: &str) -> [f32; 10] {
+    BUILTIN_PRESETS
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.gains_db)
+        .unwrap()
+}
+
 fn daemon_state() -> DaemonState {
     let mut config = Config::default();
-    let slot2_gains = BUILTIN_PRESETS[3].gains_db; // FPS Footsteps
-    let slot3_gains = BUILTIN_PRESETS[4].gains_db; // Warm Immersion
+    let slot2_gains = builtin_gains("FPS Footsteps");
+    let slot3_gains = builtin_gains("Warm Immersion");
     config.set_slot_curve(1, DEFAULT_PRESET_NAME, config.gains_db);
     config.set_slot_curve(2, "FPS Footsteps", slot2_gains);
     config.set_slot_curve(3, "Warm Immersion", slot3_gains);
@@ -356,9 +364,9 @@ fn deleting_a_preset_can_be_undone() {
 #[test]
 fn stale_daemon_replies_never_revert_a_newer_edit() {
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    rig.click("Harman Reference");
+    rig.click("Balanced");
     rig.reply(daemon_state(), Origin::Poll);
-    assert_eq!(rig.config().preset_name, "Harman Reference");
+    assert_eq!(rig.config().preset_name, "Balanced");
 
     // Later changes made elsewhere, such as the tray menu, do show up.
     let applied = DaemonState {
@@ -417,62 +425,6 @@ fn lights_are_edited_by_selecting_them_on_the_station() {
     rig.click("Turn lights on");
     assert!(rig.config().lighting.all_lights_enabled);
     assert!(rig.harness.query_by_label("Turn lights on").is_none());
-}
-
-#[test]
-fn gain_moves_in_hardware_steps_without_touching_the_eq() {
-    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
-    let before = rig.config().clone();
-    let pos = to_rect(rig.harness.get_by_label("Headset gain").raw_bounds()).center();
-    rig.harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(pos));
-    rig.frames(2);
-    rig.harness
-        .input_mut()
-        .events
-        .push(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: Vec2::new(0.0, -1.0),
-            modifiers: Modifiers::NONE,
-        });
-    rig.frames(10);
-    assert_eq!(rig.gains_sent(), [75]);
-
-    // A poll answered before the headset took the change must not move the slider back.
-    rig.reply(daemon_state(), Origin::Poll);
-    assert_eq!(rig.harness.state().state.playback_volume, Some(75));
-    assert_eq!(*rig.config(), before);
-
-    // The station knob still wins once the edit has settled.
-    rig.frames(75);
-    let mut turned = daemon_state();
-    turned.playback_volume = Some(30);
-    rig.reply(turned, Origin::Poll);
-    assert_eq!(rig.harness.state().state.playback_volume, Some(30));
-}
-
-#[test]
-fn gain_is_locked_while_the_headset_sleeps() {
-    let mut state = daemon_state();
-    state.connection = ConnectionState::HeadsetSleeping;
-    state.playback_volume = None;
-    let mut rig = Rig::new(DEFAULT_SIZE, state);
-    let pos = to_rect(rig.harness.get_by_label("Headset gain").raw_bounds()).center();
-    for pressed in [true, false] {
-        let events = &mut rig.harness.input_mut().events;
-        events.push(egui::Event::PointerMoved(pos));
-        events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        rig.frames(5);
-    }
-    assert!(rig.gains_sent().is_empty());
-    assert_eq!(rig.harness.state().state.playback_volume, None);
 }
 
 #[test]
@@ -1069,7 +1021,7 @@ fn onboard_profile_slots_select_distinct_from_write_customize_and_restore_backup
     assert_eq!(cmds.len(), 1);
     assert!(matches!(cmds[0], WorkerCommand::SelectSlot(2)));
     assert_eq!(rig.config().onboard_slot, 2);
-    assert_eq!(rig.config().gains_db, BUILTIN_PRESETS[3].gains_db);
+    assert_eq!(rig.config().gains_db, builtin_gains("FPS Footsteps"));
 
     // Clicking Slot 2 again while already active sends nothing.
     rig.click("Slot 2");
@@ -1077,19 +1029,11 @@ fn onboard_profile_slots_select_distinct_from_write_customize_and_restore_backup
 
     // Confirm daemon switched to Slot 2.
     let mut slot2_state = daemon_state();
-    slot2_state.config.select_active_slot(2, Some(BUILTIN_PRESETS[3].gains_db));
+    slot2_state.config.select_active_slot(2, Some(builtin_gains("FPS Footsteps")));
     slot2_state.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
     rig.reply(slot2_state, Origin::Profile);
 
-    // Stop following the station wheel (locks the slot) and pick a light color in Slot settings.
-    let follow = rig
-        .harness
-        .get_by_role_and_label(Role::CheckBox, "Follow station wheel");
-    assert_eq!(follow.toggled(), Some(Toggled::True), "follows the wheel by default");
-    follow.click();
-    rig.frames(3);
-    assert!(rig.applied().pop().unwrap().lock_active_profile);
-
+    // Pick a light color in Slot settings.
     rig.click("Slot settings");
     rig.frames(3);
     rig.click("Slot color Violet");
@@ -1113,7 +1057,7 @@ fn onboard_profile_slots_select_distinct_from_write_customize_and_restore_backup
 fn unsaved_edit_flushes_to_original_slot_on_physical_wheel_switch_and_undo_is_slot_scoped() {
     let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
     let slot1_before = rig.config().gains_db;
-    let slot2_curve = BUILTIN_PRESETS[3].gains_db;
+    let slot2_curve = builtin_gains("FPS Footsteps");
 
     // Start a debounced wheel edit on Slot 1 (32 Hz) without waiting for debounce to flush.
     let pos = to_rect(rig.harness.get_by_label("32 Hz").raw_bounds()).center();
@@ -2243,4 +2187,258 @@ fn audio_controls_keep_their_quick_debounce_while_a_curve_edit_settles() {
     let sent = rig.applied();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].gains_db[0], 0.5);
+}
+
+// ---- WP-A: EQ headroom and presets ----
+
+use super::equalizer::Headroom;
+
+const LOWERED_CLEAN_V: &str = "\u{2212}7.5 dB applied; raise the volume";
+const TURN_ON_FIX: &str = "May clip: turn on Prevent clipping";
+const LOWER_NOW_FIX: &str = "May clip: lower this slot now";
+
+fn headroom(rig: &Rig) -> Headroom {
+    rig.harness.state().headroom()
+}
+
+/// Slot 2 is active and the headset still holds its raw FPS Footsteps curve (peak +4.5 dB),
+/// as after adopting it from the headset or restoring the backup.
+fn slot2_unlowered() -> DaemonState {
+    let mut state = daemon_state();
+    state.config.select_active_slot(2, None);
+    state.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
+    state
+}
+
+fn rig_with_motion(size: [f32; 2], state: DaemonState, reduced_motion: bool) -> Rig {
+    let (cmd_tx, cmds) = mpsc::channel();
+    let (events, evt_rx) = mpsc::channel();
+    let harness = Harness::builder()
+        .with_size(Vec2::from(size))
+        .with_step_dt(1.0 / 30.0)
+        .build_eframe(move |cc| {
+            StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, reduced_motion)
+        });
+    let mut rig = Rig {
+        harness,
+        cmds,
+        events,
+    };
+    rig.frames(45);
+    rig.applied();
+    rig
+}
+
+#[test]
+fn the_equalizer_drops_gain_wheel_lock_center_and_smooth_and_the_tray_drops_the_lock() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    for gone in [
+        "Headset gain",
+        "Follow station wheel",
+        "Center",
+        "Smooth",
+        "Alpha 2 Bass Slam",
+        "Harman Reference",
+    ] {
+        assert!(
+            rig.harness.query_by_label(gone).is_none(),
+            "{gone} is still on the Equalizer page"
+        );
+    }
+    assert!(rig.harness.query_by_label("Reset to flat").is_some());
+    assert!(rig.harness.query_by_label("Balanced").is_some());
+    assert!(
+        rig.harness
+            .query_by_role_and_label(Role::CheckBox, "Prevent clipping")
+            .is_some()
+    );
+    // The tray menu is built inline with Win32 calls, so its source is checked instead.
+    let tray = include_str!("../tray.rs");
+    assert!(!tray.contains("Follow station wheel"));
+    assert!(!tray.contains("IDM_LOCK_PROFILE"));
+
+    // Scrolling on the curve edits a band and never the headset volume.
+    let pos = to_rect(rig.harness.get_by_label("32 Hz").raw_bounds()).center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(2);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(10);
+    assert_eq!(rig.config().gains_db[0], 0.5);
+    assert!(rig.gains_sent().is_empty());
+}
+
+#[test]
+fn prevent_clipping_shows_the_applied_shift_and_may_clip_turns_it_on_in_one_click() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    assert!(rig.config().prevent_clipping);
+    assert_eq!(headroom(&rig), Headroom::Clear);
+    assert_eq!(
+        rig.harness
+            .get_by_role_and_label(Role::CheckBox, "Prevent clipping")
+            .toggled(),
+        Some(Toggled::True)
+    );
+
+    // The editor and the saved curve keep the preset's shape; the shift is shown next to it.
+    rig.click("Alpha 2 Clean V");
+    let sent = rig.applied().pop().unwrap();
+    assert_eq!(sent.gains_db, builtin_gains("Alpha 2 Clean V"));
+    assert!(sent.prevent_clipping);
+    assert_eq!(headroom(&rig), Headroom::Lowered(7.5));
+    assert!(rig.harness.query_by_label(LOWERED_CLEAN_V).is_some());
+    assert_eq!(rig.harness.query_all_by_label_contains("May clip").count(), 0);
+
+    // Off: the boost may clip, and the badge turns protection back on in one click.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Prevent clipping")
+        .click();
+    rig.frames(3);
+    assert!(!rig.applied().pop().unwrap().prevent_clipping);
+    assert_eq!(headroom(&rig), Headroom::MayClip { apply_now: false });
+    assert!(rig.harness.query_by_label(LOWERED_CLEAN_V).is_none());
+    rig.click(TURN_ON_FIX);
+    assert!(rig.applied().pop().unwrap().prevent_clipping);
+    assert!(rig.harness.query_by_label(TURN_ON_FIX).is_none());
+    assert!(rig.harness.query_by_label(LOWERED_CLEAN_V).is_some());
+
+    // With EQ off the headset plays flat, so there is nothing to warn about.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Prevent clipping")
+        .click();
+    rig.frames(3);
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Equalizer")
+        .click();
+    rig.frames(3);
+    assert!(!rig.config().enabled);
+    assert_eq!(headroom(&rig), Headroom::Clear);
+    assert_eq!(rig.harness.query_all_by_label_contains("May clip").count(), 0);
+
+    // A curve that never goes above 0 dB needs no shift.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Prevent clipping")
+        .click();
+    rig.frames(3);
+    rig.click("Reset to flat");
+    assert!(rig.config().enabled);
+    assert_eq!(headroom(&rig), Headroom::Clear);
+    assert_eq!(rig.harness.query_all_by_label_contains("dB applied").count(), 0);
+}
+
+#[test]
+fn a_slot_still_holding_a_boosted_curve_is_lowered_in_one_click() {
+    use crate::config::with_headroom;
+    let fps = builtin_gains("FPS Footsteps");
+    let state = slot2_unlowered();
+    let mut rig = Rig::new(DEFAULT_SIZE, state.clone());
+    assert_eq!(headroom(&rig), Headroom::MayClip { apply_now: true });
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+
+    // One write of the stored curve to this slot only; the write lowers it.
+    rig.click(LOWER_NOW_FIX);
+    let cmds: Vec<_> = rig
+        .cmds
+        .try_iter()
+        .filter(|c| !matches!(c, WorkerCommand::PollState))
+        .collect();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        WorkerCommand::WriteSlot {
+            slot: 2,
+            gains_db,
+            activate: false,
+            force: false,
+            ..
+        } if *gains_db == fps
+    ));
+    // The write is on its way, so the stored curve counts and the warning goes away.
+    assert_eq!(headroom(&rig), Headroom::Lowered(4.5));
+
+    let mut written = state.clone();
+    written.onboard_profiles.as_mut().unwrap().slots[1].hardware_gains_db =
+        Some(with_headroom(&fps));
+    rig.reply(written.clone(), Origin::Profile);
+    assert_eq!(headroom(&rig), Headroom::Lowered(4.5));
+    assert!(
+        rig.harness
+            .query_by_label("\u{2212}4.5 dB applied; raise the volume")
+            .is_some()
+    );
+
+    // A reply that still shows the old curve while the daemon is busy does not flash the warning.
+    let mut busy = state.clone();
+    busy.syncing = true;
+    rig.reply(busy, Origin::Poll);
+    assert_eq!(headroom(&rig), Headroom::Lowered(4.5));
+
+    // Offline nothing can be written, so nothing is offered.
+    let mut asleep = state;
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    rig.reply(asleep, Origin::Poll);
+    assert_eq!(headroom(&rig), Headroom::Lowered(4.5));
+    assert!(rig.harness.query_by_label(LOWER_NOW_FIX).is_none());
+}
+
+/// Every headroom state fits next to Reset to flat at both window sizes, without overlaps.
+#[test]
+fn headroom_states_fit_the_default_and_smallest_windows() {
+    let mut lowered = daemon_state();
+    lowered
+        .config
+        .set_slot_curve(1, "Alpha 2 Clean V", builtin_gains("Alpha 2 Clean V"));
+    let mut may_clip = lowered.clone();
+    may_clip.config.prevent_clipping = false;
+    let cases = [
+        (lowered, Headroom::Lowered(7.5), LOWERED_CLEAN_V),
+        (may_clip, Headroom::MayClip { apply_now: false }, TURN_ON_FIX),
+        (slot2_unlowered(), Headroom::MayClip { apply_now: true }, LOWER_NOW_FIX),
+    ];
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        for (state, expected, label) in &cases {
+            let rig = rig_with_motion(size, state.clone(), reduced_motion);
+            let tag = format!("{size:?} reduced_motion={reduced_motion} {label}");
+            assert_eq!(headroom(&rig), *expected, "{tag}");
+            // Found by its full text, so it is not cut off.
+            let shown = to_rect(rig.harness.get_by_label(label).raw_bounds());
+            let reset = to_rect(rig.harness.get_by_label("Reset to flat").raw_bounds());
+            assert!(shown.right() < reset.left(), "{tag}: runs into Reset to flat");
+
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [Role::Button, Role::CheckBox, Role::RadioButton, Role::Slider] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let name = node.label().unwrap_or_default();
+                    // Rows further down the preset list are reached by scrolling.
+                    if BUILTIN_PRESETS.iter().any(|p| p.name == name)
+                        || name == "Late night"
+                        || name.starts_with("Delete ")
+                        || name.starts_with("Restore original")
+                    {
+                        continue;
+                    }
+                    let r = to_rect(node.raw_bounds());
+                    assert!(
+                        r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= size[0] && r.max.y <= size[1],
+                        "{tag}: {name} leaves the window: {r:?}"
+                    );
+                    seen.push((name, r.shrink(1.0)));
+                }
+            }
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} overlaps {b}");
+                }
+            }
+        }
+    }
 }

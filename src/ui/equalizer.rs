@@ -1,10 +1,9 @@
-//! Equalizer page: preset list on the left, headset gain and one directly editable frequency curve
-//! on the right.
+//! Equalizer page: preset list on the left, one directly editable frequency curve on the right.
 
 use super::theme::{self, icon, mix};
 use super::widgets::{self, Kind};
-use super::{HistoryStep, StudioApp};
-use crate::config::{BUILTIN_PRESETS, SavedPreset, normalize_headroom, smooth_curve};
+use super::{HistoryStep, StudioApp, WorkerCommand};
+use crate::config::{BUILTIN_PRESETS, SavedPreset, headroom_shift_db};
 use crate::ipc::SlotSyncStatus;
 use crate::protocol::{MAX_GAIN_DB, MIN_GAIN_DB, ONBOARD_EQ_SLOT_COUNT};
 
@@ -37,13 +36,22 @@ const ZONES: [(&str, &str, usize, usize); 3] = [
 ];
 
 const PRESET_PANEL_W: f32 = 264.0;
-const GAIN_W: f32 = 60.0;
-/// The headset has 21 playback levels, 5% apart.
-const GAIN_STEP: f32 = 5.0;
 const ROW_H: f32 = 56.0;
 const GRID: Color32 = Color32::from_rgb(31, 31, 40);
 /// Wheel travel in points that counts as one step, so touchpads do not race through values.
 const WHEEL_STEP: f32 = 30.0;
+
+/// What Prevent clipping means for the active curve right now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Headroom {
+    /// No band above 0 dB is playing or about to be written.
+    Clear,
+    /// The curve written to the slot is lowered by this many dB.
+    Lowered(f32),
+    /// A band above 0 dB is playing. `apply_now`: Prevent clipping is on, but the slot still
+    /// holds a curve from before (adopted from the headset or restored from the backup).
+    MayClip { apply_now: bool },
+}
 
 struct PresetRow {
     name: String,
@@ -399,10 +407,7 @@ impl StudioApp {
             widgets::area(ui, drawer, |ui| self.draw_slot_settings(ui));
         }
         widgets::area(ui, top, |ui| self.draw_curve_header(ui));
-        let gain = Rect::from_min_size(graph.min, Vec2::new(GAIN_W, graph.height()));
-        let curve = Rect::from_min_max(Pos2::new(gain.right() + 10.0, graph.top()), graph.max);
-        widgets::area(ui, gain, |ui| self.draw_gain(ui, gain));
-        widgets::area(ui, curve, |ui| self.draw_curve(ui, curve));
+        widgets::area(ui, graph, |ui| self.draw_curve(ui, graph));
         widgets::area(ui, tools, |ui| self.draw_curve_tools(ui));
     }
 
@@ -659,23 +664,7 @@ impl StudioApp {
             }
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let follow = !self.state.config.lock_active_profile;
-                if widgets::toggle(ui, follow, "Follow station wheel") {
-                    self.state.config.lock_active_profile = follow;
-                }
-                ui.label(
-                    egui::RichText::new("Follow station wheel")
-                        .font(theme::strong(12.5))
-                        .color(if follow { theme::TEXT_SOFT } else { theme::TEXT_MUTED }),
-                )
-                .on_hover_text(if follow {
-                    "Turning the EQ wheel on the base station switches the slot here too."
-                } else {
-                    "The app keeps this slot active and switches back if the wheel is turned."
-                });
-
                 if let Some(reason) = write_block {
-                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(format!("{} Curves protected", icon::WARNING))
                             .font(theme::body(12.0))
@@ -897,36 +886,20 @@ impl StudioApp {
     fn draw_curve_tools(&mut self, ui: &mut Ui) {
         let editable = self.can_edit_active_slot();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let gains = self.state.config.gains_db;
-            let mut next = gains;
             ui.add_enabled_ui(editable, |ui| {
                 if widgets::button(ui, None, "Reset to flat", Kind::Quiet)
                     .on_hover_text("Set every band to 0 dB")
                     .clicked()
+                    && self.state.config.gains_db != [0.0; 10]
                 {
-                    next = [0.0; 10];
-                }
-                if widgets::button(ui, None, "Center", Kind::Quiet)
-                    .on_hover_text(
-                        "Shift the whole curve around 0 dB. Same tone, less risk of clipping.",
-                    )
-                    .clicked()
-                {
-                    next = normalize_headroom(&gains);
-                }
-                if widgets::button(ui, None, "Smooth", Kind::Quiet)
-                    .on_hover_text("Soften sharp jumps between neighboring bands")
-                    .clicked()
-                {
-                    next = smooth_curve(&gains, 0.22);
+                    self.state.config.gains_db = [0.0; 10];
+                    self.state.config.enabled = true;
+                    self.curve.start_wave();
                 }
             });
-            if next != gains {
-                self.state.config.gains_db = next;
-                self.state.config.enabled = true;
-                self.curve.start_wave();
-            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                self.draw_headroom(ui);
+                ui.add_space(6.0);
                 let hint = if editable {
                     "Drag a point. Scroll to fine-tune. Double-click to reset."
                 } else {
@@ -941,135 +914,109 @@ impl StudioApp {
         });
     }
 
-    /// Hardware playback level of the headset, the same one the station knob turns.
-    fn draw_gain(&mut self, ui: &mut Ui, rect: Rect) {
-        let level = self.state.playback_volume.filter(|_| self.connected());
-        let plot = plot_rect(rect, 0.0);
-        let track = plot.shrink2(Vec2::new(0.0, 12.0));
-        let y_of = |percent: f32| egui::remap_clamp(percent, 0.0..=100.0, track.bottom()..=track.top());
-        let sense = if level.is_some() {
-            Sense::click_and_drag()
+    /// The Prevent clipping switch and what it does to the active curve right now.
+    fn draw_headroom(&mut self, ui: &mut Ui) {
+        let on = self.state.config.prevent_clipping;
+        if widgets::toggle(ui, on, "Prevent clipping") {
+            self.state.config.prevent_clipping = !on;
+        }
+        ui.label(
+            egui::RichText::new("Prevent clipping")
+                .font(theme::strong(12.5))
+                .color(if on { theme::TEXT_SOFT } else { theme::TEXT_MUTED }),
+        )
+        .on_hover_text(
+            "Lowers the whole curve so its loudest band sits at 0 dB. The sound keeps its shape; \
+             raise the volume to make up for it.",
+        );
+        match self.headroom() {
+            Headroom::Clear => {}
+            Headroom::Lowered(shift) => {
+                let text = format!("\u{2212}{shift:.1} dB applied; raise the volume");
+                let w = ui.available_width();
+                ui.label(widgets::elided(ui, &text, theme::body(12.5), theme::TEXT_MUTED, w))
+                    .on_hover_text(text);
+            }
+            Headroom::MayClip { apply_now } => {
+                let (aria, tip) = if apply_now {
+                    (
+                        "May clip: lower this slot now",
+                        "This slot still holds a curve above 0 dB. Click to lower it now.",
+                    )
+                } else {
+                    (
+                        "May clip: turn on Prevent clipping",
+                        "Bands above 0 dB can distort loud sounds. Click to turn on Prevent clipping.",
+                    )
+                };
+                if clip_badge(ui, aria, tip) {
+                    if apply_now {
+                        self.lower_active_slot_now();
+                    } else {
+                        self.state.config.prevent_clipping = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn headroom(&self) -> Headroom {
+        let cfg = &self.state.config;
+        if !cfg.enabled {
+            return Headroom::Clear;
+        }
+        let shift = headroom_shift_db(&cfg.gains_db);
+        if !cfg.prevent_clipping {
+            return if shift > 0.0 {
+                Headroom::MayClip { apply_now: false }
+            } else {
+                Headroom::Clear
+            };
+        }
+        if self.active_slot_plays_boost() {
+            Headroom::MayClip { apply_now: true }
+        } else if shift > 0.0 {
+            Headroom::Lowered(shift)
         } else {
-            Sense::hover()
-        };
-        let resp = ui.interact(rect, ui.id().with("gain"), sense);
-        resp.widget_info(|| {
-            WidgetInfo::slider(level.is_some(), level.unwrap_or(0) as f64, "Headset gain")
+            Headroom::Clear
+        }
+    }
+
+    /// The headset has settled on a curve above 0 dB in the active slot. While an edit or a write
+    /// is on its way, the stored curve is what counts.
+    fn active_slot_plays_boost(&self) -> bool {
+        let slot = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        let settled = self.connected()
+            && !self.state.syncing
+            && self.dirty_since.is_none()
+            && !self.unsent
+            && self.pending_applies == 0
+            && self.profile_in_flight == 0
+            && self.slot_status(slot) == SlotSyncStatus::Synced;
+        settled
+            && self
+                .state
+                .onboard_profiles
+                .as_ref()
+                .and_then(|p| p.slots[slot as usize - 1].hardware_gains_db)
+                .is_some_and(|hw| headroom_shift_db(&hw) > 0.0)
+    }
+
+    /// Write the active slot again so it gets the lowered curve.
+    fn lower_active_slot_now(&mut self) {
+        if !self.connected() {
+            return;
+        }
+        let slot = self.state.config.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+        self.profile_in_flight += 1;
+        self.confirm_since = Some(self.now);
+        self.send(WorkerCommand::WriteSlot {
+            slot,
+            name: self.state.config.slot_name(slot),
+            gains_db: self.state.config.gains_db,
+            activate: false,
+            force: false,
         });
-
-        if let Some(old) = level {
-            let mut next = old as f32;
-            if resp.is_pointer_button_down_on()
-                && let Some(ptr) = resp.interact_pointer_pos()
-            {
-                if ui.input(|i| i.pointer.primary_pressed()) {
-                    resp.request_focus();
-                    // Grabbing the thumb keeps its offset; pressing elsewhere moves it there.
-                    let offset = y_of(next) - ptr.y;
-                    self.grab_offset = if offset.abs() <= 14.0 { offset } else { 0.0 };
-                }
-                let y = ptr.y + self.grab_offset;
-                next = egui::remap_clamp(y, track.top()..=track.bottom(), 100.0..=0.0);
-            }
-            if resp.hovered() {
-                let travel = ui.input(|i| i.raw_scroll_delta.x + i.raw_scroll_delta.y);
-                self.wheel_travel += travel;
-                if travel != 0.0 && self.wheel_travel.abs() >= WHEEL_STEP {
-                    next += self.wheel_travel.signum() * GAIN_STEP;
-                    self.wheel_travel = 0.0;
-                }
-            }
-            if resp.has_focus() {
-                ui.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        resp.id,
-                        egui::EventFilter {
-                            vertical_arrows: true,
-                            ..Default::default()
-                        },
-                    );
-                });
-                next += GAIN_STEP
-                    * ui.input(|i| {
-                        i.num_presses(Key::ArrowUp) as f32 - i.num_presses(Key::ArrowDown) as f32
-                    });
-            }
-            let next = ((next / GAIN_STEP).round() * GAIN_STEP).clamp(0.0, 100.0) as u8;
-            if next != old {
-                self.state.playback_volume = Some(next);
-                self.gain_dirty_since = Some(self.now);
-                self.last_gain_edit = self.now;
-            }
-        }
-
-        let level = level.and(self.state.playback_volume);
-        let muted = self.state.playback_muted == Some(true);
-        let hot = ui.ctx().animate_bool_responsive(
-            resp.id,
-            level.is_some() && (resp.hovered() || resp.has_focus()),
-        );
-        let painter = ui.painter();
-        let x = rect.center().x;
-        painter.rect_filled(
-            Rect::from_min_max(rect.min, plot.max),
-            CornerRadius::same(12),
-            theme::WELL,
-        );
-        painter.text(
-            Pos2::new(x, rect.top() + 9.0),
-            Align2::CENTER_TOP,
-            "Gain",
-            theme::strong(12.5),
-            theme::TEXT_SOFT,
-        );
-        let rail = Rect::from_x_y_ranges(x - 3.0..=x + 3.0, track.y_range());
-        painter.rect_filled(rail, CornerRadius::same(3), theme::RAISED);
-        if let Some(level) = level {
-            let color = if muted {
-                theme::TEXT_MUTED
-            } else {
-                theme::ACCENT
-            };
-            let shown = if resp.is_pointer_button_down_on() {
-                level as f32
-            } else {
-                self.volume.value
-            };
-            let thumb = Pos2::new(x, y_of(shown));
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(rail.left(), thumb.y), rail.max),
-                CornerRadius::same(3),
-                color,
-            );
-            painter.circle_filled(thumb, 8.0 + hot * 6.0, theme::alpha(color, 0.22 * hot));
-            painter.circle_filled(thumb, 8.0 + hot, Color32::WHITE);
-        }
-        painter.text(
-            Pos2::new(x, plot.bottom() + 18.0),
-            Align2::CENTER_CENTER,
-            level.map_or("--".to_owned(), |v| format!("{v}%")),
-            theme::strong(14.0),
-            if level.is_some() && !muted {
-                theme::TEXT
-            } else {
-                theme::TEXT_MUTED
-            },
-        );
-        painter.text(
-            Pos2::new(x, plot.bottom() + 38.0),
-            Align2::CENTER_CENTER,
-            if muted { "Muted" } else { "Headset" },
-            theme::body(11.5),
-            if muted { theme::AMBER } else { theme::TEXT_MUTED },
-        );
-        widgets::focus_ring(ui, &resp, Rect::from_min_max(rect.min, plot.max).shrink(3.0), 10);
-        if !resp.is_pointer_button_down_on() {
-            resp.on_hover_text(if level.is_some() {
-                "Overall loudness, set inside the headset. Same as the station knob."
-            } else {
-                "Available when the headset is connected"
-            });
-        }
     }
 
     fn draw_curve(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1350,6 +1297,39 @@ fn is_builtin(name: &str) -> bool {
     BUILTIN_PRESETS
         .iter()
         .any(|b| b.name.eq_ignore_ascii_case(name))
+}
+
+/// Amber "May clip" badge that is also its one-click fix. Returns true when clicked.
+fn clip_badge(ui: &mut Ui, aria: &str, tip: &str) -> bool {
+    let (fg, bg) = widgets::Tone::Warn.colors();
+    let glyph = ui
+        .painter()
+        .layout_no_wrap(icon::WARNING.to_owned(), theme::icons(11.0), fg);
+    let text = ui
+        .painter()
+        .layout_no_wrap("May clip".to_owned(), theme::strong(11.5), fg);
+    let glyph_w = glyph.size().x;
+    let size = Vec2::new(glyph_w + text.size().x + 22.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), aria));
+    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(12),
+        mix(bg, theme::alpha(theme::AMBER, 0.35), hover),
+    );
+    let x = rect.left() + 9.0;
+    let glyph_y = rect.center().y - glyph.size().y * 0.5;
+    ui.painter().galley(Pos2::new(x, glyph_y), glyph, fg);
+    ui.painter().galley(
+        Pos2::new(x + glyph_w + 4.0, rect.center().y - text.size().y * 0.5),
+        text,
+        fg,
+    );
+    widgets::focus_ring(ui, &resp, rect, 12);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 /// Space for the sliders: zone titles go above it, values and labels below.
