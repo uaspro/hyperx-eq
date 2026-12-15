@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer, EQ slots, headset and microphone, station lights, key actions, and Stealth alerts">
+  <img src="assets/readme/tour.webp" width="100%" alt="App tour: equalizer with Prevent clipping and preset import and export, EQ slots with per-game apps, headset battery, volume, game/chat balance and microphone, station lights, key actions, and Stealth alerts">
 </p>
 
 ## Why switch?
