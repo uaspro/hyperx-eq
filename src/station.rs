@@ -379,9 +379,10 @@ fn wide_to_string(buf: &[u16]) -> String {
 mod tests {
     use super::*;
 
-    const STATION: &str = r"USB\VID_03F0&PID_08BE\C1V5330JPY";
-    const CODEC: &str = r"USB\VID_03F0&PID_0ABE\C1V5330JPY";
-    const HUB: &str = r"USB\VID_05E3&PID_0608\7&1539591D&0&2";
+    // Synthetic serial and hub instance; the repository is public.
+    const STATION: &str = r"USB\VID_03F0&PID_08BE\TEST000001";
+    const CODEC: &str = r"USB\VID_03F0&PID_0ABE\TEST000001";
+    const HUB: &str = r"USB\VID_05E3&PID_0608\7&1A2B3C4D&0&2";
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
