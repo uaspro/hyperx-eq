@@ -53,6 +53,31 @@ pub fn write_line(level: &str, msg: &str) {
     }
 }
 
+/// Logs every panic before the release build aborts, so a daemon crash leaves a line in the log.
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let message = panic_message(
+            std::thread::current().name(),
+            info.payload_as_str().unwrap_or("Box<dyn Any>"),
+            location.as_deref(),
+        );
+        write_line("ERROR", &message);
+        default_hook(info);
+    }));
+}
+
+fn panic_message(thread: Option<&str>, message: &str, location: Option<&str>) -> String {
+    format!(
+        "Panic in thread '{}' at {}: {message}",
+        thread.unwrap_or("<unnamed>"),
+        location.unwrap_or("<unknown location>")
+    )
+}
+
 fn format_timestamp() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -97,4 +122,23 @@ macro_rules! log_error {
     ($($arg:tt)*) => {
         $crate::log::write_line("ERROR", &format!($($arg)*))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- WP-D: Hardening and release ----
+
+    #[test]
+    fn panic_line_names_thread_location_and_message() {
+        assert_eq!(
+            panic_message(Some("ipc"), "index out of bounds", Some("src/ipc.rs:10:5")),
+            "Panic in thread 'ipc' at src/ipc.rs:10:5: index out of bounds"
+        );
+        assert_eq!(
+            panic_message(None, "boom", None),
+            "Panic in thread '<unnamed>' at <unknown location>: boom"
+        );
+    }
 }

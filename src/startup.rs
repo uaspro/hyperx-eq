@@ -4,21 +4,24 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, OpenMutexW,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
-    SetProcessInformation,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SYNCHRONIZATION_SYNCHRONIZE,
+    SetPriorityClass, SetProcessInformation,
 };
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "HyperXEQ";
-const SINGLETON_MUTEX_NAME: &str = r"Local\HyperXEQ_SingleInstance_v1";
+/// Held by the tray daemon for its whole life. The installer checks the same name.
+pub const SINGLETON_MUTEX_NAME: &str = r"Local\HyperXEQ_SingleInstance_v1";
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -39,7 +42,11 @@ impl Drop for SingleInstanceGuard {
 
 /// Acquire a per-session single-instance mutex. Returns `Ok(None)` if another instance is already running.
 pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
-    let name = to_wide(SINGLETON_MUTEX_NAME);
+    acquire_named_instance(SINGLETON_MUTEX_NAME)
+}
+
+pub fn acquire_named_instance(name: &str) -> Result<Option<SingleInstanceGuard>, String> {
+    let name = to_wide(name);
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err(format!(
@@ -52,6 +59,19 @@ pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> 
         return Ok(None);
     }
     Ok(Some(SingleInstanceGuard { handle }))
+}
+
+/// True while a process holds the named single-instance mutex. It only opens the mutex, so a
+/// daemon starting at the same moment still gets it.
+pub fn instance_running(name: &str) -> bool {
+    let name = to_wide(name);
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        // An elevated daemon's mutex exists even when this process may not open it.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    unsafe { CloseHandle(handle) };
+    true
 }
 
 /// Elevate process priority and disable Windows 11 EcoQoS power throttling so HID reconnect
@@ -145,4 +165,26 @@ pub fn uninstall_startup() -> Result<(), String> {
         return Err(format!("RegDeleteValueW failed with error {drc}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- WP-D: Hardening and release ----
+
+    #[test]
+    fn instance_check_sees_a_held_mutex_without_taking_it() {
+        let name = format!(r"Local\HyperXEQ_test_instance_{}", std::process::id());
+        assert!(!instance_running(&name));
+
+        let guard = acquire_named_instance(&name).unwrap().expect("first owner");
+        assert!(instance_running(&name));
+        assert!(acquire_named_instance(&name).unwrap().is_none());
+
+        drop(guard);
+        // The check opened the mutex only briefly, so nothing keeps it alive afterwards.
+        assert!(!instance_running(&name));
+        assert!(acquire_named_instance(&name).unwrap().is_some());
+    }
 }
