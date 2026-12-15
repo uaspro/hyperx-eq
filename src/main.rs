@@ -8,6 +8,7 @@ mod hid;
 mod indicators;
 mod ipc;
 mod log;
+mod preset_io;
 mod profiles;
 mod protocol;
 mod shortcuts;

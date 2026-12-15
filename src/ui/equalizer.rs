@@ -1,10 +1,12 @@
 //! Equalizer page: preset list on the left, one directly editable frequency curve on the right.
 
+use super::preset_files::PresetFileOutcome;
 use super::theme::{self, icon, mix};
 use super::widgets::{self, Kind};
 use super::{HistoryStep, StudioApp, WorkerCommand};
 use crate::config::{BUILTIN_PRESETS, SavedPreset, headroom_shift_db};
 use crate::ipc::SlotSyncStatus;
+use crate::preset_io::unique_preset_name;
 use crate::protocol::{MAX_GAIN_DB, MIN_GAIN_DB, ONBOARD_EQ_SLOT_COUNT};
 
 use eframe::egui::{
@@ -105,7 +107,7 @@ impl StudioApp {
     }
 
     fn draw_presets(&mut self, ui: &mut Ui) {
-        widgets::heading(ui, "Presets");
+        self.draw_presets_heading(ui);
         ui.add_space(4.0);
 
         let footer_h = if self.new_preset.is_some() {
@@ -163,6 +165,79 @@ impl StudioApp {
         let full = ui.max_rect();
         let footer = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - footer_h), full.max);
         widgets::area(ui, footer, |ui| self.draw_new_preset(ui));
+    }
+
+    /// "Presets", with Import and Export on the right. Both open a file dialog; only one at a time.
+    fn draw_presets_heading(&mut self, ui: &mut Ui) {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 28.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let idle = !self.preset_dialog_open;
+                let chip = |ui: &mut Ui, text: &str, aria: &str, tip: &str| {
+                    let clicked = ui.scope(|ui| widgets::chip(ui, text, aria, idle, false));
+                    clicked.response.on_hover_text(tip);
+                    clicked.inner
+                };
+                if chip(
+                    ui,
+                    "Export",
+                    "Export preset",
+                    "Save the curve on the right to a .hxeq.json file you can share",
+                ) {
+                    self.preset_dialog_open = true;
+                    self.send(WorkerCommand::ExportPresetFile {
+                        name: self.state.config.preset_name.clone(),
+                        gains_db: self.state.config.gains_db,
+                    });
+                }
+                if chip(
+                    ui,
+                    "Import",
+                    "Import preset",
+                    "Add a preset from a .hxeq.json file or an AutoEQ GraphicEQ file",
+                ) {
+                    self.preset_dialog_open = true;
+                    self.send(WorkerCommand::ImportPresetFile);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    widgets::heading(ui, "Presets");
+                });
+            },
+        );
+    }
+
+    /// An import or export dialog closed.
+    pub(super) fn preset_file_closed(&mut self, outcome: PresetFileOutcome) {
+        self.preset_dialog_open = false;
+        match outcome {
+            PresetFileOutcome::Cancelled => {}
+            PresetFileOutcome::Imported(preset) => self.imported_preset = Some(preset),
+            PresetFileOutcome::Exported(file) => self.toast(format!("Exported {file}")),
+            PresetFileOutcome::Failed(message) => self.push_toast(message, true, false),
+        }
+    }
+
+    /// Save a preset read from a file next to the user's own and play it in the active slot, as
+    /// one undoable edit. Runs inside the frame, so the usual sync and undo pick it up.
+    pub(super) fn add_imported_preset(&mut self) {
+        let Some(preset) = self.imported_preset.take() else {
+            return;
+        };
+        let name = unique_preset_name(&self.state.config, &preset.name);
+        let editable = self.can_edit_active_slot();
+        let cfg = &mut self.state.config;
+        cfg.custom_presets.push(SavedPreset {
+            name: name.clone(),
+            gains_db: preset.gains_db,
+        });
+        if editable {
+            let active_slot = cfg.onboard_slot.clamp(1, ONBOARD_EQ_SLOT_COUNT as u8);
+            cfg.set_slot_curve(active_slot, &name, preset.gains_db);
+            cfg.enabled = true;
+        }
+        self.toast_undo(format!("Imported {name}"));
     }
 
     fn preset_row(&self, ui: &mut Ui, row: &PresetRow, active: bool) -> RowClick {

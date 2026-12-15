@@ -5,7 +5,7 @@ use super::widgets::{self, Kind};
 use super::headset::info_row;
 use super::{StudioApp, WorkerCommand};
 use crate::buttons::ActionHostDependency;
-use crate::config::Config;
+use crate::config::{Config, ngenuity_preset_names};
 use crate::shortcuts::{
     ALL_SHORTCUT_ACTIONS, ShortcutAction, ShortcutCombo, ShortcutKey, ShortcutModifiers,
     ShortcutRegistrationState,
@@ -15,9 +15,29 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Layout, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo,
     WidgetType,
 };
+use std::path::Path;
 
 /// What's new in each version, and where updates are downloaded. The app itself never goes online.
 pub(super) const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+
+/// The presets NGENUITY's `preferences.json` offers to import (read only).
+pub(super) enum NgenuityPresets {
+    NotInstalled,
+    Unreadable(String),
+    Found(Vec<String>),
+}
+
+impl NgenuityPresets {
+    fn read(path: &Path) -> Self {
+        if !path.is_file() {
+            return Self::NotInstalled;
+        }
+        match ngenuity_preset_names(path) {
+            Ok(names) => Self::Found(names),
+            Err(e) => Self::Unreadable(e),
+        }
+    }
+}
 
 impl StudioApp {
     pub(super) fn draw_settings(&mut self, ui: &mut Ui, rect: Rect) {
@@ -65,38 +85,7 @@ impl StudioApp {
                 self.state.config.low_battery_notification = !notify;
             }
         });
-        widgets::well(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 34.0), Sense::hover());
-                widgets::icon_badge(ui.painter(), r.center(), icon::IMPORT, theme::TEXT_SOFT);
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.import_name)
-                        .font(theme::body(13.0))
-                        .hint_text("NGENUITY preset name")
-                        .background_color(theme::RAISED)
-                        .margin(egui::Margin::symmetric(10, 7))
-                        .desired_width(ui.available_width() - 104.0),
-                );
-                // egui gives text fields no accessible name; the hint text is only painted.
-                edit.widget_info(|| {
-                    WidgetInfo::labeled(
-                        WidgetType::TextEdit,
-                        ui.is_enabled(),
-                        "NGENUITY preset name",
-                    )
-                });
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let name = self.import_name.trim().to_owned();
-                ui.add_enabled_ui(!name.is_empty(), |ui| {
-                    let clicked = widgets::button(ui, None, "Import", Kind::Quiet)
-                        .on_hover_text("Copy a 10-band preset from HyperX NGENUITY")
-                        .clicked();
-                    if (clicked || enter) && !name.is_empty() {
-                        self.import_from_ngenuity(name);
-                    }
-                });
-            });
-        });
+        widgets::well(ui, |ui| self.draw_ngenuity_import(ui));
         widgets::section(ui, "Troubleshooting");
         widgets::well(ui, |ui| {
             ui.allocate_ui(Vec2::new(ui.available_width(), 36.0), |ui| {
@@ -157,6 +146,84 @@ impl StudioApp {
                 },
             );
         });
+    }
+
+    /// Copy one of the presets saved in NGENUITY into the active slot, picked from a list.
+    fn draw_ngenuity_import(&mut self, ui: &mut Ui) {
+        let presets = self
+            .ngenuity
+            .take()
+            .unwrap_or_else(|| NgenuityPresets::read(&self.ngenuity_path));
+        ui.horizontal(|ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 34.0), Sense::hover());
+            widgets::icon_badge(ui.painter(), r.center(), icon::IMPORT, theme::TEXT_SOFT);
+            resp.on_hover_text("Copy a 10-band preset from HyperX NGENUITY into the active slot");
+            let (text, detail) = match &presets {
+                NgenuityPresets::Found(names) if !names.is_empty() => {
+                    self.draw_ngenuity_picker(ui, names);
+                    return;
+                }
+                NgenuityPresets::Found(_) => ("No NGENUITY presets found", None),
+                NgenuityPresets::NotInstalled => ("NGENUITY is not installed", None),
+                NgenuityPresets::Unreadable(e) => ("Could not read NGENUITY presets", Some(e)),
+            };
+            let label = ui.label(
+                egui::RichText::new(text)
+                    .font(theme::body(13.0))
+                    .color(theme::TEXT_MUTED),
+            );
+            if let Some(detail) = detail {
+                label.on_hover_text(detail);
+            }
+        });
+        self.ngenuity = Some(presets);
+    }
+
+    fn draw_ngenuity_picker(&mut self, ui: &mut Ui, names: &[String]) {
+        let mut pick = self.ngenuity_pick.take().filter(|p| names.contains(p));
+        let (shown, color) = match &pick {
+            Some(name) => (name.as_str(), theme::TEXT),
+            None => ("Pick an NGENUITY preset", theme::TEXT_MUTED),
+        };
+        let shown = egui::RichText::new(shown).color(color);
+        // Room for the Import button next to the list.
+        let w = (ui.available_width() - 80.0).max(80.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 34.0),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                // As tall as the Import button next to it, so the row keeps its height.
+                ui.spacing_mut().interact_size.y = 34.0;
+                ui.spacing_mut().button_padding.y = 7.0;
+                let combo = egui::ComboBox::from_id_salt("ngenuity-preset")
+                    .selected_text(shown)
+                    .width(w)
+                    .height(220.0)
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .show_ui(ui, |ui| {
+                        for name in names {
+                            // egui closes the list on mouse clicks only; keys and screen
+                            // readers pick too.
+                            if ui.selectable_value(&mut pick, Some(name.clone()), name).clicked() {
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    });
+                combo.response.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), "NGENUITY preset")
+                });
+            },
+        );
+        ui.add_enabled_ui(pick.is_some(), |ui| {
+            if widgets::named_button(ui, None, "Import", "Import from NGENUITY", Kind::Quiet)
+                .on_hover_text("Copy this preset into the active slot")
+                .clicked()
+                && let Some(name) = pick.clone()
+            {
+                self.import_from_ngenuity(name);
+            }
+        });
+        self.ngenuity_pick = pick;
     }
 
     /// The tray menu's former developer items: force-write the EQ, open the settings folder and
