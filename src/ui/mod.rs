@@ -100,6 +100,8 @@ enum WorkerCommand {
     RefreshStationButtons,
     RestartStation,
     StartDaemon,
+    /// Open a web address with the default browser.
+    OpenUrl(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1865,6 +1867,14 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 }
                 continue;
             }
+            WorkerCommand::OpenUrl(url) => {
+                if !open_url(&url) {
+                    let text = format!("Could not open {url}");
+                    let _ = tx.send(WorkerEvent::Rejected(text, Origin::Other));
+                    ctx.request_repaint();
+                }
+                continue;
+            }
         };
         let timeout_ms = if matches!(origin, Origin::Buttons | Origin::Profile) {
             6000
@@ -1949,6 +1959,27 @@ fn tint_title_bar() {
     ] {
         unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const value).cast(), 4) };
     }
+}
+
+/// Hand `url` to the default browser. Returns false when Windows could not open it.
+fn open_url(url: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op = to_wide("open");
+    let target = to_wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW reports success with a value greater than 32.
+    result as isize > 32
 }
 
 fn build_viewport_icon() -> egui::IconData {

@@ -1616,3 +1616,111 @@ fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_re
     );
     let _: Vec<_> = cmds.try_iter().collect();
 }
+
+// ---- WP-J: Accessibility and About ----
+
+/// Controls a screen reader would reach (focusable or clickable) that it could not name.
+fn unnamed_controls(rig: &Rig, view: &str) -> Vec<String> {
+    use egui_kittest::kittest::By;
+    rig.harness
+        .query_all(By::new().predicate(|node| {
+            let name = if node.role() == Role::Label {
+                node.value()
+            } else {
+                node.label()
+            };
+            (node.is_focusable() || node.is_clickable())
+                && name.is_none_or(|n| n.trim().is_empty())
+        }))
+        .map(|node| format!("{view}: {:?} at {:?}", node.role(), node.raw_bounds()))
+        .collect()
+}
+
+#[test]
+fn every_control_on_every_page_has_an_accessible_name() {
+    use egui_kittest::kittest::By;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let mut unnamed = Vec::new();
+    let mut checked = 0;
+    let mut check = |rig: &Rig, view: &str| {
+        checked += rig
+            .harness
+            .query_all(By::new().predicate(|n| n.is_focusable()))
+            .count();
+        unnamed.extend(unnamed_controls(rig, view));
+    };
+    for page in ["Equalizer", "Headset", "Station", "Settings"] {
+        rig.harness.get_by_role_and_label(Role::Button, page).click();
+        rig.frames(15);
+        check(&rig, page);
+        if page == "Station" {
+            rig.click("Mic gain button");
+            for tab in ["Light", "Action", "Alerts"] {
+                rig.click(tab);
+                rig.frames(10);
+                check(&rig, &format!("Station > {tab}"));
+            }
+        }
+    }
+    assert!(checked > 100, "only {checked} controls found");
+    assert!(unnamed.is_empty(), "controls without a name:\n{}", unnamed.join("\n"));
+}
+
+#[test]
+fn about_shows_the_version_and_opens_the_release_notes_in_the_browser() {
+    use egui_kittest::kittest::By;
+    assert_eq!(
+        settings::RELEASES_URL,
+        "https://github.com/uaspro/hyperx-eq/releases"
+    );
+    for size in [DEFAULT_SIZE, MIN_SIZE] {
+        let mut rig = Rig::new(size, daemon_state());
+        rig.harness
+            .get_by_role_and_label(Role::Button, "Settings")
+            .click();
+        rig.frames(15);
+        let version = format!("App version: {}", env!("CARGO_PKG_VERSION"));
+        assert!(rig.harness.query_by_label(&version).is_some());
+
+        // The action fits the window and stays clear of the rows and controls around it.
+        let notes = to_rect(
+            rig.harness
+                .get_by_role_and_label(Role::Button, "Release notes")
+                .raw_bounds(),
+        );
+        let window = Rect::from_min_size(Pos2::ZERO, Vec2::from(size));
+        assert!(window.contains_rect(notes), "{size:?}: {notes:?} leaves the window");
+        let neighbors: Vec<_> = rig
+            .harness
+            .query_all(By::new().predicate(|n| {
+                matches!(
+                    n.role(),
+                    Role::Label | Role::Button | Role::CheckBox | Role::TextInput
+                ) && n.label().as_deref() != Some("Release notes")
+            }))
+            .collect();
+        assert!(neighbors.len() > 20, "{size:?}: only {} neighbors", neighbors.len());
+        for node in neighbors {
+            let r = to_rect(node.raw_bounds());
+            assert!(
+                !r.shrink(1.0).intersects(notes.shrink(1.0)),
+                "{size:?}: Release notes overlaps {:?} {:?}",
+                node.label(),
+                node.value()
+            );
+        }
+
+        // Clicking asks the opener for the releases page once; the window itself stays offline.
+        let _: Vec<_> = rig.cmds.try_iter().collect();
+        rig.click("Release notes");
+        let opened: Vec<String> = rig
+            .cmds
+            .try_iter()
+            .filter_map(|c| match c {
+                WorkerCommand::OpenUrl(url) => Some(url),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened, ["https://github.com/uaspro/hyperx-eq/releases"]);
+    }
+}
