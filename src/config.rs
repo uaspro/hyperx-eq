@@ -5,6 +5,7 @@ use crate::protocol::{
     CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB, ONBOARD_EQ_SLOT_COUNT,
     PromptSoundMode, STATION_BUTTON_COUNT,
 };
+use crate::autoswitch::AutoSlotsConfig;
 use crate::shortcuts::GlobalShortcutsConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -646,6 +647,10 @@ pub struct Config {
     /// Optional PC global keyboard shortcuts (disabled by default; require HyperX EQ tray).
     #[serde(default)]
     pub shortcuts: GlobalShortcutsConfig,
+    /// Per-game slots: apps that switch the headset to a slot while they are in front (off by
+    /// default; missing in configs written by 1.1.0).
+    #[serde(default)]
+    pub auto_slots: AutoSlotsConfig,
 }
 
 fn default_enabled() -> bool {
@@ -677,6 +682,7 @@ impl Default for Config {
             chat_mix: ChatMixFocusConfig::default(),
             profile_slots: Some(default_profile_slots()),
             shortcuts: GlobalShortcutsConfig::default(),
+            auto_slots: AutoSlotsConfig::default(),
         }
     }
 }
@@ -1984,5 +1990,34 @@ mod tests {
             assert!(err.contains(error), "{text}: {err}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- WP-I: Per-game slots ----
+
+    #[test]
+    fn per_game_slots_are_off_for_fresh_and_1_1_0_configs_and_their_rules_survive_a_round_trip() {
+        assert_eq!(Config::default().auto_slots, AutoSlotsConfig::default());
+        assert!(!Config::default().auto_slots.enabled);
+        for text in [V1_1_0_FRESH, V1_1_0_CUSTOMIZED] {
+            assert!(!text.contains("auto_slots"));
+            let cfg = Config::from_toml_str(text).unwrap();
+            assert!(!cfg.auto_slots.enabled && cfg.auto_slots.rules.is_empty());
+        }
+
+        let mut cfg = Config::from_toml_str(V1_1_0_CUSTOMIZED).unwrap();
+        cfg.auto_slots.enabled = true;
+        cfg.auto_slots.add("game.exe", 2);
+        cfg.auto_slots.add("Racer.exe", 3);
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(saved.contains("[auto_slots]") && saved.contains("Racer.exe"), "{saved}");
+        let reloaded = Config::from_toml_str(&saved).unwrap();
+        assert_eq!(reloaded, cfg);
+        assert_eq!(reloaded.auto_slots.slot_for("RACER.EXE"), Some(3));
+
+        // A section written by hand: only the rules, the switch stays off.
+        let typed = format!("{V1_1_0_FRESH}\n[[auto_slots.rules]]\nexe = \"game.exe\"\nslot = 2\n");
+        let typed = Config::from_toml_str(&typed).unwrap();
+        assert!(!typed.auto_slots.enabled);
+        assert_eq!(typed.auto_slots.slot_for("game.exe"), Some(2));
     }
 }

@@ -38,6 +38,8 @@ const ZONES: [(&str, &str, usize, usize); 3] = [
 ];
 
 const PRESET_PANEL_W: f32 = 264.0;
+/// Slot settings: name and color, the apps that switch to the slot, the backup.
+const SLOT_DRAWER_H: f32 = 112.0;
 const ROW_H: f32 = 56.0;
 const GRID: Color32 = Color32::from_rgb(31, 31, 40);
 /// Wheel travel in points that counts as one step, so touchpads do not race through values.
@@ -463,7 +465,7 @@ impl StudioApp {
         let slot_drawer = if self.editing_slot_settings {
             let r = Rect::from_min_size(
                 Pos2::new(full.left(), slot_bar.bottom() + 6.0),
-                Vec2::new(full.width(), 78.0),
+                Vec2::new(full.width(), SLOT_DRAWER_H),
             );
             next_y = r.bottom() + 8.0;
             Some(r)
@@ -726,7 +728,7 @@ impl StudioApp {
             let tip = if editing {
                 "Close the slot settings"
             } else {
-                "Rename this slot, pick its light color, or restore the original curves"
+                "Rename this slot, pick its light color and apps, or restore the original curves"
             };
             let label = if editing { "Done" } else { "Slot settings" };
             let clicked = ui.scope(|ui| widgets::chip(ui, label, label, true, editing));
@@ -770,20 +772,22 @@ impl StudioApp {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 // Row 1: Slot name + indicator color swatches + custom picker.
                 ui.horizontal(|ui| {
-                    ui.label(
+                    let name_label = ui.label(
                         egui::RichText::new("Name")
                             .font(theme::strong(12.0))
                             .color(theme::TEXT_SOFT),
                     );
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut slot_name)
-                            .id_salt(("slot-name", active_slot))
-                            .font(theme::body(12.5))
-                            .char_limit(32)
-                            .margin(egui::Margin::symmetric(8, 4))
-                            .background_color(theme::RAISED)
-                            .desired_width(136.0),
-                    );
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut slot_name)
+                                .id_salt(("slot-name", active_slot))
+                                .font(theme::body(12.5))
+                                .char_limit(32)
+                                .margin(egui::Margin::symmetric(8, 4))
+                                .background_color(theme::RAISED)
+                                .desired_width(136.0),
+                        )
+                        .labelled_by(name_label.id);
                     if edit.changed() {
                         self.state.config.set_slot_name(active_slot, &slot_name);
                     }
@@ -828,16 +832,20 @@ impl StudioApp {
                         }
                     }
                     ui.spacing_mut().interact_size = Vec2::new(28.0, 20.0);
-                    if ui
-                        .color_edit_button_srgb(&mut color)
-                        .on_hover_text("Pick any color")
-                        .changed()
-                    {
+                    let custom = ui.color_edit_button_srgb(&mut color);
+                    // egui leaves its color button unnamed for screen readers.
+                    custom.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::ColorButton, ui.is_enabled(), "Custom slot color")
+                    });
+                    if custom.on_hover_text("Pick any color").changed() {
                         self.state.config.set_slot_color(active_slot, color);
                     }
                 });
 
-                // Row 2: Per-device backup status + deliberate two-step restore.
+                // Row 2: Apps that switch the headset to this slot (per-game slots).
+                ui.horizontal(|ui| self.draw_slot_apps(ui, active_slot));
+
+                // Row 3: Per-device backup status + deliberate two-step restore.
                 ui.horizontal(|ui| {
                     let backup_text = match &backup_info {
                         Some(_) if self.confirm_restore_backup && live => {
@@ -877,6 +885,133 @@ impl StudioApp {
                     });
                 });
             });
+    }
+
+    /// The apps that switch the headset to `slot` while they are in front, "Add app" and the
+    /// "Switch slots for apps" master switch.
+    fn draw_slot_apps(&mut self, ui: &mut Ui, slot: u8) {
+        ui.label(
+            egui::RichText::new("Apps")
+                .font(theme::strong(12.0))
+                .color(theme::TEXT_SOFT),
+        )
+        .on_hover_text(
+            "While one of these apps is in front, the headset plays this slot. \
+             When the app closes, the slot from before comes back.",
+        );
+        let mut remove: Option<String> = None;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let on = self.state.config.auto_slots.enabled;
+            if widgets::toggle(ui, on, "Switch slots for apps") {
+                self.state.config.auto_slots.enabled = !on;
+            }
+            ui.label(
+                egui::RichText::new("Switch slots for apps")
+                    .font(theme::body(12.0))
+                    .color(theme::TEXT_SOFT),
+            );
+            ui.add_space(4.0);
+            self.add_app_button(ui, slot);
+            ui.add_space(4.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let apps: Vec<String> = self
+                    .state
+                    .config
+                    .auto_slots
+                    .apps_for(slot)
+                    .map(str::to_owned)
+                    .collect();
+                if apps.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No apps yet")
+                            .font(theme::body(12.0))
+                            .color(theme::TEXT_MUTED),
+                    );
+                    return;
+                }
+                ScrollArea::horizontal()
+                    .id_salt(("slot-apps", slot))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for app in &apps {
+                                if app_token(ui, app) {
+                                    remove = Some(app.clone());
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+        if let Some(app) = remove {
+            self.state.config.auto_slots.remove(&app);
+        }
+    }
+
+    /// "Add app": lists the apps with a window open; picking one switches to `slot` for it.
+    fn add_app_button(&mut self, ui: &mut Ui, slot: u8) {
+        let popup = ui.make_persistent_id(("add-app", slot));
+        let chip = ui.scope(|ui| widgets::chip(ui, "Add app", "Add app", true, false));
+        let chip_resp = chip
+            .response
+            .on_hover_text("Pick an open app that should switch to this slot");
+        if chip.inner {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+            if ui.memory(|m| m.is_popup_open(popup)) {
+                self.window_apps = None;
+                self.send(WorkerCommand::ListWindowApps);
+            }
+        }
+        let mut picked: Option<String> = None;
+        egui::popup_below_widget(
+            ui,
+            popup,
+            &chip_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(180.0);
+                // One line per app; the list widens for long names.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let muted = |text: &str| {
+                    egui::RichText::new(text)
+                        .font(theme::body(12.5))
+                        .color(theme::TEXT_MUTED)
+                };
+                let Some(open) = &self.window_apps else {
+                    ui.label(muted("Looking for open apps…"));
+                    return;
+                };
+                let rules = &self.state.config.auto_slots;
+                let apps: Vec<&String> =
+                    open.iter().filter(|a| rules.slot_for(a) != Some(slot)).collect();
+                if apps.is_empty() {
+                    ui.label(muted("No other apps are open"));
+                    return;
+                }
+                // The popup starts out as tall as "Looking for open apps…"; let the list grow it.
+                ScrollArea::vertical()
+                    .max_height(220.0)
+                    .min_scrolled_height(220.0)
+                    .show(ui, |ui| {
+                        for app in apps {
+                            if ui.selectable_label(false, app.as_str()).clicked() {
+                                picked = Some(app.clone());
+                            }
+                        }
+                    });
+            },
+        );
+        if let Some(app) = picked {
+            ui.memory_mut(|m| m.close_popup());
+            self.state.config.auto_slots.add(&app, slot);
+            let text = if self.state.config.auto_slots.enabled {
+                format!("{app} switches to {}", self.state.config.slot_name(slot))
+            } else {
+                format!("{app} added. Turn on Switch slots for apps to use it.")
+            };
+            self.toast(text);
+        }
     }
 
     fn draw_curve_header(&mut self, ui: &mut Ui) {
@@ -1366,6 +1501,34 @@ enum RowClick {
     None,
     Choose,
     Remove,
+}
+
+/// An app the slot switches for; clicking it removes the app.
+fn app_token(ui: &mut Ui, exe: &str) -> bool {
+    let galley = widgets::elided(ui, exe, theme::strong(12.0), theme::TEXT, 150.0);
+    let size = Vec2::new(galley.size().x + 34.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let aria = format!("Remove {exe}");
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &aria));
+    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), mix(theme::RAISED, theme::HOVER, hover));
+    p.galley(
+        Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::TEXT,
+    );
+    p.text(
+        Pos2::new(rect.right() - 13.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::CLOSE,
+        theme::icons(9.0),
+        mix(theme::TEXT_MUTED, theme::TEXT, hover),
+    );
+    widgets::focus_ring(ui, &resp, rect, 8);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Stop switching to this slot for {exe}"))
+        .clicked()
 }
 
 fn is_builtin(name: &str) -> bool {

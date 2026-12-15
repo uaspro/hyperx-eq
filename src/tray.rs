@@ -1,6 +1,7 @@
 //! Native Win32 system tray icon, USB hotplug & power-resume listener, local IPC server,
 //! and zero-CPU HID monitor (sole HID owner).
 
+use crate::autoswitch::{self, ForegroundHook, Inbox, SlotView};
 use crate::battery::{BatteryWatch, Reading, format_time_left, low_battery_message};
 use crate::buttons::{
     ButtonProtocolError, StationButtonTable, hardware_remap_status, load_button_backup,
@@ -77,6 +78,8 @@ const WM_QUIT_DAEMON: u32 = WM_APP + 4;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 5;
 /// Show the low-battery notification; `wParam` is the charge in percent.
 const WM_BATTERY_LOW: u32 = WM_APP + 6;
+/// `[auto_slots]` changed: add or remove the per-game slots foreground hook.
+const WM_AUTO_SLOTS: u32 = WM_APP + 7;
 const TIMER_RETRY_TRAY: usize = 1;
 
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -233,6 +236,10 @@ struct WindowContext {
     dev_notify: *mut core::ffi::c_void,
     tray_added: AtomicBool,
     hotkeys: Mutex<HotkeyManager<Win32HotkeyBackend>>,
+    /// Foreground changes for the per-game slots worker; `None` if it could not start.
+    auto_inbox: Option<Arc<Inbox>>,
+    /// Installed only while per-game slots are on and have rules.
+    auto_hook: RefCell<Option<ForegroundHook>>,
 }
 
 impl TrayColor {
@@ -396,6 +403,24 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
     let dev_notify = register_hid_device_notifications(hwnd);
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
 
+    // Per-game slots: a worker that sleeps until the foreground hook or a watched app's exit
+    // wakes it, and switches through the same SelectSlot path as a tray click.
+    let auto_inbox = Inbox::new();
+    if let Some(inbox) = &auto_inbox {
+        let (inbox, auto_shared) = (Arc::clone(inbox), Arc::clone(&shared));
+        thread::spawn(move || {
+            autoswitch::run(
+                &inbox,
+                || auto_slot_view(&auto_shared),
+                |slot| {
+                    auto_select_slot(&auto_shared, slot);
+                },
+            )
+        });
+    } else {
+        log_warn!("Per-game slots are unavailable: could not create their wake event");
+    }
+
     let ctx = Box::new(WindowContext {
         shared: Arc::clone(&shared),
         hwnd,
@@ -404,12 +429,15 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
         dev_notify,
         tray_added: AtomicBool::new(false),
         hotkeys: Mutex::new(HotkeyManager::new(Win32HotkeyBackend::new(hwnd))),
+        auto_inbox,
+        auto_hook: RefCell::new(None),
     });
     let ctx_ptr = Box::into_raw(ctx);
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize) };
 
     unsafe {
         reload_hotkeys(&*ctx_ptr);
+        sync_auto_slots_hook(&*ctx_ptr);
         if !add_or_update_tray_icon(&*ctx_ptr, NIM_ADD) {
             SetTimer(hwnd, TIMER_RETRY_TRAY, 2_000, None);
         }
@@ -453,6 +481,11 @@ pub fn run_tray_app(initial_config: Config, open_ui_on_start: bool) -> Result<()
 
     unsafe {
         let ctx_box = Box::from_raw(ctx_ptr);
+        // Not joined: a switch it may still be waiting on was rejected when the monitor stopped.
+        ctx_box.auto_hook.borrow_mut().take();
+        if let Some(inbox) = &ctx_box.auto_inbox {
+            inbox.stop();
+        }
         if let Ok(mut mgr) = ctx_box.hotkeys.lock() {
             mgr.unregister_all();
         }
@@ -506,18 +539,19 @@ fn handle_ipc_request(
         }
         IpcRequest::UpdateConfig { mut config, force } => {
             config.shortcuts = config.shortcuts.sanitized();
-            let (deferred_writes, explicit_slot, shortcuts_changed) =
+            let (deferred_writes, explicit_slot, shortcuts_changed, auto_slots_changed) =
                 if let Ok(st) = shared.daemon_state.lock() {
                     let sc_changed = st.config.shortcuts != config.shortcuts;
+                    let auto_changed = st.config.auto_slots != config.auto_slots;
                     let (writes, slot) = reconcile_update_config(
                         &st.config,
                         st.onboard_profiles.as_ref(),
                         &mut config,
                         force,
                     );
-                    (writes, slot, sc_changed)
+                    (writes, slot, sc_changed, auto_changed)
                 } else {
-                    (Vec::new(), None, false)
+                    (Vec::new(), None, false, false)
                 };
 
             if let Err(e) = config.save() {
@@ -551,6 +585,9 @@ fn handle_ipc_request(
             }
             if shortcuts_changed && hwnd_usize != 0 {
                 unsafe { PostMessageW(hwnd_usize as HWND, WM_RELOAD_HOTKEYS, 0, 0) };
+            }
+            if auto_slots_changed && hwnd_usize != 0 {
+                unsafe { PostMessageW(hwnd_usize as HWND, WM_AUTO_SLOTS, 0, 0) };
             }
             shared.wake();
             let st = shared.daemon_state.lock().unwrap().clone();
@@ -2992,6 +3029,59 @@ fn record_shortcut_feedback(shared: &SharedState, message: String) {
     }
 }
 
+/// Hook foreground changes only while per-game slots are on and have rules.
+fn sync_auto_slots_hook(ctx: &WindowContext) {
+    let Some(inbox) = &ctx.auto_inbox else {
+        return;
+    };
+    let wanted = ctx
+        .shared
+        .daemon_state
+        .lock()
+        .is_ok_and(|st| st.config.auto_slots.is_active());
+    let mut hook = ctx.auto_hook.borrow_mut();
+    if wanted && hook.is_none() {
+        *hook = ForegroundHook::install(Arc::clone(inbox));
+        if hook.is_some() {
+            log_info!("Per-game slots on: watching which app is in front");
+        } else {
+            log_warn!("Per-game slots: could not watch which app is in front (err={})", unsafe {
+                GetLastError()
+            });
+        }
+    } else if !wanted && hook.take().is_some() {
+        log_info!("Per-game slots off");
+    }
+}
+
+/// What the per-game slot rules need to know: the rules, the slot playing now, and whether the
+/// headset is connected.
+fn auto_slot_view(shared: &SharedState) -> SlotView {
+    let st = shared.daemon_state.lock().unwrap();
+    SlotView {
+        settings: st.config.auto_slots.clone(),
+        current: st
+            .onboard_profiles
+            .as_ref()
+            .and_then(|p| p.confirmed_active_slot)
+            .unwrap_or(st.config.onboard_slot),
+        live: st.connection.audio_is_live(),
+    }
+}
+
+/// A per-game switch is the same SelectSlot request as a tray click: offline handling, lock mode
+/// and the station cue behave alike, and no flash is written.
+fn auto_select_slot(shared: &SharedState, slot: u8) -> IpcResponse {
+    if shared.stop_flag.load(Ordering::Acquire) {
+        return IpcResponse::Error("The background service is stopping".to_owned());
+    }
+    let resp = request_profile_op(shared, ProfileOp::SelectSlot { slot });
+    if let IpcResponse::Error(message) = &resp {
+        log_warn!("Per-game slot switch to Slot {slot} failed: {message}");
+    }
+    resp
+}
+
 fn dispatch_shortcut_async(shared: &Arc<SharedState>, action: ShortcutAction) {
     if shared
         .shortcut_in_flight
@@ -3229,6 +3319,10 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_RELOAD_HOTKEYS => {
                 reload_hotkeys(ctx);
+                return 0;
+            }
+            WM_AUTO_SLOTS => {
+                sync_auto_slots_hook(ctx);
                 return 0;
             }
             WM_BATTERY_LOW => {
@@ -4451,5 +4545,118 @@ mod tests {
         for y in 0..24 {
             assert!(icon_row(&full, y).eq(icon_row(&none, y)), "row {y} changed");
         }
+    }
+
+    // ---- WP-I: Per-game slots ----
+
+    use crate::autoswitch::{AutoSwitch, Event};
+
+    /// A daemon with per-game slots on, `game.exe` on Slot 2, and the headset playing Slot 1.
+    fn shared_with_game_rule(connection: ConnectionState) -> Arc<SharedState> {
+        let shared = make_shared(connection);
+        {
+            let mut st = shared.daemon_state.lock().unwrap();
+            st.config.auto_slots.enabled = true;
+            st.config.auto_slots.add("game.exe", 2);
+            st.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(1);
+        }
+        shared
+    }
+
+    fn game_in_front(pid: u32) -> Event {
+        Event::Foreground {
+            pid,
+            exe: "Game.EXE".to_owned(),
+        }
+    }
+
+    /// One event as the worker runs it. A switch must reach the monitor as a SelectSlot request,
+    /// which this answers with the headset playing that slot.
+    fn auto_step(shared: &Arc<SharedState>, rules: &mut AutoSwitch, event: Event) -> Option<u8> {
+        let slot = rules.handle(&event, &auto_slot_view(shared))?;
+        let worker_shared = Arc::clone(shared);
+        let worker = thread::spawn(move || auto_select_slot(&worker_shared, slot));
+        let pending = loop {
+            if let Some(pending) = shared.pending_profile.lock().unwrap().take() {
+                break pending;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            matches!(pending.op, ProfileOp::SelectSlot { slot: s } if s == slot),
+            "{:?}",
+            pending.op
+        );
+        let answer = {
+            let mut st = shared.daemon_state.lock().unwrap();
+            st.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(slot);
+            st.clone()
+        };
+        pending.reply.send(IpcResponse::State(Box::new(answer))).unwrap();
+        assert!(matches!(worker.join().unwrap(), IpcResponse::State(_)));
+        Some(slot)
+    }
+
+    #[test]
+    fn per_game_slots_switch_only_through_select_slot_and_restore_when_the_game_exits() {
+        let shared = shared_with_game_rule(ConnectionState::Active);
+        let config_before = shared.daemon_state.lock().unwrap().config.clone();
+        let mut rules = AutoSwitch::default();
+        assert_eq!(auto_step(&shared, &mut rules, game_in_front(4100)), Some(2));
+        let browser = Event::Foreground {
+            pid: 4200,
+            exe: "browser.exe".to_owned(),
+        };
+        assert_eq!(auto_step(&shared, &mut rules, browser.clone()), None);
+        assert_eq!(auto_step(&shared, &mut rules, Event::Exited { pid: 4100 }), Some(1));
+
+        // The slot the station reports is the one that counts: after a wheel turn to Slot 3
+        // the game's exit leaves Slot 3 playing.
+        assert_eq!(auto_step(&shared, &mut rules, game_in_front(4101)), Some(2));
+        shared
+            .daemon_state
+            .lock()
+            .unwrap()
+            .onboard_profiles
+            .as_mut()
+            .unwrap()
+            .confirmed_active_slot = Some(3);
+        assert_eq!(auto_step(&shared, &mut rules, browser), None);
+        assert_eq!(auto_step(&shared, &mut rules, Event::Exited { pid: 4101 }), None);
+
+        // Selecting writes nothing: no slot write queued, no config change, no explicit select.
+        assert!(shared.deferred_slot_writes.lock().unwrap().iter().all(Option::is_none));
+        assert_eq!(*shared.explicit_select_slot.lock().unwrap(), None);
+        assert_eq!(shared.daemon_state.lock().unwrap().config, config_before);
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
+    }
+
+    #[test]
+    fn per_game_slots_switch_nothing_while_offline_or_switched_off() {
+        for connection in [
+            ConnectionState::HeadsetSleeping,
+            ConnectionState::Reconnecting,
+            ConnectionState::NotResponding,
+            ConnectionState::Disconnected,
+        ] {
+            let shared = shared_with_game_rule(connection);
+            let mut rules = AutoSwitch::default();
+            assert_eq!(rules.handle(&game_in_front(4100), &auto_slot_view(&shared)), None);
+            // A switch asked for anyway is refused before anything is queued.
+            assert!(matches!(auto_select_slot(&shared, 2), IpcResponse::Error(_)));
+            assert!(shared.pending_profile.lock().unwrap().is_none(), "{connection:?}");
+            unsafe { CloseHandle(shared.wake_event as HANDLE) };
+        }
+
+        // Off by default: a rule alone switches nothing and needs no foreground hook. The
+        // station's slot is unknown here, so the configured one is taken as playing.
+        let shared = make_shared(ConnectionState::Active);
+        shared.daemon_state.lock().unwrap().config.auto_slots.add("game.exe", 2);
+        let view = auto_slot_view(&shared);
+        assert!(!view.settings.enabled && !view.settings.is_active());
+        assert_eq!((view.current, view.live), (1, true));
+        assert_eq!(AutoSwitch::default().handle(&game_in_front(4100), &view), None);
+        assert!(shared.pending_profile.lock().unwrap().is_none());
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
     }
 }
