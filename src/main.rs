@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audio_routing;
 mod battery;
 mod buttons;
 mod config;

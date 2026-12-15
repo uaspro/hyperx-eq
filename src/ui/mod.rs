@@ -21,6 +21,7 @@ mod tests;
 mod theme;
 mod widgets;
 
+use crate::audio_routing::Routing;
 use crate::buttons::{StationButtonTable, StationGesture};
 use crate::config::{
     Config, RingLightMode, SavedPreset, StationLightingConfig, ngenuity_preferences_path,
@@ -67,6 +68,9 @@ const CONFIRM_TIMEOUT: f64 = 6.0;
 const SAVED_NOTICE: f64 = 2.0;
 const OFFLINE_NOTICE_DELAY: f64 = 1.5;
 const PAGE_TRANSITION: f64 = 0.24;
+/// Windows sound routing is read again this long after the last answer, while the Headset page
+/// shows it.
+const ROUTING_CHECK_INTERVAL: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -117,6 +121,8 @@ enum WorkerCommand {
     ImportPresetFile,
     /// Ask where to save this curve as a preset file and write it.
     ExportPresetFile { name: String, gains_db: [f32; 10] },
+    /// Read Windows' default sound devices (answered by `WorkerEvent::AudioRouting`).
+    CheckAudioRouting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +166,8 @@ enum WorkerEvent {
     StationRestarted(Result<String, String>),
     /// A preset file dialog closed.
     PresetFile(preset_files::PresetFileOutcome),
+    /// How Windows routes sound for the Game/Chat balance.
+    AudioRouting(Routing),
 }
 
 /// The undoable part of the equalizer page, scoped to the slot being edited.
@@ -298,6 +306,10 @@ struct StudioApp {
     action_group_for: Option<(u8, StationGesture)>,
     capturing_shortcut: Option<ShortcutAction>,
     preview_cue: Option<LocalPreview>,
+    /// Windows sound routing as last read; `None` until the first answer.
+    audio_routing: Option<Routing>,
+    routing_in_flight: bool,
+    last_routing_check: f64,
 
     toast: Option<Toast>,
 }
@@ -460,6 +472,9 @@ impl StudioApp {
             action_group_for: None,
             capturing_shortcut: None,
             preview_cue: None,
+            audio_routing: None,
+            routing_in_flight: false,
+            last_routing_check: f64::NEG_INFINITY,
             toast: None,
         }
     }
@@ -823,7 +838,8 @@ impl StudioApp {
                 | WorkerEvent::Unreachable(o) => Some(*o),
                 WorkerEvent::Notice(_)
                 | WorkerEvent::StationRestarted(_)
-                | WorkerEvent::PresetFile(_) => None,
+                | WorkerEvent::PresetFile(_)
+                | WorkerEvent::AudioRouting(_) => None,
             };
             match origin {
                 Some(Origin::Apply) => {
@@ -859,6 +875,11 @@ impl StudioApp {
                     }
                 }
                 WorkerEvent::PresetFile(outcome) => self.preset_file_closed(outcome),
+                WorkerEvent::AudioRouting(routing) => {
+                    self.routing_in_flight = false;
+                    self.last_routing_check = self.now;
+                    self.audio_routing = Some(routing);
+                }
                 WorkerEvent::Rejected(text, origin) => {
                     self.confirm_since = None;
                     if let Origin::Audio(field) = origin {
@@ -1147,6 +1168,16 @@ impl StudioApp {
             self.poll_in_flight = true;
             self.last_poll = now;
             self.send(WorkerCommand::PollState);
+        }
+        // Windows sound routing is read only while the Headset page is on screen.
+        if self.page == Page::Headset
+            && !self.routing_in_flight
+            && now - self.last_routing_check >= ROUTING_CHECK_INTERVAL
+            && ctx.input(|i| i.viewport().minimized != Some(true))
+        {
+            self.routing_in_flight = true;
+            self.last_routing_check = now;
+            self.send(WorkerCommand::CheckAudioRouting);
         }
         if self
             .toast
@@ -1985,6 +2016,16 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             WorkerCommand::ExportPresetFile { name, gains_db } => {
                 preset_files::spawn(tx.clone(), ctx.clone(), move || {
                     preset_files::export(&name, &gains_db)
+                });
+                continue;
+            }
+            WorkerCommand::CheckAudioRouting => {
+                // On its own thread, so a slow Windows audio service never holds up requests to
+                // the background service.
+                let (tx, ctx) = (tx.clone(), ctx.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(WorkerEvent::AudioRouting(crate::audio_routing::check()));
+                    ctx.request_repaint();
                 });
                 continue;
             }
