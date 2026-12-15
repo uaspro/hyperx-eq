@@ -609,54 +609,25 @@ fn all_controls_fit_the_smallest_window() {
             rig.reply(daemon_state(), Origin::Poll);
             rig.frames(30);
             check_layout(&rig, "Headset (live)");
-            rig.click("Customize");
-            rig.frames(5);
-            check_layout(&rig, "Headset (customize open)");
-            rig.click("Done");
-            rig.frames(5);
             rig.reply(edited.clone(), Origin::Poll);
         }
     }
 }
 
 #[test]
-fn chat_mix_slider_focus_buttons_customization_center_double_click_and_physical_updates() {
-    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+fn chat_mix_slider_center_double_click_and_physical_updates() {
+    let mut state = daemon_state();
+    state.chat_mix_level = Some(125);
+    let mut rig = Rig::new(DEFAULT_SIZE, state);
     rig.click("Headset");
     rig.frames(15);
     rig.audio_sent();
     rig.applied();
 
-    assert!(rig.harness.query_by_label("Centered (0)").is_some());
-
-    // Default Game focus (-3 -> raw 125) and Chat focus (+3 -> raw 131).
-    rig.click("Game focus");
-    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 125 }]);
     assert!(rig.harness.query_by_label("Game -3").is_some());
 
-    rig.click("Chat focus");
-    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 131 }]);
-    assert!(rig.harness.query_by_label("Chat +3").is_some());
-
-    // Open Customize picker and set Game focus to -5 (raw 123) and Chat focus to +5 (raw 133).
-    rig.click("Customize");
-    rig.click("Set Game focus to -5");
-    rig.click("Set Chat focus to +5");
-    rig.click("Done");
-    let last_cfg = rig.applied().pop().unwrap();
-    assert_eq!(last_cfg.chat_mix.game_focus, -5);
-    assert_eq!(last_cfg.chat_mix.chat_focus, 5);
-
-    rig.click("Game focus");
-    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 123 }]);
-    assert!(rig.harness.query_by_label("Game -5").is_some());
-
-    rig.click("Chat focus");
-    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 133 }]);
-    assert!(rig.harness.query_by_label("Chat +5").is_some());
-
     // Center button resets to 128 (0).
-    rig.click("Center");
+    rig.click("Center balance");
     assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 128 }]);
     assert!(rig.harness.query_by_label("Centered (0)").is_some());
 
@@ -686,8 +657,12 @@ fn chat_mix_slider_focus_buttons_customization_center_double_click_and_physical_
     assert_eq!(rig.harness.state().state.chat_mix_level, Some(129));
 
     // Double-click on the balance slider resets immediately to Centered (128).
-    rig.click("Game focus");
-    assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 123 }]);
+    rig.frames(75);
+    let mut toward_game = daemon_state();
+    toward_game.chat_mix_level = Some(123);
+    rig.reply(toward_game, Origin::Poll);
+    assert_eq!(rig.harness.state().state.chat_mix_level, Some(123));
+    rig.audio_sent();
     for _ in 0..2 {
         for pressed in [true, false] {
             let events = &mut rig.harness.input_mut().events;
@@ -856,7 +831,7 @@ fn freshness_shows_unknown_before_sync_cached_age_when_stale_and_recovers_live()
 
     // Clicking disabled controls while stale sends nothing.
     rig.audio_sent();
-    rig.harness.get_by_label("Game focus").click();
+    rig.harness.get_by_label("Center balance").click();
     rig.harness
         .get_by_role_and_label(Role::CheckBox, "Mute playback")
         .click();
@@ -887,7 +862,8 @@ fn format_sync_age_covers_units() {
 fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
     let (cmd_tx, cmds) = mpsc::channel();
     let (_events, evt_rx) = mpsc::channel();
-    let state = daemon_state();
+    let mut state = daemon_state();
+    state.chat_mix_level = Some(125);
     let mut harness = Harness::builder()
         .with_size(Vec2::from(MIN_SIZE))
         .with_step_dt(1.0 / 30.0)
@@ -900,7 +876,8 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
         harness.step();
     }
     let _: Vec<_> = cmds.try_iter().collect();
-    harness.get_by_label("Game focus").click();
+    assert_eq!(harness.state().mix.value, 0.2);
+    harness.get_by_label("Center balance").click();
     for _ in 0..3 {
         harness.step();
     }
@@ -911,8 +888,8 @@ fn reduced_motion_preserves_headset_mixer_and_mute_controls() {
             _ => None,
         })
         .collect();
-    assert_eq!(sent, [AudioChange::ChatMix { level: 125 }]);
-    assert_eq!(harness.state().mix.value, 0.2);
+    assert_eq!(sent, [AudioChange::ChatMix { level: 128 }]);
+    assert_eq!(harness.state().mix.value, 0.5);
 
     harness
         .get_by_role_and_label(Role::CheckBox, "Mute microphone")
@@ -1615,4 +1592,332 @@ fn actions_mode_handles_older_daemon_unsupported_firmware_and_smallest_window_re
             .is_some()
     );
     let _: Vec<_> = cmds.try_iter().collect();
+}
+
+// ---- WP-B: Headset page ----
+
+/// Kept in a module so its helpers cannot clash with other blocks in this file.
+mod headset_page {
+    use super::*;
+
+    /// A rig already on the Headset page, optionally with reduced motion.
+    fn headset_rig(size: [f32; 2], state: DaemonState, reduced_motion: bool) -> Rig {
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (events, evt_rx) = mpsc::channel();
+        let harness = Harness::builder()
+            .with_size(Vec2::from(size))
+            .with_step_dt(1.0 / 30.0)
+            .build_eframe(move |cc| {
+                StudioApp::new(&cc.egui_ctx, state, cmd_tx, evt_rx, reduced_motion)
+            });
+        let mut rig = Rig {
+            harness,
+            cmds,
+            events,
+        };
+        rig.frames(45);
+        rig.click("Headset");
+        rig.frames(15);
+        let _: Vec<_> = rig.cmds.try_iter().collect();
+        rig
+    }
+
+    fn volume_slider(rig: &Rig) -> Rect {
+        to_rect(
+            rig.harness
+                .get_by_role_and_label(Role::Slider, "Headset volume")
+                .raw_bounds(),
+        )
+    }
+
+    /// Where the thumb of the volume slider sits for `percent`.
+    fn volume_x(slider: Rect, percent: f32) -> f32 {
+        egui::remap(percent, 0.0..=100.0, slider.left() + 8.0..=slider.right() - 8.0)
+    }
+
+    fn press(rig: &mut Rig, pos: Pos2, pressed: bool) {
+        rig.harness.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        rig.frames(1);
+    }
+
+    fn move_pointer(rig: &mut Rig, pos: Pos2) {
+        rig.harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pos));
+        rig.frames(1);
+    }
+
+    fn wheel(rig: &mut Rig, notches: f32) {
+        rig.harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, notches),
+            modifiers: Modifiers::NONE,
+        });
+        rig.frames(1);
+    }
+
+    #[test]
+    fn headset_volume_drag_sends_one_debounced_level_per_gesture() {
+        let mut rig = headset_rig(DEFAULT_SIZE, daemon_state(), false);
+        let before = rig.config().clone();
+        let slider = volume_slider(&rig);
+        let y = slider.center().y;
+        assert_eq!(
+            rig.harness
+                .get_by_role_and_label(Role::Slider, "Headset volume")
+                .numeric_value(),
+            Some(80.0)
+        );
+
+        // Grab the thumb at 80 % and drag it to 40 %, one 5 % step per frame.
+        let grab = Pos2::new(volume_x(slider, 80.0), y);
+        move_pointer(&mut rig, grab);
+        press(&mut rig, grab, true);
+        for percent in (40..80).step_by(5).rev() {
+            move_pointer(&mut rig, Pos2::new(volume_x(slider, percent as f32), y));
+            assert!(rig.gains_sent().is_empty(), "nothing is sent mid-gesture");
+        }
+        assert_eq!(rig.harness.state().state.playback_volume, Some(40));
+        press(&mut rig, Pos2::new(volume_x(slider, 40.0), y), false);
+        rig.frames(10);
+        assert_eq!(rig.gains_sent(), [40]);
+        assert_eq!(*rig.config(), before, "volume lives in the headset, not in config");
+
+        // Pressing away from the thumb moves it there, still with a single send.
+        let at = Pos2::new(volume_x(slider, 20.0), y);
+        move_pointer(&mut rig, at);
+        press(&mut rig, at, true);
+        press(&mut rig, at, false);
+        rig.frames(10);
+        assert_eq!(rig.gains_sent(), [20]);
+    }
+
+    #[test]
+    fn headset_volume_scroll_and_keys_send_one_debounced_level_per_gesture() {
+        let mut rig = headset_rig(DEFAULT_SIZE, daemon_state(), false);
+        let slider = volume_slider(&rig);
+        move_pointer(&mut rig, slider.center());
+        rig.frames(2);
+
+        // Three notches up in quick succession become one send of the final level.
+        for _ in 0..3 {
+            wheel(&mut rig, 1.0);
+        }
+        assert!(rig.gains_sent().is_empty());
+        rig.frames(6);
+        assert_eq!(rig.gains_sent(), [95]);
+        wheel(&mut rig, -1.0);
+        rig.frames(6);
+        assert_eq!(rig.gains_sent(), [90]);
+
+        // A poll answered before the headset took the change must not move the slider back.
+        rig.reply(daemon_state(), Origin::Poll);
+        assert_eq!(rig.harness.state().state.playback_volume, Some(90));
+
+        // Arrow keys step 5 % and coalesce the same way; Home and End jump to the ends.
+        move_pointer(&mut rig, Pos2::ZERO);
+        rig.harness
+            .get_by_role_and_label(Role::Slider, "Headset volume")
+            .focus();
+        rig.frames(2);
+        for key in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowDown] {
+            rig.harness.press_key(key);
+            rig.frames(1);
+        }
+        assert!(rig.gains_sent().is_empty());
+        rig.frames(6);
+        assert_eq!(rig.gains_sent(), [75]);
+        for (key, expected) in [(Key::ArrowUp, 80), (Key::Home, 0), (Key::End, 100)] {
+            rig.harness.press_key(key);
+            rig.frames(8);
+            assert_eq!(rig.gains_sent(), [expected], "{key:?}");
+        }
+
+        // The station knob still wins once the edit has settled.
+        rig.frames(75);
+        let mut turned = daemon_state();
+        turned.playback_volume = Some(30);
+        rig.reply(turned, Origin::Poll);
+        assert_eq!(rig.harness.state().state.playback_volume, Some(30));
+        assert!(rig.gains_sent().is_empty());
+    }
+
+    #[test]
+    fn headset_volume_sends_nothing_while_offline_or_cached() {
+        let try_every_gesture = |rig: &mut Rig| {
+            let slider = volume_slider(rig);
+            let node = rig
+                .harness
+                .get_by_role_and_label(Role::Slider, "Headset volume");
+            assert!(node.is_disabled());
+            node.focus();
+            rig.frames(2);
+            rig.harness.press_key(Key::End);
+            rig.frames(1);
+            let at = Pos2::new(volume_x(slider, 100.0), slider.center().y);
+            move_pointer(rig, at);
+            press(rig, at, true);
+            press(rig, at, false);
+            wheel(rig, 1.0);
+            rig.frames(10);
+            assert!(rig.gains_sent().is_empty());
+        };
+
+        // Asleep: the cached level is shown but locked.
+        let mut asleep = daemon_state();
+        asleep.connection = ConnectionState::HeadsetSleeping;
+        let mut rig = headset_rig(MIN_SIZE, asleep, false);
+        try_every_gesture(&mut rig);
+        assert_eq!(rig.harness.state().state.playback_volume, Some(80));
+
+        // Never seen: nothing to show and nothing to send.
+        let mut unknown = daemon_state();
+        unknown.connection = ConnectionState::Disconnected;
+        unknown.playback_volume = None;
+        unknown.last_sync_unix_seconds = None;
+        let mut rig = headset_rig(MIN_SIZE, unknown, false);
+        try_every_gesture(&mut rig);
+        assert_eq!(rig.harness.state().state.playback_volume, None);
+
+        // An edit still waiting for its debounce when the headset drops is never replayed.
+        let mut rig = headset_rig(DEFAULT_SIZE, daemon_state(), false);
+        let slider = volume_slider(&rig);
+        move_pointer(&mut rig, slider.center());
+        rig.frames(2);
+        wheel(&mut rig, 1.0);
+        let mut sleeping = daemon_state();
+        sleeping.connection = ConnectionState::HeadsetSleeping;
+        rig.reply(sleeping, Origin::Poll);
+        rig.frames(10);
+        rig.reply(daemon_state(), Origin::Poll);
+        rig.frames(10);
+        assert!(rig.gains_sent().is_empty());
+    }
+
+    #[test]
+    fn headset_page_keeps_one_center_button_and_drops_the_focus_controls() {
+        let mut state = daemon_state();
+        state.config.chat_mix = crate::config::ChatMixFocusConfig {
+            game_focus: -5,
+            chat_focus: 5,
+        };
+        state.chat_mix_level = Some(131);
+        let mut rig = headset_rig(DEFAULT_SIZE, state, false);
+        for removed in [
+            "Game focus",
+            "Chat focus",
+            "Customize",
+            "Done",
+            "Set Game focus to -5",
+            "Set Chat focus to +5",
+        ] {
+            assert!(rig.harness.query_by_label(removed).is_none(), "{removed}");
+        }
+        let buttons: Vec<String> = rig
+            .harness
+            .query_all_by_role(Role::Button)
+            .chain(rig.harness.query_all_by_role(Role::RadioButton))
+            .filter_map(|n| n.label())
+            .collect();
+        assert!(
+            buttons.iter().all(|b| !b.contains("focus")),
+            "{buttons:?}"
+        );
+        assert_eq!(rig.harness.query_all_by_label("Center balance").count(), 1);
+
+        // Volume and balance are the only sliders on the left; the battery gauge only shows.
+        let mut sliders: Vec<String> = rig
+            .harness
+            .query_all_by_role(Role::Slider)
+            .filter_map(|n| n.label())
+            .collect();
+        sliders.sort();
+        assert_eq!(
+            sliders,
+            [
+                "Game and chat balance",
+                "Headset volume",
+                "Microphone gain",
+                "Sidetone level"
+            ]
+        );
+
+        rig.click("Center balance");
+        assert_eq!(rig.audio_sent(), [AudioChange::ChatMix { level: 128 }]);
+        // Already centered: nothing more to send.
+        rig.click("Center balance");
+        assert!(rig.audio_sent().is_empty());
+    }
+
+    #[test]
+    fn headset_page_fits_both_window_sizes_with_and_without_reduced_motion() {
+        let mut asleep = daemon_state();
+        asleep.connection = ConnectionState::HeadsetSleeping;
+        for size in [DEFAULT_SIZE, MIN_SIZE] {
+            for reduced_motion in [false, true] {
+                for (state, mode) in [(daemon_state(), "live"), (asleep.clone(), "asleep")] {
+                    let tag = format!("{size:?} reduced_motion={reduced_motion} {mode}");
+                    let rig = headset_rig(size, state, reduced_motion);
+                    let mut seen: Vec<(String, Rect)> = Vec::new();
+                    for role in [Role::Button, Role::CheckBox, Role::RadioButton, Role::Slider] {
+                        for node in rig.harness.query_all_by_role(role) {
+                            let name = node.label().unwrap_or_default();
+                            let r = to_rect(node.raw_bounds());
+                            // Controls stay inside the cards, which end 18 px above the window edge.
+                            assert!(
+                                r.min.x >= 0.0
+                                    && r.min.y >= 0.0
+                                    && r.max.x <= size[0]
+                                    && r.max.y <= size[1] - 18.0,
+                                "{tag}: {name} leaves the page: {r:?}"
+                            );
+                            seen.push((name, r.shrink(1.0)));
+                        }
+                    }
+                    for (i, (a, ra)) in seen.iter().enumerate() {
+                        for (b, rb) in &seen[i + 1..] {
+                            assert!(!ra.intersects(*rb), "{tag}: {a} overlaps {b}");
+                        }
+                    }
+
+                    // The volume slider sits under the volume gauge (right half of the left card)
+                    // and above the playback mute row.
+                    let slider = volume_slider(&rig);
+                    let mute = to_rect(
+                        rig.harness
+                            .get_by_role_and_label(Role::CheckBox, "Mute playback")
+                            .raw_bounds(),
+                    );
+                    let card_left = 18.0;
+                    let card_right = (size[0] - 36.0 - 16.0) * 0.5 + 18.0;
+                    let card_mid = (card_left + card_right) * 0.5;
+                    assert!(
+                        slider.left() > card_mid - 10.0 && slider.right() < card_right,
+                        "{tag}: {slider:?}"
+                    );
+                    assert!(slider.width() >= 120.0, "{tag}: {slider:?}");
+                    assert!(slider.bottom() <= mute.top(), "{tag}: {slider:?} vs {mute:?}");
+                    let center = to_rect(
+                        rig.harness
+                            .get_by_role_and_label(Role::Button, "Center balance")
+                            .raw_bounds(),
+                    );
+                    assert!(center.right() < card_right, "{tag}: {center:?}");
+                    assert_eq!(
+                        rig.harness
+                            .get_by_role_and_label(Role::Slider, "Headset volume")
+                            .is_disabled(),
+                        mode == "asleep",
+                        "{tag}"
+                    );
+                }
+            }
+        }
+    }
 }

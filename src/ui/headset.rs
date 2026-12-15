@@ -1,7 +1,7 @@
 //! Headset page: battery, volume, playback mute, Game/Chat mix and headset sounds on the left;
 //! the microphone on the right.
 
-use super::theme::{self, icon, mix};
+use super::theme::{self, icon};
 use super::widgets;
 use super::StudioApp;
 use crate::protocol::{
@@ -11,10 +11,13 @@ use crate::protocol::{
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Pos2, Rect, Sense,
-    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
+    Stroke, Ui, Vec2, WidgetInfo,
 };
 
-const MIX_WHEEL_STEP: f32 = 30.0;
+/// Scroll travel that moves a slider by one step.
+const WHEEL_STEP: f32 = 30.0;
+/// The headset has 21 volume levels (0..=20), so volume moves in 5 % steps.
+const VOLUME_STEP: f32 = 5.0;
 
 impl StudioApp {
     pub(super) fn draw_headset(&mut self, ui: &mut Ui, rect: Rect) {
@@ -82,9 +85,10 @@ impl StudioApp {
             (_, true) => "Muted",
             (_, false) => "Volume",
         };
+        let volume_center = Pos2::new(full.left() + full.width() * 0.75, y);
         draw_gauge(
             ui,
-            Pos2::new(full.left() + full.width() * 0.75, y),
+            volume_center,
             r,
             self.volume.value / 100.0,
             if !live || muted {
@@ -96,13 +100,155 @@ impl StudioApp {
             vol_caption,
             live,
         );
-        ui.add_space(r * 2.0 + 18.0);
+        // The volume slider sits right under its gauge, below the caption.
+        let slider = Rect::from_center_size(
+            Pos2::new(volume_center.x, y + r + 20.0),
+            Vec2::new((full.width() * 0.5 - 24.0).min(200.0), 24.0),
+        );
+        self.draw_volume_slider(ui, slider, live, show_values);
+        ui.add_space(r * 2.0 + 44.0);
 
         self.draw_playback_mute(ui, live, show_values);
         ui.add_space(8.0);
         self.draw_chat_mix(ui, live, show_values);
         ui.add_space(8.0);
         self.draw_sounds(ui);
+    }
+
+    /// Headset volume, the same level the station knob turns. Edits go out through the debounced
+    /// `SetAudio` volume path in `tick`.
+    fn draw_volume_slider(&mut self, ui: &mut Ui, rect: Rect, live: bool, show_values: bool) {
+        let level = self
+            .state
+            .playback_volume
+            .filter(|_| live && show_values)
+            .map(|v| v.min(100));
+        let interactive = level.is_some();
+        let sense = if interactive {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(rect, ui.id().with("volume"), sense);
+        let rail = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, rect.center().y - 3.0),
+            Pos2::new(rect.right() - 8.0, rect.center().y + 3.0),
+        );
+        let x_of = |percent: f32| egui::remap_clamp(percent, 0.0..=100.0, rail.x_range());
+
+        if let Some(old) = level {
+            let mut next = None;
+            if resp.is_pointer_button_down_on()
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    resp.request_focus();
+                    // Grabbing the thumb keeps its offset; pressing elsewhere moves it there.
+                    let offset = x_of(f32::from(old)) - ptr.x;
+                    self.volume_grab_offset = if offset.abs() <= 14.0 { offset } else { 0.0 };
+                }
+                let x = ptr.x + self.volume_grab_offset;
+                next = Some(egui::remap_clamp(x, rail.x_range(), 0.0..=100.0));
+            }
+            if resp.hovered() {
+                let travel = ui.input(|i| i.raw_scroll_delta.x + i.raw_scroll_delta.y);
+                self.volume_wheel_travel += travel;
+                if travel != 0.0 && self.volume_wheel_travel.abs() >= WHEEL_STEP {
+                    let from = next.unwrap_or(f32::from(old));
+                    next = Some(from + self.volume_wheel_travel.signum() * VOLUME_STEP);
+                    self.volume_wheel_travel = 0.0;
+                }
+            }
+            if resp.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                let steps = ui.input(|i| {
+                    (i.num_presses(Key::ArrowRight) + i.num_presses(Key::ArrowUp)) as f32
+                        - (i.num_presses(Key::ArrowLeft) + i.num_presses(Key::ArrowDown)) as f32
+                });
+                if ui.input(|i| i.key_pressed(Key::Home)) {
+                    next = Some(0.0);
+                } else if ui.input(|i| i.key_pressed(Key::End)) {
+                    next = Some(100.0);
+                } else if steps != 0.0 {
+                    next = Some(next.unwrap_or(f32::from(old)) + steps * VOLUME_STEP);
+                }
+            }
+            if let Some(next) = next {
+                let next = ((next / VOLUME_STEP).round() * VOLUME_STEP).clamp(0.0, 100.0) as u8;
+                if next != old {
+                    self.state.playback_volume = Some(next);
+                    self.gain_dirty_since = Some(self.now);
+                    self.last_gain_edit = self.now;
+                }
+            }
+        }
+
+        let shown = self
+            .state
+            .playback_volume
+            .filter(|_| show_values)
+            .map(|v| v.min(100));
+        resp.widget_info(|| {
+            WidgetInfo::slider(interactive, f64::from(shown.unwrap_or(0)), "Headset volume")
+        });
+        let muted = self.state.playback_muted.filter(|_| show_values) == Some(true);
+        let dragging = resp.is_pointer_button_down_on();
+        let hot = ui.ctx().animate_bool_responsive(
+            resp.id,
+            interactive && (resp.hovered() || resp.has_focus() || dragging),
+        );
+        let p = ui.painter();
+        p.rect_filled(rail, CornerRadius::same(3), theme::RAISED);
+        if let Some(percent) = shown {
+            let value = if dragging {
+                f32::from(percent)
+            } else {
+                self.volume.value
+            };
+            let thumb = Pos2::new(x_of(value), rail.center().y);
+            let fill = if live && !muted {
+                theme::ACCENT
+            } else {
+                theme::TEXT_MUTED
+            };
+            if thumb.x > rail.left() + 1.0 {
+                p.rect_filled(
+                    Rect::from_min_max(rail.min, Pos2::new(thumb.x, rail.bottom())),
+                    CornerRadius::same(3),
+                    fill,
+                );
+            }
+            if live && hot > 0.0 {
+                p.circle_filled(thumb, 8.0 + hot * 5.0, theme::alpha(fill, 0.22 * hot));
+            }
+            p.circle_filled(
+                thumb,
+                7.5 + hot,
+                if live { Color32::WHITE } else { theme::TEXT_MUTED },
+            );
+        }
+        widgets::focus_ring(ui, &resp, rect, 8);
+        if interactive {
+            let resp = resp.on_hover_cursor(if dragging {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::PointingHand
+            });
+            if !dragging {
+                resp.on_hover_text("Drag, scroll, or use arrow keys. Same as the station knob.");
+            }
+        } else {
+            resp.on_hover_text("Available when the headset is connected");
+        }
     }
 
     fn draw_playback_mute(&mut self, ui: &mut Ui, live: bool, show_values: bool) {
@@ -142,7 +288,6 @@ impl StudioApp {
             .filter(|&v| chat_mix_raw_to_step(v).is_ok());
         let current_step = current_raw.and_then(|v| chat_mix_raw_to_step(v).ok());
         let interactive = live && current_step.is_some();
-        let focus = self.state.config.chat_mix.sanitized();
 
         Frame::new()
             .fill(theme::WELL)
@@ -152,27 +297,14 @@ impl StudioApp {
                 ui.horizontal(|ui| {
                     widgets::section(ui, "Game and chat balance");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_label = if self.editing_mix_focus {
-                            "Done"
-                        } else {
-                            "Customize"
-                        };
-                        let clicked = ui.scope(|ui| {
-                            widgets::chip(
-                                ui,
-                                toggle_label,
-                                toggle_label,
-                                true,
-                                self.editing_mix_focus,
-                            )
+                        let center = ui.scope(|ui| {
+                            widgets::chip(ui, "Center", "Center balance", interactive, false)
                         });
-                        clicked.response.on_hover_text(if self.editing_mix_focus {
-                            "Close the focus step picker"
-                        } else {
-                            "Choose where Game focus and Chat focus jump"
-                        });
-                        if clicked.inner {
-                            self.editing_mix_focus = !self.editing_mix_focus;
+                        center
+                            .response
+                            .on_hover_text("Reset balance to Centered (0)");
+                        if center.inner {
+                            self.set_chat_mix_immediate(CHAT_MIX_CENTER);
                         }
                         let (label, tone) = match current_step {
                             Some(0) if live => (format_chat_mix_step(0), widgets::Tone::Good),
@@ -235,7 +367,7 @@ impl StudioApp {
                         if resp.hovered() {
                             let travel = ui.input(|i| i.raw_scroll_delta.x + i.raw_scroll_delta.y);
                             self.mix_wheel_travel += travel;
-                            if travel != 0.0 && self.mix_wheel_travel.abs() >= MIX_WHEEL_STEP {
+                            if travel != 0.0 && self.mix_wheel_travel.abs() >= WHEEL_STEP {
                                 next_step = (next_step + self.mix_wheel_travel.signum() as i8)
                                     .clamp(CHAT_MIX_STEP_MIN, CHAT_MIX_STEP_MAX);
                                 self.mix_wheel_travel = 0.0;
@@ -320,36 +452,20 @@ impl StudioApp {
                 );
                 p.rect_filled(bar, CornerRadius::same(3), theme::RAISED);
 
-                // Draw all 11 discrete steps (-5..=+5), highlighting center and custom focus positions.
+                // Draw all 11 discrete steps (-5..=+5), highlighting the center.
                 for step in CHAT_MIX_STEP_MIN..=CHAT_MIX_STEP_MAX {
                     let x = step_x(step);
                     let is_center = step == 0;
-                    let is_focus = step == focus.game_focus || step == focus.chat_focus;
-                    let half_h = if is_center {
-                        6.5
-                    } else if is_focus {
-                        5.5
-                    } else {
-                        3.5
-                    };
+                    let half_h = if is_center { 6.5 } else { 3.5 };
                     let tick_color = if is_center {
                         theme::TEXT_SOFT
-                    } else if is_focus {
-                        theme::alpha(theme::ACCENT, if live { 0.85 } else { 0.35 })
                     } else {
                         theme::HOVER
                     };
                     p.vline(
                         x,
                         (track_y - half_h)..=(track_y + half_h),
-                        Stroke::new(
-                            if is_center || is_focus {
-                                1.6_f32
-                            } else {
-                                1.0_f32
-                            },
-                            tick_color,
-                        ),
+                        Stroke::new(if is_center { 1.6_f32 } else { 1.0_f32 }, tick_color),
                     );
                 }
 
@@ -430,115 +546,20 @@ impl StudioApp {
                     });
                 }
 
-                ui.add_space(4.0);
-                let gap = 8.0;
-                let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(70.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.add_enabled_ui(interactive, |ui| {
-                        let game_badge = format!("{}", focus.game_focus);
-                        let game_tip = format!(
-                            "Jump balance to {}",
-                            format_chat_mix_step(focus.game_focus)
-                        );
-                        if mix_preset_button(
-                            ui,
-                            btn_w,
-                            "Game focus",
-                            &game_badge,
-                            live && live_step == Some(focus.game_focus),
-                            &game_tip,
-                        ) {
-                            self.set_chat_mix_immediate(focus.game_focus_raw());
-                        }
-                        if mix_preset_button(
-                            ui,
-                            btn_w,
-                            "Center",
-                            "0",
-                            live && live_step == Some(0),
-                            "Reset balance to Centered (0)",
-                        ) {
-                            self.set_chat_mix_immediate(CHAT_MIX_CENTER);
-                        }
-                        let chat_badge = format!("+{}", focus.chat_focus);
-                        let chat_tip = format!(
-                            "Jump balance to {}",
-                            format_chat_mix_step(focus.chat_focus)
-                        );
-                        if mix_preset_button(
-                            ui,
-                            btn_w,
-                            "Chat focus",
-                            &chat_badge,
-                            live && live_step == Some(focus.chat_focus),
-                            &chat_tip,
-                        ) {
-                            self.set_chat_mix_immediate(focus.chat_focus_raw());
-                        }
-                    });
-                });
-
-                if self.editing_mix_focus {
-                    ui.add_space(6.0);
-                    self.draw_focus_picker(ui, focus);
-                } else {
-                    ui.add_space(3.0);
-                    widgets::note(
-                        ui,
-                        if interactive {
-                            "Drag, scroll, or double-click the slider to center."
-                        } else {
-                            "Connect the headset to adjust balance or playback mute."
-                        },
-                    );
-                }
+                ui.add_space(3.0);
+                let asleep = !self.service_down
+                    && self.state.connection == crate::ipc::ConnectionState::HeadsetSleeping;
+                widgets::note(
+                    ui,
+                    if interactive {
+                        "Drag, scroll, or double-click the slider to center."
+                    } else if asleep {
+                        "Wake the headset to adjust volume, mute or balance."
+                    } else {
+                        "Connect the headset to adjust volume, mute or balance."
+                    },
+                );
             });
-    }
-
-    fn draw_focus_picker(&mut self, ui: &mut Ui, focus: crate::config::ChatMixFocusConfig) {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let label_w = 72.0;
-        let gap = 5.0;
-        let pill_w = ((ui.available_width() - label_w - gap * 5.0) / 5.0).clamp(32.0, 48.0);
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.add_sized(
-                Vec2::new(label_w, 22.0),
-                egui::Label::new(
-                    egui::RichText::new("Game focus")
-                        .font(theme::body(12.0))
-                        .color(theme::TEXT_SOFT),
-                ),
-            );
-            for step in CHAT_MIX_STEP_MIN..=-1 {
-                let text = format!("{step}");
-                let aria = format!("Set Game focus to {step}");
-                if focus_step_pill(ui, pill_w, &text, &aria, focus.game_focus == step) {
-                    self.state.config.chat_mix.game_focus = step;
-                }
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.add_sized(
-                Vec2::new(label_w, 22.0),
-                egui::Label::new(
-                    egui::RichText::new("Chat focus")
-                        .font(theme::body(12.0))
-                        .color(theme::TEXT_SOFT),
-                ),
-            );
-            for step in 1..=CHAT_MIX_STEP_MAX {
-                let text = format!("+{step}");
-                let aria = format!("Set Chat focus to +{step}");
-                if focus_step_pill(ui, pill_w, &text, &aria, focus.chat_focus == step) {
-                    self.state.config.chat_mix.chat_focus = step;
-                }
-            }
-        });
     }
 
     /// Beeps or spoken words for power, mute and low battery, as one compact row.
@@ -577,101 +598,6 @@ impl StudioApp {
             });
         });
     }
-}
-
-fn mix_preset_button(
-    ui: &mut Ui,
-    width: f32,
-    title: &str,
-    badge: &str,
-    active: bool,
-    tip: &str,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
-    let sel = ui.ctx().animate_bool_responsive(resp.id, active);
-    let hover = ui
-        .ctx()
-        .animate_bool_responsive(resp.id.with("hover"), resp.hovered());
-    let base = mix(theme::RAISED, theme::HOVER, hover);
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(10),
-        mix(base, Color32::from_rgb(54, 22, 32), sel),
-    );
-    if sel > 0.01 {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(10),
-            Stroke::new(1.5_f32, theme::alpha(theme::ACCENT, sel)),
-            StrokeKind::Inside,
-        );
-    }
-    let fg = if ui.is_enabled() {
-        mix(theme::TEXT_SOFT, theme::TEXT, sel.max(hover))
-    } else {
-        theme::TEXT_MUTED
-    };
-    let badge_fg = if ui.is_enabled() {
-        mix(theme::TEXT_MUTED, theme::ACCENT, sel)
-    } else {
-        theme::TEXT_MUTED
-    };
-    let title_g = ui
-        .painter()
-        .layout_no_wrap(title.to_owned(), theme::strong(12.5), fg);
-    let badge_g = ui
-        .painter()
-        .layout_no_wrap(badge.to_owned(), theme::strong(11.5), badge_fg);
-    let gap = 5.0;
-    let total_w = title_g.size().x + gap + badge_g.size().x;
-    let x = rect.center().x - total_w * 0.5;
-    let title_w = title_g.size().x;
-    let ty = rect.center().y - title_g.size().y * 0.5;
-    let by = rect.center().y - badge_g.size().y * 0.5;
-    ui.painter().galley(Pos2::new(x, ty), title_g, fg);
-    ui.painter()
-        .galley(Pos2::new(x + title_w + gap, by), badge_g, badge_fg);
-    widgets::focus_ring(ui, &resp, rect, 10);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
-}
-
-fn focus_step_pill(ui: &mut Ui, width: f32, text: &str, aria_label: &str, selected: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
-    resp.widget_info(|| {
-        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, aria_label)
-    });
-    let sel = ui.ctx().animate_bool_responsive(resp.id, selected);
-    let hover = ui
-        .ctx()
-        .animate_bool_responsive(resp.id.with("hover"), resp.hovered());
-    let base = mix(theme::RAISED, theme::HOVER, hover);
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(7),
-        mix(base, Color32::from_rgb(54, 22, 32), sel),
-    );
-    if sel > 0.01 {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            Stroke::new(1.3_f32, theme::alpha(theme::ACCENT, sel)),
-            StrokeKind::Inside,
-        );
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        theme::strong(11.5),
-        mix(theme::TEXT_SOFT, theme::TEXT, sel.max(hover)),
-    );
-    widgets::focus_ring(ui, &resp, rect, 7);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(aria_label)
-        .clicked()
 }
 
 pub(super) fn info_row(ui: &mut Ui, label: &str, value: &str) {

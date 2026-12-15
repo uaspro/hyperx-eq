@@ -246,11 +246,12 @@ struct StudioApp {
     wheel_travel: f32,
     mix_grab_offset: f32,
     mix_wheel_travel: f32,
+    volume_grab_offset: f32,
+    volume_wheel_travel: f32,
     new_preset: Option<String>,
     focus_new_preset: bool,
     import_name: String,
     restarting_station: bool,
-    editing_mix_focus: bool,
     editing_slot_settings: bool,
     confirm_restore_backup: bool,
     button_draft: Option<StationButtonTable>,
@@ -388,11 +389,12 @@ impl StudioApp {
             wheel_travel: 0.0,
             mix_grab_offset: 0.0,
             mix_wheel_travel: 0.0,
+            volume_grab_offset: 0.0,
+            volume_wheel_travel: 0.0,
             new_preset: None,
             focus_new_preset: false,
             import_name: String::new(),
             restarting_station: false,
-            editing_mix_focus: false,
             editing_slot_settings: false,
             confirm_restore_backup: false,
             button_draft: None,
@@ -1492,9 +1494,9 @@ impl StudioApp {
                     }),
             );
             let tip = if let Some(stale) = &stale_hint {
-                format!("Headset gain ({stale})")
+                format!("Headset volume ({stale})")
             } else {
-                "Headset gain, set on the Equalizer page or with the station knob".to_owned()
+                "Headset volume, set on the Headset page or with the station knob".to_owned()
             };
             ui.label(
                 egui::RichText::new(if muted { icon::MUTED } else { icon::VOLUME })

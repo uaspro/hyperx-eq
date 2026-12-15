@@ -2,8 +2,8 @@
 //! station lighting & prompt sound preferences, and HyperX NGENUITY preset importer.
 
 use crate::protocol::{
-    CHAT_MIX_CENTER, CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB,
-    ONBOARD_EQ_SLOT_COUNT, PromptSoundMode, STATION_BUTTON_COUNT, chat_mix_step_to_raw,
+    CHAT_MIX_STEP_MAX, CHAT_MIX_STEP_MIN, MAX_GAIN_DB, MIN_GAIN_DB, ONBOARD_EQ_SLOT_COUNT,
+    PromptSoundMode, STATION_BUTTON_COUNT,
 };
 use crate::shortcuts::GlobalShortcutsConfig;
 use serde::{Deserialize, Serialize};
@@ -416,7 +416,9 @@ impl StationLightingConfig {
 pub const DEFAULT_GAME_FOCUS_STEP: i8 = -3;
 pub const DEFAULT_CHAT_FOCUS_STEP: i8 = 3;
 
-/// User-chosen Game focus and Chat focus jump positions for the Headset balance mixer.
+/// Game focus and Chat focus jump positions of the removed Headset page focus buttons.
+/// Nothing uses them any more; the `[chat_mix]` section is kept so config files keep loading and
+/// round-trip unchanged.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMixFocusConfig {
     /// Step toward Game (`-5..=-1`).
@@ -450,16 +452,6 @@ impl ChatMixFocusConfig {
             game_focus: self.game_focus.clamp(CHAT_MIX_STEP_MIN, -1),
             chat_focus: self.chat_focus.clamp(1, CHAT_MIX_STEP_MAX),
         }
-    }
-
-    pub fn game_focus_raw(self) -> u8 {
-        let step = self.sanitized().game_focus;
-        chat_mix_step_to_raw(step).unwrap_or(CHAT_MIX_CENTER - 3)
-    }
-
-    pub fn chat_focus_raw(self) -> u8 {
-        let step = self.sanitized().chat_focus;
-        chat_mix_step_to_raw(step).unwrap_or(CHAT_MIX_CENTER + 3)
     }
 }
 
@@ -546,7 +538,7 @@ pub struct Config {
     /// Base station LED lighting configuration (volume control circle + 6 individual buttons).
     #[serde(default)]
     pub lighting: StationLightingConfig,
-    /// Custom Game focus and Chat focus positions for the Game/Chat mixer.
+    /// Unused since the focus buttons were removed; still parsed and saved (see the type).
     #[serde(default)]
     pub chat_mix: ChatMixFocusConfig,
     /// Per-slot names, optional desired curves, and indicator colors for onboard slots 1..=3.
@@ -1170,8 +1162,6 @@ mod tests {
         assert_eq!(parsed.chat_mix, ChatMixFocusConfig::default());
         assert_eq!(parsed.chat_mix.game_focus, -3);
         assert_eq!(parsed.chat_mix.chat_focus, 3);
-        assert_eq!(parsed.chat_mix.game_focus_raw(), 125);
-        assert_eq!(parsed.chat_mix.chat_focus_raw(), 131);
 
         let custom = ChatMixFocusConfig {
             game_focus: -5,
@@ -1184,8 +1174,6 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         cfg = toml::from_str(&serialized).unwrap();
         assert_eq!(cfg.chat_mix, custom);
-        assert_eq!(cfg.chat_mix.game_focus_raw(), 123);
-        assert_eq!(cfg.chat_mix.chat_focus_raw(), 130);
 
         let bad = ChatMixFocusConfig {
             game_focus: 2,
@@ -1390,5 +1378,37 @@ mod tests {
                 .key,
             ShortcutKey::M
         );
+    }
+
+    // ---- WP-B: Headset page ----
+
+    #[test]
+    fn configs_with_the_removed_chat_mix_focus_section_still_load_and_keep_it() {
+        // A 1.1.0 config with custom focus steps from the removed Customize picker.
+        let old = r#"
+            enabled = true
+            preset_name = "Flat"
+            onboard_slot = 1
+            gains_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+            [chat_mix]
+            game_focus = -5
+            chat_focus = 2
+        "#;
+        let cfg = Config::from_toml_str(old).unwrap();
+        assert_eq!(cfg.preset_name, "Flat");
+        assert_eq!(cfg.chat_mix.game_focus, -5);
+        assert_eq!(cfg.chat_mix.chat_focus, 2);
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(saved.contains("[chat_mix]"));
+        assert_eq!(Config::from_toml_str(&saved).unwrap(), cfg);
+
+        // Hand-edited values out of range never stop the file from loading.
+        let odd = old
+            .replace("game_focus = -5", "game_focus = 7")
+            .replace("chat_focus = 2", "chat_focus = -9");
+        let cfg = Config::from_toml_str(&odd).unwrap();
+        assert_eq!(cfg.chat_mix.game_focus, -1);
+        assert_eq!(cfg.chat_mix.chat_focus, 1);
     }
 }
