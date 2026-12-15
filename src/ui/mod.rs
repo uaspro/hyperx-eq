@@ -123,6 +123,8 @@ enum WorkerCommand {
     ExportPresetFile { name: String, gains_db: [f32; 10] },
     /// Read Windows' default sound devices (answered by `WorkerEvent::AudioRouting`).
     CheckAudioRouting,
+    /// List the apps with a window open, for per-game slots (answered by `WorkerEvent::WindowApps`).
+    ListWindowApps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +170,8 @@ enum WorkerEvent {
     PresetFile(preset_files::PresetFileOutcome),
     /// How Windows routes sound for the Game/Chat balance.
     AudioRouting(Routing),
+    /// Executable names of the apps with a window open.
+    WindowApps(Vec<String>),
 }
 
 /// The undoable part of the equalizer page, scoped to the slot being edited.
@@ -310,6 +314,8 @@ struct StudioApp {
     audio_routing: Option<Routing>,
     routing_in_flight: bool,
     last_routing_check: f64,
+    /// Open apps for the Slot settings "Add app" list; `None` while they are being listed.
+    window_apps: Option<Vec<String>>,
 
     toast: Option<Toast>,
 }
@@ -475,6 +481,7 @@ impl StudioApp {
             audio_routing: None,
             routing_in_flight: false,
             last_routing_check: f64::NEG_INFINITY,
+            window_apps: None,
             toast: None,
         }
     }
@@ -839,7 +846,8 @@ impl StudioApp {
                 WorkerEvent::Notice(_)
                 | WorkerEvent::StationRestarted(_)
                 | WorkerEvent::PresetFile(_)
-                | WorkerEvent::AudioRouting(_) => None,
+                | WorkerEvent::AudioRouting(_)
+                | WorkerEvent::WindowApps(_) => None,
             };
             match origin {
                 Some(Origin::Apply) => {
@@ -880,6 +888,7 @@ impl StudioApp {
                     self.last_routing_check = self.now;
                     self.audio_routing = Some(routing);
                 }
+                WorkerEvent::WindowApps(apps) => self.window_apps = Some(apps),
                 WorkerEvent::Rejected(text, origin) => {
                     self.confirm_since = None;
                     if let Origin::Audio(field) = origin {
@@ -2025,6 +2034,15 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                 let (tx, ctx) = (tx.clone(), ctx.clone());
                 thread::spawn(move || {
                     let _ = tx.send(WorkerEvent::AudioRouting(crate::audio_routing::check()));
+                    ctx.request_repaint();
+                });
+                continue;
+            }
+            WorkerCommand::ListWindowApps => {
+                // Like the routing read: never queued behind a slow request to the service.
+                let (tx, ctx) = (tx.clone(), ctx.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(WorkerEvent::WindowApps(crate::autoswitch::window_apps()));
                     ctx.request_repaint();
                 });
                 continue;

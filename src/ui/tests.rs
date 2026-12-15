@@ -3231,3 +3231,214 @@ fn the_routing_row_fits_under_the_balance_at_both_window_sizes() {
         }
     }
 }
+
+// ---- WP-I: Per-game slots ----
+
+/// Open apps the window lists for "Add app" (synthetic names).
+const OPEN_APPS: [&str; 3] = ["game.exe", "racer.exe", "voice.exe"];
+
+/// Click "Add app" and answer with `apps`; returns how many lists the window asked for.
+fn add_app_list(rig: &mut Rig, apps: &[&str]) -> usize {
+    let _: Vec<_> = rig.cmds.try_iter().collect();
+    rig.click("Add app");
+    let asked = rig
+        .cmds
+        .try_iter()
+        .filter(|c| matches!(c, WorkerCommand::ListWindowApps))
+        .count();
+    let apps = apps.iter().map(|a| (*a).to_owned()).collect();
+    rig.events.send(WorkerEvent::WindowApps(apps)).unwrap();
+    rig.frames(3);
+    asked
+}
+
+fn apps_switch(rig: &Rig) -> Option<Toggled> {
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Switch slots for apps")
+        .toggled()
+}
+
+fn slot_apps(rig: &Rig, slot: u8) -> Vec<String> {
+    rig.config()
+        .auto_slots
+        .apps_for(slot)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn toast_text(rig: &Rig) -> Option<String> {
+    rig.harness.state().toast.as_ref().map(|t| t.text.clone())
+}
+
+#[test]
+fn slot_settings_add_and_remove_apps_of_the_active_slot_and_save_the_switch() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Slot settings");
+    // Off by default, with no apps.
+    assert_eq!(apps_switch(&rig), Some(Toggled::False));
+    assert!(rig.harness.query_by_label("No apps yet").is_some());
+
+    // "Add app" asks for the open apps once and says so until they arrive.
+    rig.click("Add app");
+    let asked = rig
+        .cmds
+        .try_iter()
+        .filter(|c| matches!(c, WorkerCommand::ListWindowApps))
+        .count();
+    assert_eq!(asked, 1);
+    assert!(rig.harness.query_by_label("Looking for open apps…").is_some());
+    let apps = OPEN_APPS.map(str::to_owned).to_vec();
+    rig.events.send(WorkerEvent::WindowApps(apps)).unwrap();
+    rig.frames(3);
+    rig.click("game.exe");
+    assert_eq!(slot_apps(&rig, 1), ["game.exe"]);
+    assert!(rig.harness.query_by_label("racer.exe").is_none(), "the list closes on a pick");
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].auto_slots.slot_for("game.exe"), Some(1));
+    assert!(!sent[0].auto_slots.enabled);
+    assert_eq!(
+        toast_text(&rig).as_deref(),
+        Some("game.exe added. Turn on Switch slots for apps to use it.")
+    );
+
+    // The switch saves at once.
+    rig.harness
+        .get_by_role_and_label(Role::CheckBox, "Switch slots for apps")
+        .click();
+    rig.frames(3);
+    assert_eq!(apps_switch(&rig), Some(Toggled::True));
+    assert!(rig.applied().last().unwrap().auto_slots.enabled);
+
+    // The list leaves out the apps this slot already has.
+    assert_eq!(add_app_list(&mut rig, &OPEN_APPS), 1);
+    assert!(rig.harness.query_by_label("game.exe").is_none());
+    rig.click("voice.exe");
+    assert_eq!(slot_apps(&rig, 1), ["game.exe", "voice.exe"]);
+    let slot1 = rig.config().slot_name(1);
+    assert_eq!(toast_text(&rig), Some(format!("voice.exe switches to {slot1}")));
+
+    // Remove buttons take one app off.
+    rig.click("Remove game.exe");
+    assert_eq!(slot_apps(&rig, 1), ["voice.exe"]);
+    assert_eq!(rig.applied().last().unwrap().auto_slots.slot_for("game.exe"), None);
+
+    // The drawer shows the active slot's apps; adding one there moves it from its old slot.
+    rig.click("Slot 2");
+    assert!(rig.harness.query_by_label("No apps yet").is_some());
+    assert!(rig.harness.query_by_label("Remove voice.exe").is_none());
+    assert_eq!(add_app_list(&mut rig, &OPEN_APPS), 1);
+    rig.click("voice.exe");
+    assert_eq!(slot_apps(&rig, 2), ["voice.exe"]);
+    assert!(slot_apps(&rig, 1).is_empty());
+
+    // What the daemon saves loads back the same, and a new window shows it.
+    let sent = rig.applied().pop().unwrap();
+    let reloaded = Config::from_toml_str(&toml::to_string_pretty(&sent).unwrap()).unwrap();
+    assert_eq!(reloaded.auto_slots, sent.auto_slots);
+    assert!(reloaded.auto_slots.enabled);
+    assert_eq!(reloaded.auto_slots.slot_for("VOICE.EXE"), Some(2));
+    assert_eq!(reloaded.auto_slots.rules.len(), 1);
+    let mut state = daemon_state();
+    state.config = reloaded;
+    state.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(2);
+    let mut again = Rig::new(DEFAULT_SIZE, state);
+    again.click("Slot settings");
+    assert!(again.harness.query_by_label("Remove voice.exe").is_some());
+    assert_eq!(apps_switch(&again), Some(Toggled::True));
+}
+
+#[test]
+fn the_slot_settings_drawer_with_apps_fits_both_window_sizes() {
+    let mut asleep = daemon_state();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        for (base, mode) in [(daemon_state(), "live"), (asleep.clone(), "asleep")] {
+            let tag = format!("{size:?} reduced_motion={reduced_motion} {mode}");
+            let mut state = base;
+            state.config.auto_slots.enabled = true;
+            state.config.auto_slots.add("game.exe", 1);
+            state.config.auto_slots.add("voice.exe", 1);
+            state.config.auto_slots.add("racer.exe", 2);
+            let mut rig = rig_with_motion(size, state, reduced_motion);
+            rig.click("Slot settings");
+            rig.frames(10);
+            let rect = |rig: &Rig, role: Role, label: &str| {
+                to_rect(rig.harness.get_by_role_and_label(role, label).raw_bounds())
+            };
+
+            // One row between the name and the backup, inside the drawer above the curve.
+            let color = rect(&rig, Role::RadioButton, "Slot color Red");
+            let restore = rect(&rig, Role::Button, "Restore backup");
+            let equalizer = rect(&rig, Role::CheckBox, "Equalizer");
+            let row = [
+                rect(&rig, Role::Button, "Remove game.exe"),
+                rect(&rig, Role::Button, "Remove voice.exe"),
+                rect(&rig, Role::Button, "Add app"),
+                rect(&rig, Role::CheckBox, "Switch slots for apps"),
+            ];
+            for r in row {
+                assert!(r.top() >= color.bottom() && r.bottom() <= restore.top(), "{tag}: {r:?}");
+            }
+            assert!(restore.bottom() < equalizer.top(), "{tag}: {restore:?} {equalizer:?}");
+            assert!(row[0].right() < row[1].left() && row[1].right() < row[2].left(), "{tag}");
+            assert!(row[2].right() < row[3].left(), "{tag}");
+            assert!(rig.harness.query_by_label("Remove racer.exe").is_none(), "{tag}");
+
+            // Every control of the curve card stays inside it and clear of the others.
+            let card = Rect::from_min_max(
+                Pos2::new(18.0 + 264.0 + 16.0 + 18.0, 68.0),
+                Pos2::new(size[0] - 36.0, size[1] - 36.0),
+            );
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [
+                Role::Button,
+                Role::CheckBox,
+                Role::RadioButton,
+                Role::Slider,
+                Role::TextInput,
+            ] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let r = to_rect(node.raw_bounds());
+                    if r.center().x < card.left() || r.top() < 68.0 {
+                        continue;
+                    }
+                    let name = node.label().unwrap_or_default();
+                    assert!(card.expand(0.5).contains_rect(r), "{tag}: {name} leaves the card: {r:?}");
+                    seen.push((name, r.shrink(1.0)));
+                }
+            }
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} {ra:?} overlaps {b} {rb:?}");
+                }
+            }
+            assert!(seen.len() > 20, "{tag}: only {} controls", seen.len());
+            // Screen readers can name every control of the curve card.
+            let unnamed: Vec<String> = rig
+                .harness
+                .query_all(egui_kittest::kittest::By::new().predicate(|node| {
+                    let name = if node.role() == Role::Label {
+                        node.value()
+                    } else {
+                        node.label()
+                    };
+                    (node.is_focusable() || node.is_clickable())
+                        && name.is_none_or(|n| n.trim().is_empty())
+                        && node.raw_bounds().is_some_and(|b| b.x0 as f32 >= card.left() - 0.5)
+                }))
+                .map(|node| format!("{:?} at {:?}", node.role(), node.raw_bounds()))
+                .collect();
+            assert!(unnamed.is_empty(), "{tag}: {unnamed:?}");
+
+            // The app list opens inside the window, even with long names.
+            let long = "a-launcher-with-a-very-long-executable-name-for-testing.exe";
+            add_app_list(&mut rig, &["racer.exe", long, "zeta.exe"]);
+            let window = Rect::from_min_size(Pos2::ZERO, Vec2::from(size));
+            for app in ["racer.exe", long, "zeta.exe"] {
+                let r = to_rect(rig.harness.get_by_label(app).raw_bounds());
+                assert!(window.contains_rect(r), "{tag}: {app} {r:?}");
+            }
+        }
+    }
+}
