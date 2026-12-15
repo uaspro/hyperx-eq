@@ -3442,3 +3442,17 @@ fn the_slot_settings_drawer_with_apps_fits_both_window_sizes() {
         }
     }
 }
+
+// ---- Review wave 2: Re-apply reaches the daemon forced ----
+
+#[test]
+fn re_apply_asks_the_daemon_to_write_the_slot_again_and_apply_does_not() {
+    let force_of = |cmd| match config_request(cmd) {
+        Some(IpcRequest::UpdateConfig { force, config }) => Some((force, *config == Config::default())),
+        _ => None,
+    };
+    // Settings > Troubleshooting > Re-apply EQ now is `--force-apply`: `force: true`.
+    assert_eq!(force_of(WorkerCommand::ReapplyConfig(Box::default())), Some((true, true)));
+    assert_eq!(force_of(WorkerCommand::ApplyConfig(Box::default())), Some((false, true)));
+    assert_eq!(force_of(WorkerCommand::PollState), None);
+}

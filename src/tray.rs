@@ -3055,7 +3055,7 @@ fn sync_auto_slots_hook(ctx: &WindowContext) {
 }
 
 /// What the per-game slot rules need to know: the rules, the slot playing now, and whether the
-/// headset is connected.
+/// headset is connected with EQ on.
 fn auto_slot_view(shared: &SharedState) -> SlotView {
     let st = shared.daemon_state.lock().unwrap();
     SlotView {
@@ -3065,7 +3065,9 @@ fn auto_slot_view(shared: &SharedState) -> SlotView {
             .as_ref()
             .and_then(|p| p.confirmed_active_slot)
             .unwrap_or(st.config.onboard_slot),
-        live: st.connection.audio_is_live(),
+        // With EQ off, selecting another slot would turn EQ back on and write the bypassed
+        // slot's curve back to flash, so per-game slots wait until EQ is on again.
+        live: st.connection.audio_is_live() && st.config.enabled,
     }
 }
 
@@ -4576,10 +4578,12 @@ mod tests {
         let slot = rules.handle(&event, &auto_slot_view(shared))?;
         let worker_shared = Arc::clone(shared);
         let worker = thread::spawn(move || auto_select_slot(&worker_shared, slot));
+        let deadline = Instant::now() + Duration::from_secs(5);
         let pending = loop {
             if let Some(pending) = shared.pending_profile.lock().unwrap().take() {
                 break pending;
             }
+            assert!(Instant::now() < deadline, "the switch was refused, not queued");
             thread::sleep(Duration::from_millis(5));
         };
         assert!(
@@ -4657,6 +4661,37 @@ mod tests {
         assert_eq!((view.current, view.live), (1, true));
         assert_eq!(AutoSwitch::default().handle(&game_in_front(4100), &view), None);
         assert!(shared.pending_profile.lock().unwrap().is_none());
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
+    }
+
+    // ---- Review wave 2: per-game slots and EQ off ----
+
+    #[test]
+    fn per_game_slots_leave_the_slot_alone_while_eq_is_off() {
+        // With EQ off the active slot is flat; selecting another slot would turn EQ back on and
+        // write the flat slot's curve back to flash, so a game in front switches nothing.
+        for connection in [ConnectionState::Bypassed, ConnectionState::Active] {
+            let shared = shared_with_game_rule(connection);
+            shared.daemon_state.lock().unwrap().config.enabled = false;
+            let mut rules = AutoSwitch::default();
+            assert_eq!(auto_step(&shared, &mut rules, game_in_front(4100)), None, "{connection:?}");
+            assert!(shared.pending_profile.lock().unwrap().is_none());
+            unsafe { CloseHandle(shared.wake_event as HANDLE) };
+        }
+
+        // EQ turned off while the game plays its slot: its exit restores nothing either.
+        let shared = shared_with_game_rule(ConnectionState::Active);
+        let mut rules = AutoSwitch::default();
+        assert_eq!(auto_step(&shared, &mut rules, game_in_front(4100)), Some(2));
+        shared.daemon_state.lock().unwrap().config.enabled = false;
+        assert_eq!(auto_step(&shared, &mut rules, Event::Exited { pid: 4100 }), None);
+        // EQ on again, on Slot 1: the game coming to the front switches as before.
+        {
+            let mut st = shared.daemon_state.lock().unwrap();
+            st.config.enabled = true;
+            st.onboard_profiles.as_mut().unwrap().confirmed_active_slot = Some(1);
+        }
+        assert_eq!(auto_step(&shared, &mut rules, game_in_front(4101)), Some(2));
         unsafe { CloseHandle(shared.wake_event as HANDLE) };
     }
 }

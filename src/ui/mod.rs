@@ -1900,24 +1900,27 @@ impl StudioApp {
     }
 }
 
+/// The request for Apply or Re-apply of `config`. Re-apply (`force`, like `--force-apply`) writes
+/// the active slot again even if it already matches.
+fn config_request(cmd: WorkerCommand) -> Option<IpcRequest> {
+    let (config, force) = match cmd {
+        WorkerCommand::ApplyConfig(config) => (config, false),
+        WorkerCommand::ReapplyConfig(config) => (config, true),
+        _ => return None,
+    };
+    Some(IpcRequest::UpdateConfig { config, force })
+}
+
 fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::Context) {
     while let Ok(cmd) = rx.recv() {
         let (req, origin) = match cmd {
             WorkerCommand::PollState => (IpcRequest::GetState, Origin::Poll),
-            WorkerCommand::ApplyConfig(config) => (
-                IpcRequest::UpdateConfig {
-                    config,
-                    force: false,
-                },
-                Origin::Apply,
-            ),
-            WorkerCommand::ReapplyConfig(config) => (
-                IpcRequest::UpdateConfig {
-                    config,
-                    force: true,
-                },
-                Origin::Apply,
-            ),
+            cmd @ (WorkerCommand::ApplyConfig(_) | WorkerCommand::ReapplyConfig(_)) => {
+                let Some(req) = config_request(cmd) else {
+                    continue;
+                };
+                (req, Origin::Apply)
+            }
             WorkerCommand::SelectSlot(slot) => (IpcRequest::SelectSlot { slot }, Origin::Profile),
             WorkerCommand::WriteSlot {
                 slot,

@@ -32,7 +32,7 @@ Your EQ is saved to the headset's own DSP chip, and sound goes straight through 
 <td width="50%" valign="top">
 
 ### 🎚️ Easy to use
-Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-in preset. Keep three sounds in the headset's EQ slots and switch between them with the wheel on the base station. Works with screen readers such as Narrator and NVDA.
+Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-in preset. Share a preset as a small file, or import an AutoEQ GraphicEQ file made for your headphones. Keep three sounds in the headset's EQ slots and switch between them with the wheel on the base station, or let a game switch to its own slot while it's in front. Works with screen readers such as Narrator and NVDA.
 
 </td>
 </tr>
@@ -40,7 +40,7 @@ Drag a point on the curve, scroll to fine-tune, undo and redo, or pick a built-i
 <td valign="top">
 
 ### 💡 Your station, your way
-Pick a color and effect for the volume ring and each of the six keys. **Stealth** keeps the station dark until something needs you: a muted mic, low battery, or a volume or game/chat change. **Off** keeps it fully dark. Press ▶ next to any alert to try it on the station.
+Pick a color and effect for the volume ring and each of the six keys. **Stealth** keeps the station dark until something needs you: a muted mic, low battery, a dropped headset, or a volume change. If every alert is off, your first switch to Stealth turns these on. The mic-mute light finds the key that mutes your mic, even after you remap the keys. **Off** keeps it fully dark. Press ▶ next to any alert to try it on the station.
 
 </td>
 <td valign="top">
@@ -54,13 +54,13 @@ Give each station key its own tap, double-tap, and hold action: mic, game/chat m
 <td valign="top">
 
 ### 🎙️ Everything at a glance
-Set the volume and game/chat balance and check the battery, plus microphone mute, gain, and sidetone, all on one page. Optional PC shortcuts switch EQ slots, the mix, or your mic from anywhere.
+Set the volume and game/chat balance, see the battery and about how long it will last, plus microphone mute, gain, and sidetone, all on one page. It also checks that Windows plays sound on the headset's Game device and sends calls to its Chat device, which the balance needs. The tray icon shows the charge, and a Windows notification tells you once when it runs low. Optional PC shortcuts switch EQ slots, the mix, or your mic from anywhere.
 
 </td>
 <td valign="top">
 
 ### 🪶 Featherweight
-One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window frees all its GPU memory. Nothing else to install: no services, no drivers, no .NET runtime.
+One ~5 MB executable. It sits in the tray at 0% CPU, and closing the window frees all its GPU memory. Nothing else to install: no services, no drivers, no .NET runtime.
 
 </td>
 </tr>
@@ -68,13 +68,13 @@ One ~4 MB executable. It sits in the tray at 0% CPU, and closing the window free
 <td valign="top">
 
 ### 🛡️ Built to be reliable
-Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed: once you let go of a point, or once you stop scrolling. If the base station ever stops responding after the PC sleeps, restart it from the app instead of replugging it.
+Reconnects on its own and keeps running at full speed when the PC is busy. Edits made while the headset sleeps are applied when it wakes up, and it only writes to the headset's memory when something actually changed: once you let go of a point, or once you stop scrolling. If the base station ever stops responding after the PC sleeps, restart it from **Settings > Troubleshooting** instead of replugging it. The same section can write the EQ again and open the log file.
 
 </td>
 <td valign="top">
 
 ### 🔒 Private and open
-No account, no internet access, no telemetry. To check for updates, **Release notes** in **Settings** opens the releases page in your browser. MIT licensed, and you can bring your NGENUITY presets with you.
+No account, no internet access, no telemetry. To check for updates, **Release notes** in **Settings** opens the releases page in your browser. MIT licensed, and you can bring your NGENUITY presets with you: pick one from the list in **Settings**.
 
 </td>
 </tr>
@@ -142,7 +142,7 @@ $app = "$env:LOCALAPPDATA\hyperx-eq\hyperx-eq.exe"
 & $app --version                            # Show the app version
 ```
 
-While the tray app is running, headset commands go through it, and `--status` shows what it last read from the headset. Without it, they talk to the headset directly. A command that fails prints why and exits with a non-zero code.
+While the tray app is running, headset commands go through it, and `--status` shows what it last read from the headset. Without it, they talk to the headset directly. A command that fails prints why and exits with a non-zero code. Like the app, the first `--lights stealth` turns on the recommended alerts if every alert is off.
 
 </details>
 
@@ -157,14 +157,26 @@ onboard_slot = 1
 gains_db = [7.5, 5.8, 2.8, 0.2, 0.4, 1.2, 2.8, 5.0, 5.2, 6.8]   # 32 Hz to 16 kHz, ±8 dB
 prevent_clipping = true      # lower what is written so the loudest band sits at 0 dB
 lock_active_profile = false  # true turns the station wheel back to this slot
+low_battery_notification = true  # false skips the Windows notification when the battery runs low
 
 [lighting]
 all_lights_enabled = true    # false turns off every light on the base station
 stealth_mode = false         # true keeps the station dark until an alert lights it
-volume_display = true        # while dark, still show volume changes on the ring for 2 s
+volume_display = false       # true still shows volume changes on the ring for 2 s while dark
+
+[lighting.indicators]
+mic_mute = true              # a station key turns red while the mic is muted
+mic_mute_key = 0             # 0 picks the key that mutes the mic; 1 to 6 fixes the key
+
+[auto_slots]
+enabled = false              # true switches to an app's slot while that app is in front
+
+[[auto_slots.rules]]
+exe = "game.exe"
+slot = 2
 ```
 
-The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were. A config file from version 1.1.0 or older has no `prevent_clipping` line and loads with it off, so your sound stays as loud as before until you turn it on. `lock_active_profile` can only be set here.
+The ten bands are `32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` Hz, adjustable in 0.1 dB steps. When the app switches the active EQ slot, it keeps your volume, mute, sidetone, and game/chat mix as they were. A config file from version 1.1.0 or older has no `prevent_clipping` line and loads with it off, so your sound stays as loud as before until you turn it on. It keeps its alerts as they were, its `mic_mute_key = 4` (that version's default, which is Playback mute on a factory station) counts as `0` unless Key 4 has a mic action, a preset named `Harman Reference` is now called `Balanced`, and per-game slots stay off. `lock_active_profile` can only be set here.
 
 </details>
 

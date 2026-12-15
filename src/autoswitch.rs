@@ -132,7 +132,7 @@ pub struct SlotView {
     pub settings: AutoSlotsConfig,
     /// The slot the headset plays now.
     pub current: u8,
-    /// The headset is connected; nothing switches without it.
+    /// The headset is connected and EQ is on; nothing switches otherwise.
     pub live: bool,
 }
 

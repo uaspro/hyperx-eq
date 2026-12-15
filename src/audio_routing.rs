@@ -460,7 +460,8 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{E_FAIL, RPC_E_CHANGED_MODE};
 
-    // The playback devices of the PC this was built on, read from Windows on 2026-12-15.
+    // Made-up playback devices shaped like the ones Windows lists: the headset's device and
+    // adapter names are the real ones, every endpoint id and the other devices are synthetic.
     const GAME: &str = "{0.0.0.00000000}.{a1b2c3d4-0000-4000-8000-000000000001}";
     const CHAT: &str = "{0.0.0.00000000}.{a1b2c3d4-0000-4000-8000-000000000002}";
     const SPEAKERS: &str = "{0.0.0.00000000}.{a1b2c3d4-0000-4000-8000-000000000003}";
