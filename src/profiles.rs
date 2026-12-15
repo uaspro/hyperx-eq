@@ -18,10 +18,15 @@ use crate::protocol::{
     DeviceInfo, GenericAudioSettings, MAX_GAIN_DB, MIN_GAIN_DB, MIN_HW_EQ_MCU_FW,
     ONBOARD_EQ_SLOT_COUNT, OnboardEqSlot, gains_to_wire_bands,
 };
+use crate::log_info;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Quiet time before an EQ change is written to the headset's flash: scroll and keyboard curve
+/// edits in the window, EQ on/off toggles in the daemon.
+pub const WRITE_SETTLE: Duration = Duration::from_millis(750);
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 const DEVICE_FINGERPRINT_PREFIX: &str = "hyperx-alpha2-wireless:";
@@ -321,6 +326,8 @@ pub struct RestoreOutcome {
     pub audio: GenericAudioSettings,
     pub restored_slots: [Option<OnboardEqSlot>; ONBOARD_EQ_SLOT_COUNT],
     pub slots_written: u8,
+    /// The slots that were actually rewritten, in write order.
+    pub written_slots: Vec<u8>,
     pub slot_switched: bool,
 }
 
@@ -352,6 +359,7 @@ pub fn restore_backup_data<T: HidTransport>(
 
     let mut restored_slots = [None, None, None];
     let mut slots_written = 0u8;
+    let mut written_slots = Vec::new();
     for entry in &backup.slots {
         let desired = gains_to_wire_bands(&entry.gains_db);
         let (slot, written) = write_onboard_slot_bands_with_delay(
@@ -365,6 +373,7 @@ pub fn restore_backup_data<T: HidTransport>(
         restored_slots[entry.index as usize - 1] = Some(slot);
         if written {
             slots_written += 1;
+            written_slots.push(entry.index);
         }
     }
 
@@ -376,6 +385,7 @@ pub fn restore_backup_data<T: HidTransport>(
         audio: confirmed_audio,
         restored_slots,
         slots_written,
+        written_slots,
         slot_switched,
     })
 }
@@ -428,6 +438,14 @@ pub struct ProfileSyncController {
     pending_writes: [Option<PendingSlotWrite>; ONBOARD_EQ_SLOT_COUNT],
     backup: Option<OnboardBackupInfo>,
     write_block_reason: Option<String>,
+    /// How long an EQ on/off change waits before its slot write (zero writes at once).
+    toggle_settle: Duration,
+    /// The `enabled` value the last sync saw, to notice EQ on/off toggles.
+    seen_enabled: Option<bool>,
+    /// EQ on/off writes wait until this moment, so a toggle and its undo write nothing.
+    toggle_hold_until: Option<Instant>,
+    /// Slot writes the headset confirmed since this controller started.
+    flash_writes: u64,
 }
 
 impl Default for ProfileSyncController {
@@ -438,9 +456,13 @@ impl Default for ProfileSyncController {
 
 impl ProfileSyncController {
     pub fn new() -> Self {
-        Self::with_poll_delay(Duration::from_millis(120))
+        Self {
+            toggle_settle: WRITE_SETTLE,
+            ..Self::with_poll_delay(Duration::from_millis(120))
+        }
     }
 
+    /// A controller with the given readback delay that writes EQ on/off changes at once.
     pub fn with_poll_delay(poll_delay: Duration) -> Self {
         Self {
             poll_delay,
@@ -458,6 +480,10 @@ impl ProfileSyncController {
             pending_writes: [None, None, None],
             backup: None,
             write_block_reason: None,
+            toggle_settle: Duration::ZERO,
+            seen_enabled: None,
+            toggle_hold_until: None,
+            flash_writes: 0,
         }
     }
 
@@ -477,6 +503,8 @@ impl ProfileSyncController {
             self.backup = None;
             self.bypassed_slot = None;
             self.pending_writes = [None, None, None];
+            self.seen_enabled = None;
+            self.toggle_hold_until = None;
         }
     }
 
@@ -492,6 +520,20 @@ impl ProfileSyncController {
 
     pub fn has_pending_writes(&self) -> bool {
         self.pending_writes.iter().any(Option::is_some)
+    }
+
+    /// When an EQ on/off change that is waiting out its settle window may be written. The
+    /// caller syncs again at that moment; the time can already be past.
+    pub fn write_hold_deadline(&self) -> Option<Instant> {
+        self.toggle_hold_until
+    }
+
+    fn record_flash_write(&mut self, slot: u8) {
+        self.flash_writes += 1;
+        log_info!(
+            "Slot {slot} written (flash write #{} this session)",
+            self.flash_writes
+        );
     }
 
     pub fn all_slots_validated(&self) -> bool {
@@ -758,6 +800,9 @@ impl ProfileSyncController {
             hardware_gains_db: Some(gains),
             error: None,
         };
+        if written {
+            self.record_flash_write(target_slot);
+        }
         Ok(written)
     }
 
@@ -800,6 +845,8 @@ impl ProfileSyncController {
     /// - Applies any queued slot writes to their exact intended slots only.
     /// - Never writes defaults over unmanaged slots (`gains_db: None`).
     /// - Preserves stored curves during bypass and never leaks a flat curve to another slot.
+    /// - Holds EQ on/off writes until the toggle settle window has passed, so the final state of
+    ///   the window is written and off→on writes nothing. `force` writes at once.
     pub fn sync<T: HidTransport>(
         &mut self,
         dev: &mut T,
@@ -815,6 +862,16 @@ impl ProfileSyncController {
                 min_required: MIN_HW_EQ_MCU_FW,
             });
         }
+
+        let now = Instant::now();
+        if self.seen_enabled.is_some_and(|seen| seen != cfg.enabled) {
+            self.toggle_hold_until = Some(now + self.toggle_settle);
+        }
+        self.seen_enabled = Some(cfg.enabled);
+        if force || self.toggle_hold_until.is_some_and(|until| now >= until) {
+            self.toggle_hold_until = None;
+        }
+        let hold_toggle = self.toggle_hold_until.is_some();
 
         let led_brightness = query_led_brightness(dev);
         let rf_connected = query_rf_connected(dev)?;
@@ -949,14 +1006,16 @@ impl ProfileSyncController {
                 cfg.enabled = true;
                 config_changed = true;
             }
-            bands_written += self.restore_bypassed_slot_if_needed(
-                dev,
-                cfg,
-                info,
-                backup_dir,
-                hw_active,
-                target_slot,
-            )?;
+            if !hold_toggle {
+                bands_written += self.restore_bypassed_slot_if_needed(
+                    dev,
+                    cfg,
+                    info,
+                    backup_dir,
+                    hw_active,
+                    target_slot,
+                )?;
+            }
         }
 
         // 5. Switch active hardware index ONLY when needed (0 flash writes).
@@ -985,7 +1044,7 @@ impl ProfileSyncController {
         }
 
         // 7. Apply active-slot bypass or forced write ONLY to the active slot, after backup.
-        if all_valid && (1..=self.supported_slots).contains(&confirmed_slot) {
+        if all_valid && !hold_toggle && (1..=self.supported_slots).contains(&confirmed_slot) {
             if !cfg.enabled {
                 // Preserve real curve in config before writing flat 0 dB to this slot only.
                 if cfg.slot_desired_gains(confirmed_slot).is_none()
@@ -1047,6 +1106,8 @@ impl ProfileSyncController {
             .contains(&confirmed_slot)
             .then(|| self.validated_slots[confirmed_slot as usize - 1].clone())
             .flatten();
+        // A slot switch can turn EQ back on; that is not a toggle to wait for.
+        self.seen_enabled = Some(cfg.enabled);
         let profiles = self.state_snapshot(cfg, true);
 
         Ok(ProfileSyncOutcome {
@@ -1126,6 +1187,23 @@ impl ProfileSyncController {
         Ok(outcome)
     }
 
+    /// Write whatever is still waiting (an EQ on/off change in its settle window, queued slot
+    /// writes) right away, for example before the daemon quits. `None` when nothing waits.
+    pub fn flush_pending<T: HidTransport>(
+        &mut self,
+        dev: &mut T,
+        cfg: &mut Config,
+        info: &DeviceInfo,
+        backup_dir: &Path,
+    ) -> Result<Option<ProfileSyncOutcome>, EngineError> {
+        if self.toggle_hold_until.is_none() && !self.has_pending_writes() {
+            return Ok(None);
+        }
+        self.toggle_hold_until = None;
+        self.seen_enabled = Some(cfg.enabled);
+        self.sync(dev, cfg, info, backup_dir, false, None).map(Some)
+    }
+
     /// Deliberately restore the saved per-device pre-overwrite backup to the connected headset.
     pub fn restore_backup<T: HidTransport>(
         &mut self,
@@ -1136,8 +1214,12 @@ impl ProfileSyncController {
     ) -> Result<RestoreOutcome, EngineError> {
         let outcome =
             restore_device_backup(dev, backup_dir, info, cfg.with_depop, self.poll_delay)?;
+        for &slot in &outcome.written_slots {
+            self.record_flash_write(slot);
+        }
         self.pending_writes = [None, None, None];
         self.bypassed_slot = None;
+        self.toggle_hold_until = None;
         self.write_block_reason = None;
         self.backup = Some(outcome.backup.clone());
         self.supported_slots = outcome.backup.slot_count;
@@ -1159,6 +1241,7 @@ impl ProfileSyncController {
             }
         }
         cfg.enabled = true;
+        self.seen_enabled = Some(true);
         let active = outcome.audio.playback_eq_index;
         let active_gains = outcome.restored_slots[active as usize - 1]
             .as_ref()
@@ -1921,6 +2004,167 @@ mod tests {
         assert!(matches!(err, EngineError::UnsupportedFirmware { .. }));
         assert!(dev.eq_writes.is_empty());
         assert!(dev.audio_writes.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- WP-C: Flash-write throttle ----
+
+    #[test]
+    fn eq_off_and_on_inside_the_settle_window_writes_nothing_and_the_final_state_wins() {
+        let dir = temp_backup_dir("toggle-settle");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-TOGGLE", CURVE_A, CURVE_B, CURVE_C, 1);
+        let mut cfg = Config::default();
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        ctrl.toggle_settle = Duration::from_millis(80);
+        let info = dev.info.clone();
+        let settle = || std::thread::sleep(Duration::from_millis(120));
+
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(ctrl.write_hold_deadline(), None);
+
+        // Off, then on again inside the window: nothing is written, before or after it ends.
+        cfg.enabled = false;
+        let off = ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(off.bands_written, 0);
+        assert!(ctrl.write_hold_deadline().is_some());
+        cfg.enabled = true;
+        let on = ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(on.bands_written, 0);
+        settle();
+        let settled = ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(settled.bands_written, 0);
+        assert_eq!(ctrl.write_hold_deadline(), None);
+        assert!(dev.eq_writes.is_empty());
+        assert_eq!(dev.slots[0].gains_db(), CURVE_A);
+        assert_eq!(ctrl.flash_writes, 0);
+
+        // Off on its own is written once the window has passed: one flat write, active slot only.
+        cfg.enabled = false;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert!(dev.eq_writes.is_empty());
+        settle();
+        let bypassed = ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(bypassed.bands_written, 1);
+        assert_eq!(dev.eq_writes, vec![1]);
+        assert_eq!(dev.slots[0].gains_db(), [0.0; 10]);
+        assert_eq!(bypassed.profiles.slots[0].status, SlotSyncStatus::Bypassed);
+        assert_eq!(ctrl.flash_writes, 1);
+
+        // On and off again while bypassed leaves the flat slot alone.
+        cfg.enabled = true;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        cfg.enabled = false;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        settle();
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![1]);
+        assert_eq!(ctrl.flash_writes, 1);
+
+        // On: the stored curve comes back with one write once the window has passed.
+        cfg.enabled = true;
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![1]);
+        settle();
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![1, 1]);
+        assert_eq!(dev.slots[0].gains_db(), CURVE_A);
+        assert_eq!(ctrl.flash_writes, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_daemon_waits_750_ms_for_eq_toggles_and_flushes_a_waiting_one_before_quitting() {
+        assert_eq!(WRITE_SETTLE, Duration::from_millis(750));
+        assert_eq!(ProfileSyncController::new().toggle_settle, WRITE_SETTLE);
+
+        let dir = temp_backup_dir("toggle-flush");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-FLUSH", CURVE_A, CURVE_B, CURVE_C, 1);
+        let mut cfg = Config::default();
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        ctrl.toggle_settle = WRITE_SETTLE;
+        let info = dev.info.clone();
+
+        // Nothing waits, so quitting writes nothing.
+        assert!(
+            ctrl.flush_pending(&mut dev, &mut cfg, &info, &dir)
+                .unwrap()
+                .is_none()
+        );
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+
+        cfg.enabled = false;
+        let before = Instant::now();
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        let deadline = ctrl.write_hold_deadline().unwrap();
+        assert!(deadline >= before + WRITE_SETTLE);
+        assert!(deadline <= Instant::now() + WRITE_SETTLE);
+        assert!(dev.eq_writes.is_empty());
+
+        let flushed = ctrl
+            .flush_pending(&mut dev, &mut cfg, &info, &dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(flushed.bands_written, 1);
+        assert_eq!(dev.eq_writes, vec![1]);
+        assert_eq!(dev.slots[0].gains_db(), [0.0; 10]);
+        assert_eq!(ctrl.write_hold_deadline(), None);
+        assert_eq!(ctrl.flash_writes, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_writes_to_one_slot_coalesce_and_the_counter_counts_only_real_writes() {
+        let dir = temp_backup_dir("coalesce-count");
+        let mut dev = FakeHeadset::with_three_curves("UNIT-COUNT", CURVE_A, CURVE_B, CURVE_C, 1);
+        let mut cfg = Config::default();
+        let mut ctrl = ProfileSyncController::with_poll_delay(Duration::ZERO);
+        let info = dev.info.clone();
+
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(ctrl.flash_writes, 0);
+
+        // Five edits to slot 2 arrive before the daemon writes: one write of the latest curve.
+        let mut latest = CURVE_B;
+        for step in 1..=5 {
+            latest = CURVE_B.map(|g| g + step as f32 * 0.5);
+            ctrl.queue_slot_write(PendingSlotWrite {
+                slot: 2,
+                name: "Tuned".to_owned(),
+                gains_db: latest,
+                force: false,
+            });
+        }
+        let out = ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(out.bands_written, 1);
+        assert_eq!(dev.eq_writes, vec![2]);
+        assert_eq!(dev.slots[1].gains_db(), latest);
+        assert_eq!(cfg.slot_desired_gains(2), Some(latest));
+        assert_eq!(ctrl.flash_writes, 1);
+
+        // The same curve again needs no write, so the counter stays.
+        ctrl.queue_slot_write(PendingSlotWrite {
+            slot: 2,
+            name: "Tuned".to_owned(),
+            gains_db: latest,
+            force: false,
+        });
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, false, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![2]);
+        assert_eq!(ctrl.flash_writes, 1);
+
+        // A forced re-apply rewrites the active slot: a real write, counted.
+        ctrl.sync(&mut dev, &mut cfg, &info, &dir, true, None).unwrap();
+        assert_eq!(dev.eq_writes, vec![2, 1]);
+        assert_eq!(ctrl.flash_writes, 2);
+
+        // Restoring the backup rewrites only slot 2; slots 1 and 3 still match it.
+        let restored = ctrl.restore_backup(&mut dev, &mut cfg, &info, &dir).unwrap();
+        assert_eq!(restored.written_slots, vec![2]);
+        assert_eq!(dev.eq_writes, vec![2, 1, 2]);
+        assert_eq!(ctrl.flash_writes, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -50,6 +50,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const WINDOW_TITLE: &str = "HyperX EQ — Cloud Alpha 2 Wireless";
 
 const SYNC_DEBOUNCE: f64 = 0.11;
+/// Curve edits are flash writes: a drag is sent on release, scroll and arrow keys after a pause.
+const CURVE_SETTLE: f64 = crate::profiles::WRITE_SETTLE.as_secs_f64();
+/// How long a closing window waits for its last request to reach the background service.
+const EXIT_SYNC_LIMIT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: f64 = 0.65;
 const POLL_INTERVAL_SYNCING: f64 = 0.12;
 /// The daemon may briefly report the previous config while it is still writing a new one.
@@ -209,6 +213,10 @@ struct StudioApp {
     // Sync with the daemon
     dirty_since: Option<f64>,
     dirty_slot: Option<u8>,
+    /// The waiting edit changes a slot curve, so it follows `CURVE_SETTLE`.
+    dirty_curve: bool,
+    /// The pending undo or redo came from the keyboard.
+    step_from_keys: bool,
     pending_applies: usize,
     profile_in_flight: usize,
     buttons_in_flight: usize,
@@ -281,16 +289,20 @@ pub fn run_ui_window() -> Result<(), String> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let (worker_done_tx, worker_done) = mpsc::channel::<()>();
+    let result = eframe::run_native(
         "HyperX EQ",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             tint_title_bar();
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (evt_tx, evt_rx) = mpsc::channel();
             let ctx = cc.egui_ctx.clone();
             let state = initial_state();
-            thread::spawn(move || ipc_worker(cmd_rx, evt_tx, ctx));
+            thread::spawn(move || {
+                ipc_worker(cmd_rx, evt_tx, ctx);
+                drop(worker_done_tx);
+            });
             Ok(Box::new(StudioApp::new(
                 &cc.egui_ctx,
                 state,
@@ -300,7 +312,10 @@ pub fn run_ui_window() -> Result<(), String> {
             )))
         }),
     )
-    .map_err(|e| format!("UI failed to start: {e}"))
+    .map_err(|e| format!("UI failed to start: {e}"));
+    // The window is gone, but an edit it flushed on close may still be on its way.
+    let _ = worker_done.recv_timeout(EXIT_SYNC_LIMIT);
+    result
 }
 
 fn initial_state() -> DaemonState {
@@ -356,6 +371,8 @@ impl StudioApp {
             mix: Spring::at(0.5),
             dirty_since: None,
             dirty_slot: None,
+            dirty_curve: false,
+            step_from_keys: false,
             pending_applies: 0,
             profile_in_flight: 0,
             buttons_in_flight: 0,
@@ -1024,10 +1041,15 @@ impl StudioApp {
         }
         self.handle_events();
 
-        if self
-            .dirty_since
-            .is_some_and(|at| released || now - at >= SYNC_DEBOUNCE)
-        {
+        // A held pointer is a drag in progress: a curve edit waits for its release.
+        let held = ctx.input(|i| i.pointer.any_down());
+        if self.dirty_since.is_some_and(|at| {
+            if self.dirty_curve {
+                released || (!held && now - at >= CURVE_SETTLE)
+            } else {
+                released || now - at >= SYNC_DEBOUNCE
+            }
+        }) {
             self.flush();
         }
         if !self.connected() {
@@ -1169,8 +1191,10 @@ impl StudioApp {
         };
         if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
             self.pending_step = Some(HistoryStep::Redo);
+            self.step_from_keys = true;
         } else if hit(Modifiers::COMMAND, Key::Z) {
             self.pending_step = Some(HistoryStep::Undo);
+            self.step_from_keys = true;
         }
         if hit(Modifiers::COMMAND, Key::S)
             && self.page == Page::Equalizer
@@ -1195,6 +1219,7 @@ impl StudioApp {
                 let held = ctx.input(|i| i.pointer.any_down());
                 let in_gesture = held || ctx.input(|i| i.pointer.any_released());
                 let source = self.edit_source(in_gesture.then_some(self.gesture));
+                let curve_edit = changes_slot_curve(&before, &self.state.config);
                 let eq_before = EqSnapshot::of(&before);
                 if eq_before != EqSnapshot::of(&self.state.config) {
                     let idx =
@@ -1208,6 +1233,8 @@ impl StudioApp {
                 }
                 self.last_local_edit = self.now;
                 if held || self.edit_tag.is_some() {
+                    self.dirty_curve =
+                        curve_edit || (self.dirty_since.is_some() && self.dirty_curve);
                     self.dirty_since = Some(self.now);
                     self.dirty_slot = Some(self.state.config.onboard_slot);
                 } else {
@@ -1242,6 +1269,8 @@ impl StudioApp {
     }
 
     fn apply_history(&mut self, step: HistoryStep) {
+        let from_keys = std::mem::take(&mut self.step_from_keys);
+        let gains_before = self.state.config.gains_db;
         let changed = match self.page {
             Page::Equalizer => {
                 let current = EqSnapshot::of(&self.state.config);
@@ -1266,7 +1295,14 @@ impl StudioApp {
                 self.toast = None;
             }
             self.last_local_edit = self.now;
-            self.flush();
+            if from_keys && self.state.config.gains_db != gains_before {
+                // Repeated Ctrl+Z is a keyboard curve edit: write once it settles.
+                self.dirty_curve = true;
+                self.dirty_since = Some(self.now);
+                self.dirty_slot = Some(self.state.config.onboard_slot);
+            } else {
+                self.flush();
+            }
         }
     }
 
@@ -1349,6 +1385,13 @@ impl eframe::App for StudioApp {
             });
         self.draw_toast(ctx);
         self.commit_changes(ctx, before);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A curve edit still waiting for its pause goes out now, to the slot it was made on.
+        if self.dirty_since.is_some() || self.unsent {
+            self.flush();
+        }
     }
 }
 
@@ -1853,9 +1896,7 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     let _ = tx.send(WorkerEvent::State(st, Origin::Poll));
                 }
                 let result = outcome.map(|o| o.message().to_owned());
-                if tx.send(WorkerEvent::StationRestarted(result)).is_err() {
-                    return;
-                }
+                let _ = tx.send(WorkerEvent::StationRestarted(result));
                 ctx.request_repaint();
                 continue;
             }
@@ -1917,11 +1958,18 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
             }
             Err(_) => WorkerEvent::Unreachable(origin),
         };
-        if tx.send(evt).is_err() {
-            return;
-        }
+        // Once the window has closed nobody reads replies, but queued requests still go out;
+        // the loop ends when the window's sender is gone and the queue is empty.
+        let _ = tx.send(evt);
         ctx.request_repaint();
     }
+}
+
+/// True when an edit changes a curve the daemon writes to an onboard slot (a flash write).
+fn changes_slot_curve(before: &Config, after: &Config) -> bool {
+    after.gains_db != before.gains_db
+        || (1..=ONBOARD_EQ_SLOT_COUNT as u8)
+            .any(|slot| after.slot_desired_gains(slot) != before.slot_desired_gains(slot))
 }
 
 /// Format elapsed time since the last verified sync as a concise human-readable age.

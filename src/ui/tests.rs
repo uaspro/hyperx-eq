@@ -2029,3 +2029,218 @@ mod headset_page {
         }
     }
 }
+
+// ---- WP-C: Flash-write throttle ----
+
+/// One wheel notch over the band labelled `band`, in a single frame.
+fn wheel_notch(rig: &mut Rig, band: &str) {
+    let pos = to_rect(rig.harness.get_by_label(band).raw_bounds()).center();
+    let events = &mut rig.harness.input_mut().events;
+    events.push(egui::Event::PointerMoved(pos));
+    events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+    });
+    rig.frames(1);
+}
+
+/// Commands sent to the daemon since the last call, without the background polls.
+fn sent_commands(rig: &Rig) -> Vec<WorkerCommand> {
+    rig.cmds
+        .try_iter()
+        .filter(|c| !matches!(c, WorkerCommand::PollState))
+        .collect()
+}
+
+#[test]
+fn a_band_drag_is_written_once_on_release_even_after_long_pauses() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let band = to_rect(rig.harness.get_by_label("1k Hz").raw_bounds());
+    let from = Pos2::new(band.center().x, band.top() + 60.0);
+    let to = Pos2::new(band.center().x, band.top() + 180.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(from));
+    rig.frames(1);
+    rig.harness.input_mut().events.push(button(from, true));
+    rig.frames(1);
+    let high = rig.config().gains_db[5];
+    for i in 1..=4 {
+        let p = from + (to - from) * i as f32 / 4.0;
+        rig.harness.input_mut().events.push(egui::Event::PointerMoved(p));
+        // A second of holding still mid-drag is not a pause that writes.
+        rig.frames(30);
+        assert!(rig.applied().is_empty(), "nothing is sent while the point is held");
+    }
+    rig.harness.input_mut().events.push(button(to, false));
+    rig.frames(1);
+    let low = rig.config().gains_db[5];
+    assert!(high > low + 2.0, "the drag lowers the band: {high} -> {low}");
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1, "the release sends the curve once");
+    assert_eq!(sent[0].gains_db[5], low);
+    rig.frames(40);
+    assert!(rig.applied().is_empty());
+}
+
+#[test]
+fn wheel_arrow_key_and_undo_key_edits_are_written_once_after_750_ms_without_a_change() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    assert_eq!(rig.config().gains_db, [0.0; 10]);
+
+    // Four notches 0.4 s apart are one edit; it goes out 0.75 s after the last one.
+    let pos = to_rect(rig.harness.get_by_label("250 Hz").raw_bounds()).center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(2);
+    for _ in 0..4 {
+        wheel_notch(&mut rig, "250 Hz");
+        rig.frames(11);
+        assert!(rig.applied().is_empty());
+    }
+    assert_eq!(rig.config().gains_db[3], 2.0);
+    rig.frames(10); // 0.7 s after the last notch
+    assert!(rig.applied().is_empty());
+    rig.frames(3); // 0.8 s
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].gains_db[3], 2.0);
+    assert_eq!(sent[0].slot_desired_gains(1), Some(sent[0].gains_db));
+
+    // Arrow keys on a focused band follow the same rule.
+    rig.harness
+        .get_by_role_and_label(Role::Slider, "250 Hz")
+        .focus();
+    rig.frames(2);
+    for _ in 0..3 {
+        rig.harness.press_key(Key::ArrowUp);
+        rig.frames(10);
+        assert!(rig.applied().is_empty());
+    }
+    assert_eq!(rig.config().gains_db[3], 3.5);
+    rig.frames(11); // 0.67 s after the last press
+    assert!(rig.applied().is_empty());
+    rig.frames(4);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].gains_db[3], 3.5);
+
+    // So does Ctrl+Z from the keyboard.
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for pressed in [true, false] {
+        let input = rig.harness.input_mut();
+        input.modifiers = if pressed { ctrl } else { Modifiers::NONE };
+        input.events.push(egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        rig.frames(1);
+    }
+    assert_ne!(rig.config().gains_db[3], 3.5, "Ctrl+Z undoes the arrow keys");
+    rig.frames(19); // 0.67 s after the undo
+    assert!(rig.applied().is_empty());
+    rig.frames(4);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].gains_db, rig.config().gains_db);
+}
+
+#[test]
+fn a_waiting_curve_edit_reaches_its_own_slot_on_a_slot_switch_or_when_the_window_closes() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    wheel_notch(&mut rig, "32 Hz");
+    let edited = rig.config().gains_db;
+    assert_eq!(edited[0], 0.5);
+    assert!(sent_commands(&rig).is_empty());
+
+    // Picking another slot first writes the edit to Slot 1 only, then selects Slot 2.
+    rig.click("Slot 2");
+    let cmds = sent_commands(&rig);
+    assert!(
+        matches!(
+            &cmds[..],
+            [
+                WorkerCommand::WriteSlot {
+                    slot: 1,
+                    activate: false,
+                    gains_db,
+                    ..
+                },
+                WorkerCommand::SelectSlot(2),
+            ] if *gains_db == edited
+        ),
+        "expected a write to Slot 1 and a select of Slot 2"
+    );
+    rig.frames(30);
+    assert!(sent_commands(&rig).is_empty(), "the edit is sent only once");
+
+    // Closing the window sends a waiting edit at once, for the slot it was made on.
+    wheel_notch(&mut rig, "32 Hz");
+    assert_eq!(rig.config().onboard_slot, 2);
+    assert!(rig.applied().is_empty());
+    eframe::App::on_exit(rig.harness.state_mut(), None);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].onboard_slot, 2);
+    assert_eq!(sent[0].slot_desired_gains(2), Some(rig.config().gains_db));
+    assert_eq!(sent[0].slot_desired_gains(1), Some(edited));
+
+    // With nothing waiting, closing sends nothing.
+    eframe::App::on_exit(rig.harness.state_mut(), None);
+    assert!(sent_commands(&rig).is_empty());
+}
+
+#[test]
+fn audio_controls_keep_their_quick_debounce_while_a_curve_edit_settles() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    wheel_notch(&mut rig, "32 Hz");
+    rig.click("Headset");
+    rig.frames(8);
+
+    let pos = to_rect(
+        rig.harness
+            .get_by_role_and_label(Role::Slider, "Game and chat balance")
+            .raw_bounds(),
+    )
+    .center();
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    rig.frames(1);
+    rig.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        });
+    rig.frames(5);
+    // The mix goes out after 0.11 s; the curve edit made earlier is still settling.
+    let cmds = sent_commands(&rig);
+    assert!(
+        matches!(
+            &cmds[..],
+            [WorkerCommand::SetAudio(AudioChange::ChatMix { level: 129 })]
+        ),
+        "only the Game/Chat mix is sent so far"
+    );
+    rig.frames(10);
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].gains_db[0], 0.5);
+}
