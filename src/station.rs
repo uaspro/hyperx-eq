@@ -1,17 +1,22 @@
 //! Software replug of the base station: restarts its USB devices the way unplugging it would.
 //!
 //! The station is a small USB hub with two devices behind it: the control MCU (`PID_08BE`) and the
-//! audio codec (`PID_0ABE`). Restarting that hub re-enumerates both. It needs admin rights, so the
-//! window starts `hyperx-eq --restart-station` elevated only when the user asks for it.
+//! audio codec (`PID_0ABE`). Power-cycling the USB port that hub is plugged into re-enumerates
+//! both. It needs admin rights, so the window starts `hyperx-eq --restart-station` elevated only
+//! when the user asks for it.
 
 use crate::ipc::{ConnectionState, DaemonState};
+use crate::log_warn;
 use crate::startup::to_wide;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GENERIC_WRITE, GetLastError,
+    WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -19,13 +24,18 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Child, CM_Get_Device_IDW, CM_Get_Parent, CM_Get_Sibling, CR_SUCCESS, DI_NEEDREBOOT,
-    DI_NEEDRESTART, DICS_FLAG_CONFIGSPECIFIC, DICS_PROPCHANGE, DIF_PROPERTYCHANGE,
+    CM_DRP_ADDRESS, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Child, CM_Get_DevNode_Registry_PropertyW,
+    CM_Get_Device_IDW, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
+    CM_Get_Parent, CM_Get_Sibling, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    DI_NEEDREBOOT, DI_NEEDRESTART, DICS_FLAG_CONFIGSPECIFIC, DICS_PROPCHANGE, DIF_PROPERTYCHANGE,
     DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA,
     SP_DEVINSTALL_PARAMS_W, SP_PROPCHANGE_PARAMS, SetupDiCallClassInstaller,
     SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
     SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceInstanceIdW,
     SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW,
+};
+use windows_sys::Win32::Devices::Usb::{
+    GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_HUB_CYCLE_PORT, USB_CYCLE_PORT_PARAMS,
 };
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
@@ -264,13 +274,127 @@ pub fn find_targets() -> Result<Option<Vec<String>>, String> {
     )))
 }
 
-/// Restart the targets the way Device Manager does (stop and start, never left disabled).
-/// Needs to run elevated. `pnputil /restart-device` is not used: it exits with 0 on failure.
+/// Restart the targets like a replug: power-cycle the hub port each one is plugged into.
+/// Needs to run elevated. A port cycle is a surprise removal, so no app can veto it; the stop and
+/// start Device Manager does is vetoed by `audiodg.exe` while the station's audio endpoints are
+/// open, and Windows then only asks for a reboot. That stop and start remains the fallback when a
+/// port cannot be cycled. `pnputil /restart-device` is not used: it exits with 0 on failure.
 pub fn restart(targets: &[String]) -> Result<(), String> {
     for id in targets {
-        restart_one(id)?;
+        if let Err(e) = cycle_port(id) {
+            log_warn!("Could not power-cycle the USB port of {id} ({e}); stopping and starting it instead");
+            restart_one(id)?;
+        }
     }
     Ok(())
+}
+
+/// Power-cycle the port of the hub that `id` is plugged into (`IOCTL_USB_HUB_CYCLE_PORT`).
+fn cycle_port(id: &str) -> Result<(), String> {
+    let wide = to_wide(id);
+    let mut devinst = 0u32;
+    let rc = unsafe { CM_Locate_DevNodeW(&mut devinst, wide.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+    if rc != CR_SUCCESS {
+        return Err(format!("device not found, CONFIGRET {rc}"));
+    }
+    // For a USB device, the address is its port number on the parent hub.
+    let mut port = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            devinst,
+            CM_DRP_ADDRESS,
+            null_mut(),
+            (&mut port as *mut u32).cast(),
+            &mut len,
+            0,
+        )
+    };
+    if rc != CR_SUCCESS || port == 0 {
+        return Err(format!("no port number, CONFIGRET {rc}"));
+    }
+    let mut hub = 0u32;
+    let rc = unsafe { CM_Get_Parent(&mut hub, devinst, 0) };
+    if rc != CR_SUCCESS {
+        return Err(format!("no parent hub, CONFIGRET {rc}"));
+    }
+    let hub_path = hub_interface(&device_id(hub)?)?;
+    let handle = unsafe {
+        CreateFileW(
+            hub_path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("could not open the hub, Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let mut params = USB_CYCLE_PORT_PARAMS {
+        ConnectionIndex: port,
+        StatusReturned: 0,
+    };
+    let size = std::mem::size_of::<USB_CYCLE_PORT_PARAMS>() as u32;
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_USB_HUB_CYCLE_PORT,
+            (&params as *const USB_CYCLE_PORT_PARAMS).cast(),
+            size,
+            (&mut params as *mut USB_CYCLE_PORT_PARAMS).cast(),
+            size,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    let err = unsafe { GetLastError() };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return Err(if err == ERROR_ACCESS_DENIED {
+            "needs admin rights".to_owned()
+        } else {
+            format!("port {port}, Win32 error {err}")
+        });
+    }
+    Ok(())
+}
+
+/// Device interface path of a USB hub, NUL-terminated for `CreateFileW`.
+fn hub_interface(hub_id: &str) -> Result<Vec<u16>, String> {
+    let wide = to_wide(hub_id);
+    let mut len = 0u32;
+    let rc = unsafe {
+        CM_Get_Device_Interface_List_SizeW(
+            &mut len,
+            &GUID_DEVINTERFACE_USB_HUB,
+            wide.as_ptr(),
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        )
+    };
+    if rc != CR_SUCCESS || len <= 1 {
+        return Err(format!("{hub_id} is not a USB hub, CONFIGRET {rc}"));
+    }
+    let mut buf = vec![0u16; len as usize];
+    let rc = unsafe {
+        CM_Get_Device_Interface_ListW(
+            &GUID_DEVINTERFACE_USB_HUB,
+            wide.as_ptr(),
+            buf.as_mut_ptr(),
+            len,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        )
+    };
+    let path = wide_to_string(&buf);
+    if rc != CR_SUCCESS || path.is_empty() {
+        return Err(format!("{hub_id} has no hub interface, CONFIGRET {rc}"));
+    }
+    Ok(to_wide(&path))
 }
 
 fn restart_one(id: &str) -> Result<(), String> {
