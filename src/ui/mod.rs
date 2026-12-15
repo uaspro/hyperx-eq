@@ -270,6 +270,8 @@ struct StudioApp {
     last_button_notice: Option<&'static str>,
     zone: Zone,
     station_tab: StationTab,
+    /// The Alerts tab shows its less common alerts.
+    more_alerts: bool,
     action_group: ActionGroup,
     /// Key and gesture `action_group` was last picked for.
     action_group_for: Option<(u8, StationGesture)>,
@@ -422,6 +424,7 @@ impl StudioApp {
             last_button_notice: None,
             zone: Zone::Knob,
             station_tab: StationTab::Light,
+            more_alerts: false,
             action_group: ActionGroup::Mic,
             action_group_for: None,
             capturing_shortcut: None,
