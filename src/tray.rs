@@ -1976,16 +1976,30 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
             }
         };
 
+        // An EQ on/off change waits out its settle window; sync again when it ends.
+        let hold_deadline = controller.write_hold_deadline();
+        if hold_deadline.is_some()
+            && let Ok(mut st) = shared.daemon_state.lock()
+        {
+            st.syncing = true;
+        }
+
         // Zero-CPU wait on HID input pipe + wake signal + cue expiration deadline
         loop {
             if shared.stop_flag.load(Ordering::Acquire) {
                 break;
             }
+            if hold_deadline.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
             let Some(dev) = device.as_mut() else {
                 break;
             };
-            let timeout_ms = indicators.next_deadline().map_or(wait_ms, |until| {
-                (until.saturating_duration_since(Instant::now()).as_millis() as u32).min(wait_ms)
+            let deadline = indicators.next_deadline().into_iter().chain(hold_deadline).min();
+            // Round up, so the wait never ends just before the deadline.
+            let timeout_ms = deadline.map_or(wait_ms, |until| {
+                let left = until.saturating_duration_since(Instant::now());
+                (left.as_micros().div_ceil(1000) as u32).min(wait_ms)
             });
             match dev.wait_notification_or_signal(wake_event, timeout_ms) {
                 Ok(WaitEvent::Notification(Notification::BatteryChanged(b))) => {
@@ -2345,6 +2359,30 @@ fn monitor_loop(shared: Arc<SharedState>, hwnd_usize: usize) {
                     break;
                 }
             }
+        }
+    }
+    // Quitting must not drop an EQ change that is still waiting to be written.
+    if let (Some(dev), Some(info)) = (device.as_mut(), last_device_info.as_ref()) {
+        if let Ok(mut guard) = shared.deferred_slot_writes.lock() {
+            for pending in guard.iter_mut() {
+                if let Some(write) = pending.take() {
+                    controller.queue_slot_write(write);
+                }
+            }
+        }
+        match Config::load_or_create() {
+            Ok(mut cfg) => match controller.flush_pending(dev, &mut cfg, info, &backup_dir) {
+                Ok(Some(outcome)) => {
+                    if outcome.config_changed
+                        && let Err(e) = cfg.save()
+                    {
+                        log_error!("Failed to save config before quitting: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log_warn!("Could not write the waiting EQ change before quitting: {e}"),
+            },
+            Err(e) => log_error!("Config load error: {e}"),
         }
     }
     reject_pending_audio(&shared, "The background service is stopping");
