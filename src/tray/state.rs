@@ -20,6 +20,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+/// How long the monitor waits after a pass that found the headset away: until a notification or a
+/// request wakes it, never on a timer. The base station hung several times (acknowledging every
+/// command, answering none, until it was unplugged) after the headset had gone while the monitor
+/// asked it about the headset every 10 s.
+pub(super) const WAIT_FOR_HEADSET_MS: u32 = u32::MAX;
+
 pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -88,7 +94,7 @@ pub(super) fn apply_sync_outcome_to_state(
             Some(outcome.profiles.clone()),
             "Headset sleeping",
         );
-        return 10_000;
+        return WAIT_FOR_HEADSET_MS;
     }
 
     *last_synced_config = Some(cfg.clone());

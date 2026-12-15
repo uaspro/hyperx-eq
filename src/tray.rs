@@ -478,6 +478,58 @@ mod tests {
         assert_eq!(secs, [2, 5, 15, 30, 60, 60, 60]);
     }
 
+    #[test]
+    fn a_pass_that_finds_the_headset_away_schedules_no_next_pass() {
+        use super::state::{WAIT_FOR_HEADSET_MS, apply_sync_outcome_to_state};
+        let outcome = |rf_connected| crate::profiles::ProfileSyncOutcome {
+            snapshot: crate::engine::HeadsetSnapshot {
+                info: crate::protocol::DeviceInfo {
+                    serial: "TEST0001".to_owned(),
+                    mcu_fw: 24873,
+                    headset_fw: 0x3129,
+                },
+                rf_connected,
+                audio_settings: None,
+                active_slot: None,
+                all_slots: [None, None, None],
+                battery: None,
+                prompt_mode: None,
+                led_brightness: None,
+            },
+            profiles: OnboardProfilesState::unknown(),
+            bands_written: 0,
+            slot_switched: false,
+            prompt_updated: false,
+            config_changed: false,
+        };
+        let shared = make_shared(ConnectionState::Active);
+        let cfg = Config::default();
+        let (mut battery, mut prompt, mut brightness, mut synced) = (None, None, None, None);
+        let mut apply = |rf_connected| {
+            apply_sync_outcome_to_state(
+                &shared,
+                0,
+                &cfg,
+                &outcome(rf_connected),
+                &mut battery,
+                &mut prompt,
+                &mut brightness,
+                &mut synced,
+            )
+        };
+
+        // Asking the station about an absent headset on a timer is what hung it.
+        assert_eq!(apply(false), WAIT_FOR_HEADSET_MS);
+        assert_eq!(WAIT_FOR_HEADSET_MS, u32::MAX, "no timeout at all");
+        assert_eq!(
+            shared.daemon_state.lock().unwrap().connection,
+            ConnectionState::HeadsetSleeping
+        );
+        // A connected headset is still checked once a minute.
+        assert_eq!(apply(true), 60_000);
+        unsafe { CloseHandle(shared.wake_event as HANDLE) };
+    }
+
     fn make_shared(connection: ConnectionState) -> Arc<SharedState> {
         let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
         let cfg = Config::default();

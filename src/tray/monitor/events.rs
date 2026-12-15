@@ -5,7 +5,7 @@ use super::{Monitor, sync_indicators};
 use crate::config::Config;
 use crate::engine::{EngineError, read_live_audio};
 use crate::hid::{HidDevice, HidError, WaitEvent};
-use crate::ipc::BatteryInfoDto;
+use crate::ipc::{BatteryInfoDto, ConnectionState};
 use crate::protocol::{BatteryInfo, CHAT_MIX_MAX, CHAT_MIX_MIN, Notification};
 use crate::tray::WM_STATUS_UPDATE;
 use crate::tray::requests::invalidate_live_audio;
@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// What the wait loop does after a headset notification.
+#[derive(Debug, PartialEq, Eq)]
 enum AfterEvent {
     /// Keep waiting.
     KeepWaiting,
@@ -32,7 +33,32 @@ enum AfterEvent {
     StationLost,
 }
 
+/// While the headset is away the monitor sends the base station nothing on its own (see
+/// `WAIT_FOR_HEADSET_MS`). What a notification does then: `Some(NextPass)` when it shows the
+/// headset or the station's controls are in use again, `Some(KeepWaiting)` when it only repeats
+/// that the headset is gone, `None` when its usual handler takes it: the link coming back starts
+/// the pass there, and the station's own light level needs no query.
+fn while_headset_away(notification: &Notification) -> Option<AfterEvent> {
+    match notification {
+        Notification::RfConnectionChanged { connected: false } => Some(AfterEvent::KeepWaiting),
+        Notification::RfConnectionChanged { connected: true }
+        | Notification::BrightnessChanged { .. }
+        | Notification::Other { .. } => None,
+        Notification::BatteryChanged(_)
+        | Notification::ChatMixChanged { .. }
+        | Notification::PlaybackMuteChanged { .. }
+        | Notification::PlaybackLevelChanged { .. }
+        | Notification::PlaybackEqChanged { .. }
+        | Notification::MicrophoneChanged => Some(AfterEvent::NextPass),
+    }
+}
+
 impl Monitor {
+    /// The last pass found the headset's wireless link down.
+    fn headset_away(&self) -> bool {
+        self.shared.daemon_state.lock().unwrap().connection == ConnectionState::HeadsetSleeping
+    }
+
     /// Zero-CPU wait on HID input pipe + wake signal + cue expiration deadline. Returns when the
     /// next pass should run.
     pub(super) fn wait_for_events(
@@ -58,7 +84,20 @@ impl Monitor {
                 let left = until.saturating_duration_since(Instant::now());
                 (left.as_micros().div_ceil(1000) as u32).min(wait_ms)
             });
-            let next = match dev.wait_notification_or_signal(self.wake_event, timeout_ms) {
+            let event = dev.wait_notification_or_signal(self.wake_event, timeout_ms);
+            if let Ok(WaitEvent::Notification(n)) = &event
+                && self.headset_away()
+                && let Some(away) = while_headset_away(n)
+            {
+                match away {
+                    AfterEvent::NextPass => {
+                        log_info!("Headset activity while it was away ({n:?}); checking it");
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            let next = match event {
                 Ok(WaitEvent::Notification(Notification::BatteryChanged(b))) => {
                     self.on_battery_changed(dev, cfg, b)
                 }
@@ -405,7 +444,8 @@ impl Monitor {
         }
     }
 
-    /// The wait timed out: clear an expired station cue, or run the next pass.
+    /// The wait timed out: clear an expired station cue, or run the next pass unless the headset
+    /// is away.
     fn on_wait_timeout(&mut self, dev: &mut HidDevice, cfg: &Config) -> AfterEvent {
         if self.indicators.poll_expired(Instant::now()) {
             match sync_indicators(
@@ -424,9 +464,45 @@ impl Monitor {
                     log_warn!("Restoring station lighting after cue failed: {e}");
                 }
             }
-        } else if self.indicators.next_deadline().is_some() {
+        } else if self.indicators.next_deadline().is_some() || self.headset_away() {
             return AfterEvent::KeepWaiting;
         }
         AfterEvent::NextPass
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn while_the_headset_is_away_only_signs_of_use_start_a_pass() {
+        let used = [
+            Notification::BatteryChanged(BatteryInfo {
+                charging: false,
+                percent: 50,
+            }),
+            Notification::ChatMixChanged { level: 128 },
+            Notification::PlaybackMuteChanged { unmuted: true },
+            Notification::PlaybackLevelChanged { level: 10 },
+            Notification::PlaybackEqChanged { eq_index: 1 },
+            Notification::MicrophoneChanged,
+        ];
+        for n in used {
+            assert_eq!(while_headset_away(&n), Some(AfterEvent::NextPass), "{n:?}");
+        }
+        // The station repeating that the link is down is no reason to ask it anything.
+        assert_eq!(
+            while_headset_away(&Notification::RfConnectionChanged { connected: false }),
+            Some(AfterEvent::KeepWaiting)
+        );
+        // The link coming back and the station's own lights keep their usual handlers.
+        for n in [
+            Notification::RfConnectionChanged { connected: true },
+            Notification::BrightnessChanged { percent: 50 },
+            Notification::Other { sub_id: 0x13 },
+        ] {
+            assert_eq!(while_headset_away(&n), None, "{n:?}");
+        }
     }
 }
