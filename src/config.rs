@@ -61,6 +61,9 @@ pub const BUILTIN_PRESETS: &[BuiltinPreset] = &[
     },
 ];
 
+/// Built-in presets renamed since 1.1.0 (old name, new name); the curves are unchanged.
+const RENAMED_BUILTIN_PRESETS: [(&str, &str); 1] = [("Harman Reference", "Balanced")];
+
 /// Volume control circle lighting effect mode on the Cloud Alpha 2 Wireless base station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RingLightMode {
@@ -949,6 +952,7 @@ impl Config {
                 cfg.preset_name = active.display_name(cfg.onboard_slot);
             }
         }
+        cfg.rename_old_builtin_presets();
         cfg.lighting.brightness = cfg.lighting.brightness.min(100);
         if cfg.lighting.stealth_mode {
             cfg.lighting.all_lights_enabled = false;
@@ -957,6 +961,29 @@ impl Config {
         cfg.chat_mix = cfg.chat_mix.sanitized();
         cfg.shortcuts = cfg.shortcuts.sanitized();
         Ok(cfg)
+    }
+
+    /// An active preset or slot still named after a renamed built-in preset gets the new name, so
+    /// it matches that preset again instead of showing as edited. Skipped when the user saved a
+    /// preset of their own under the old or the new name.
+    fn rename_old_builtin_presets(&mut self) {
+        for (old, new) in RENAMED_BUILTIN_PRESETS {
+            if self
+                .custom_presets
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(old) || p.name.eq_ignore_ascii_case(new))
+            {
+                continue;
+            }
+            if self.preset_name.trim().eq_ignore_ascii_case(old) {
+                self.preset_name = new.to_owned();
+            }
+            for slot in self.profile_slots.iter_mut().flatten() {
+                if slot.name.trim().eq_ignore_ascii_case(old) {
+                    slot.name = new.to_owned();
+                }
+            }
+        }
     }
 
     pub fn load_or_create() -> Result<Self, String> {
@@ -1027,71 +1054,89 @@ pub fn import_preset_from_ngenuity(
     preferences_path: &Path,
     preset_name: &str,
 ) -> Result<[f32; 10], String> {
-    let raw_b64 = fs::read_to_string(preferences_path)
-        .map_err(|e| format!("Failed to read {}: {e}", preferences_path.display()))?;
-    let json_bytes = decode_base64(raw_b64.trim())?;
-    extract_preset_from_json(&json_bytes, preset_name)
+    extract_preset_from_json(&read_ngenuity_preferences(preferences_path)?, preset_name)
 }
 
-pub fn extract_preset_from_json(json_bytes: &[u8], preset_name: &str) -> Result<[f32; 10], String> {
-    let root: serde_json::Value =
-        serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid NGENUITY JSON: {e}"))?;
+/// Names of the presets in NGENUITY's `preferences.json` that can be imported (10 bands), each
+/// once, in the order NGENUITY stores them.
+pub fn ngenuity_preset_names(preferences_path: &Path) -> Result<Vec<String>, String> {
+    let root = parse_ngenuity_json(&read_ngenuity_preferences(preferences_path)?)?;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut names = Vec::new();
+    for preset in ngenuity_equalizer_presets(&root)? {
+        let name = preset.get("Name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.trim().is_empty() || seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        // Importing by name takes the first preset with that name, so only that one counts.
+        seen.push(name);
+        if ngenuity_preset_gains(preset, name).is_ok() {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
 
+fn read_ngenuity_preferences(preferences_path: &Path) -> Result<Vec<u8>, String> {
+    let raw_b64 = fs::read_to_string(preferences_path)
+        .map_err(|e| format!("Failed to read {}: {e}", preferences_path.display()))?;
+    decode_base64(raw_b64.trim())
+}
+
+fn parse_ngenuity_json(json_bytes: &[u8]) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid NGENUITY JSON: {e}"))
+}
+
+/// Every equalizer preset in NGENUITY's preferences, in file order.
+fn ngenuity_equalizer_presets(root: &serde_json::Value) -> Result<Vec<&serde_json::Value>, String> {
     let profiles = root
         .get("_profiles")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "Missing `_profiles` in NGENUITY preferences".to_string())?;
+    Ok(profiles
+        .iter()
+        .filter_map(|profile| profile.get("_deviceStorages").and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|dev| dev.get("AllStorages").and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|item| item.get("EqualizerPresets").and_then(|v| v.as_array()))
+        .flatten()
+        .collect())
+}
 
-    for profile in profiles {
-        let storages = match profile.get("_deviceStorages").and_then(|v| v.as_array()) {
-            Some(s) => s,
-            None => continue,
-        };
-        for dev in storages {
-            let all = match dev.get("AllStorages").and_then(|v| v.as_array()) {
-                Some(a) => a,
-                None => continue,
-            };
-            for item in all {
-                let presets = match item.get("EqualizerPresets").and_then(|v| v.as_array()) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                for preset in presets {
-                    let name = preset.get("Name").and_then(|v| v.as_str()).unwrap_or("");
-                    if name.eq_ignore_ascii_case(preset_name) {
-                        let bands = preset
-                            .get("BandsCollection")
-                            .and_then(|v| v.as_array())
-                            .and_then(|arr| arr.first())
-                            .and_then(|v| v.as_array())
-                            .ok_or_else(|| {
-                                format!("Preset `{preset_name}` has no BandsCollection")
-                            })?;
-                        if bands.len() != 10 {
-                            return Err(format!(
-                                "Preset `{preset_name}` has {} bands (expected 10)",
-                                bands.len()
-                            ));
-                        }
-                        let mut gains = [0.0f32; 10];
-                        for (i, b) in bands.iter().enumerate() {
-                            gains[i] = b
-                                .get("Gain")
-                                .and_then(|v| v.as_f64())
-                                .ok_or_else(|| format!("Band {i} missing Gain"))?
-                                as f32;
-                        }
-                        return Ok(gains);
-                    }
-                }
-            }
-        }
+fn ngenuity_preset_gains(preset: &serde_json::Value, preset_name: &str) -> Result<[f32; 10], String> {
+    let bands = preset
+        .get("BandsCollection")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("Preset `{preset_name}` has no BandsCollection"))?;
+    if bands.len() != 10 {
+        return Err(format!(
+            "Preset `{preset_name}` has {} bands (expected 10)",
+            bands.len()
+        ));
     }
+    let mut gains = [0.0f32; 10];
+    for (i, b) in bands.iter().enumerate() {
+        gains[i] = b
+            .get("Gain")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("Band {i} missing Gain"))? as f32;
+    }
+    Ok(gains)
+}
 
-    Err(format!(
-        "Preset `{preset_name}` not found in NGENUITY preferences"
-    ))
+pub fn extract_preset_from_json(json_bytes: &[u8], preset_name: &str) -> Result<[f32; 10], String> {
+    let root = parse_ngenuity_json(json_bytes)?;
+    let preset = ngenuity_equalizer_presets(&root)?
+        .into_iter()
+        .find(|preset| {
+            let name = preset.get("Name").and_then(|v| v.as_str()).unwrap_or("");
+            name.eq_ignore_ascii_case(preset_name)
+        })
+        .ok_or_else(|| format!("Preset `{preset_name}` not found in NGENUITY preferences"))?;
+    ngenuity_preset_gains(preset, preset_name)
 }
 
 /// Minimal RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
@@ -1641,7 +1686,8 @@ mod tests {
         assert_eq!(cfg.gains_db, BASS_SLAM);
         assert_eq!(cfg.slot_name(2), "Alpha 2 Bass Slam");
         assert_eq!(cfg.slot_desired_gains(2), Some(BASS_SLAM));
-        assert_eq!(cfg.slot_name(1), "Harman Reference");
+        // The renamed built-in's slot now carries its new name (WP-G).
+        assert_eq!(cfg.slot_name(1), "Balanced");
         assert_eq!(cfg.slot_desired_gains(3), None);
         assert!(!cfg.prevent_clipping);
 
@@ -1704,6 +1750,8 @@ mod tests {
 
             let saved = toml::to_string_pretty(&cfg).unwrap();
             assert!(saved.contains("prevent_clipping = false"), "{name}");
+            // The one intended change: the renamed built-in preset is called by its new name.
+            let text = &text.replace("\"Harman Reference\"", "\"Balanced\"");
             let old: toml::Value = toml::from_str(text).unwrap();
             let new: toml::Value = toml::from_str(&saved).unwrap();
             assert_keeps_every_key(&old, &new, name);
@@ -1720,7 +1768,7 @@ mod tests {
         // survive, and the curves written for them stay exactly as stored.
         let customized = &loaded[1];
         assert_eq!(customized.onboard_slot, 2);
-        assert_eq!(customized.preset_name, "Harman Reference");
+        assert_eq!(customized.preset_name, "Balanced");
         assert_eq!(customized.slot_name(1), "Alpha 2 Bass Slam");
         assert_eq!(customized.slot_desired_gains(1), Some(BASS_SLAM));
         assert_eq!(customized.gains_to_write(&BASS_SLAM), BASS_SLAM);
@@ -1859,5 +1907,82 @@ mod tests {
         let saved = toml::to_string_pretty(&off).unwrap();
         assert!(saved.contains("low_battery_notification = false"));
         assert!(!Config::from_toml_str(&saved).unwrap().low_battery_notification);
+    }
+
+    // ---- WP-G: Preset sharing ----
+
+    const BALANCED: [f32; 10] = [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5];
+
+    #[test]
+    fn a_config_still_naming_harman_reference_names_balanced_and_is_not_edited() {
+        // 1.1.0 with "Harman Reference" active in slot 2.
+        let mut cfg = Config::from_toml_str(V1_1_0_CUSTOMIZED).unwrap();
+        assert_eq!(cfg.preset_name, "Balanced");
+        assert_eq!(cfg.slot_name(2), "Balanced");
+        assert_eq!(cfg.gains_db, BALANCED);
+        assert!(!cfg.is_current_preset_modified());
+        // Leaving the slot and coming back keeps the new name.
+        cfg.select_active_slot(1, None);
+        cfg.select_active_slot(2, None);
+        assert_eq!(cfg.preset_name, "Balanced");
+        assert!(!cfg.is_current_preset_modified());
+        // An edit made to it is an edit of Balanced.
+        cfg.gains_db[0] = 3.5;
+        assert!(cfg.is_current_preset_modified());
+
+        // A single-slot config from before the slots, in any letter case.
+        let legacy = "preset_name = \"harman reference\"\n\
+                      gains_db = [2.8, 2.2, 0.5, -1.2, -0.4, 0.2, 1.4, 2.2, 1.0, -0.5]\n";
+        let cfg = Config::from_toml_str(legacy).unwrap();
+        assert_eq!(cfg.preset_name, "Balanced");
+        assert_eq!(cfg.slot_name(1), "Balanced");
+        assert!(!cfg.is_current_preset_modified());
+
+        // A preset the user saved under the old name, or under the new one, stays theirs.
+        for own in ["Harman Reference", "Balanced"] {
+            let text = format!(
+                "{legacy}[[custom_presets]]\nname = \"{own}\"\n\
+                 gains_db = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n"
+            );
+            let cfg = Config::from_toml_str(&text).unwrap();
+            assert_eq!(cfg.preset_name, "harman reference", "{own}");
+            assert_eq!(cfg.custom_presets[0].name, own);
+        }
+    }
+
+    /// `src/testdata/ngenuity-preferences.json`, Base64 as NGENUITY writes it: profile "Default"
+    /// with Footsteps+, Movie Night, a 5-band preset and an unnamed one; profile "Gaming" with a
+    /// second "movie night" and Flat Out; a profile without device storages.
+    fn ngenuity_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/ngenuity-preferences.json")
+    }
+
+    #[test]
+    fn ngenuity_lists_each_importable_preset_once_from_its_preferences_file() {
+        let fixture = ngenuity_fixture();
+        assert_eq!(
+            ngenuity_preset_names(&fixture).unwrap(),
+            ["Footsteps+", "Movie Night", "Flat Out"]
+        );
+        // A listed name imports the first preset of that name, as the daemon does.
+        assert_eq!(
+            import_preset_from_ngenuity(&fixture, "Movie Night").unwrap(),
+            [5.04, 4.01, 2.46, 0.93, -0.58, -1.05, 0.27, 1.64, 2.32, 1.88]
+        );
+        // The skipped ones cannot be imported either.
+        let err = import_preset_from_ngenuity(&fixture, "Five Band").unwrap_err();
+        assert!(err.contains("5 bands"), "{err}");
+
+        // Not installed, or not NGENUITY's format: an error to show, never a panic.
+        assert!(ngenuity_preset_names(&fixture.with_file_name("missing.json")).is_err());
+        let dir = std::env::temp_dir().join(format!("hyperx-eq-ngenuity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (text, error) in [("e30=", "Missing `_profiles`"), ("not base64!", "Invalid base64")] {
+            let path = dir.join("preferences.json");
+            fs::write(&path, text).unwrap();
+            let err = ngenuity_preset_names(&path).unwrap_err();
+            assert!(err.contains(error), "{text}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

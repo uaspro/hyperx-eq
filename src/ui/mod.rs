@@ -13,6 +13,7 @@ mod headset;
 mod history;
 mod microphone;
 mod motion;
+mod preset_files;
 mod settings;
 mod station;
 #[cfg(test)]
@@ -21,11 +22,14 @@ mod theme;
 mod widgets;
 
 use crate::buttons::{StationButtonTable, StationGesture};
-use crate::config::{Config, RingLightMode, SavedPreset, StationLightingConfig};
+use crate::config::{
+    Config, RingLightMode, SavedPreset, StationLightingConfig, ngenuity_preferences_path,
+};
 use crate::engine::{AudioChange, MicrophoneChange};
 use crate::ipc::{
     ConnectionState, DaemonState, IpcRequest, IpcResponse, SlotSyncStatus, send_request,
 };
+use crate::preset_io::ImportedPreset;
 use crate::protocol::{
     CHAT_MIX_MAX, CHAT_MIX_MIN, GENERAL_KEY_RECORD_LEN, ONBOARD_EQ_SLOT_COUNT,
 };
@@ -42,6 +46,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Key, KeyboardShortcut, Layout, Margin,
     Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,6 +113,10 @@ enum WorkerCommand {
     StartDaemon,
     /// Open a web address with the default browser.
     OpenUrl(String),
+    /// Ask for a preset or AutoEQ file and read it (answered by `WorkerEvent::PresetFile`).
+    ImportPresetFile,
+    /// Ask where to save this curve as a preset file and write it.
+    ExportPresetFile { name: String, gains_db: [f32; 10] },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +158,8 @@ enum WorkerEvent {
     /// The daemon could not be reached.
     Unreachable(Origin),
     StationRestarted(Result<String, String>),
+    /// A preset file dialog closed.
+    PresetFile(preset_files::PresetFileOutcome),
 }
 
 /// The undoable part of the equalizer page, scoped to the slot being edited.
@@ -262,7 +273,15 @@ struct StudioApp {
     volume_wheel_travel: f32,
     new_preset: Option<String>,
     focus_new_preset: bool,
-    import_name: String,
+    /// An import or export dialog is open.
+    preset_dialog_open: bool,
+    /// A preset read from a file, added in the next frame so it is undoable and synced.
+    imported_preset: Option<ImportedPreset>,
+    /// NGENUITY's `preferences.json`; tests point it at a fixture.
+    ngenuity_path: PathBuf,
+    /// NGENUITY presets, read when Settings opens.
+    ngenuity: Option<settings::NgenuityPresets>,
+    ngenuity_pick: Option<String>,
     restarting_station: bool,
     editing_slot_settings: bool,
     confirm_restore_backup: bool,
@@ -417,7 +436,16 @@ impl StudioApp {
             volume_wheel_travel: 0.0,
             new_preset: None,
             focus_new_preset: false,
-            import_name: String::new(),
+            preset_dialog_open: false,
+            imported_preset: None,
+            // Tests never read the real NGENUITY files.
+            ngenuity_path: if cfg!(test) {
+                PathBuf::new()
+            } else {
+                ngenuity_preferences_path()
+            },
+            ngenuity: None,
+            ngenuity_pick: None,
             restarting_station: false,
             editing_slot_settings: false,
             confirm_restore_backup: false,
@@ -793,7 +821,9 @@ impl StudioApp {
                 WorkerEvent::State(_, o)
                 | WorkerEvent::Rejected(_, o)
                 | WorkerEvent::Unreachable(o) => Some(*o),
-                WorkerEvent::Notice(_) | WorkerEvent::StationRestarted(_) => None,
+                WorkerEvent::Notice(_)
+                | WorkerEvent::StationRestarted(_)
+                | WorkerEvent::PresetFile(_) => None,
             };
             match origin {
                 Some(Origin::Apply) => {
@@ -828,6 +858,7 @@ impl StudioApp {
                         Err(text) => self.push_toast(text, true, false),
                     }
                 }
+                WorkerEvent::PresetFile(outcome) => self.preset_file_closed(outcome),
                 WorkerEvent::Rejected(text, origin) => {
                     self.confirm_since = None;
                     if let Origin::Audio(field) = origin {
@@ -1339,6 +1370,9 @@ impl StudioApp {
             }
             if page != Page::Settings {
                 self.capturing_shortcut = None;
+            } else {
+                // Read NGENUITY's presets again, in case they changed while Settings was closed.
+                self.ngenuity = None;
             }
             // Undo in a toast applies to the page it appeared on.
             if self.toast.as_ref().is_some_and(|t| t.undo) {
@@ -1353,6 +1387,7 @@ impl eframe::App for StudioApp {
         self.tick(ctx);
         let before = self.state.config.clone();
         self.handle_shortcuts(ctx);
+        self.add_imported_preset();
 
         egui::TopBottomPanel::top("header")
             .exact_height(68.0)
@@ -1941,6 +1976,16 @@ fn ipc_worker(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::C
                     let _ = tx.send(WorkerEvent::Rejected(text, Origin::Other));
                     ctx.request_repaint();
                 }
+                continue;
+            }
+            WorkerCommand::ImportPresetFile => {
+                preset_files::spawn(tx.clone(), ctx.clone(), preset_files::import);
+                continue;
+            }
+            WorkerCommand::ExportPresetFile { name, gains_db } => {
+                preset_files::spawn(tx.clone(), ctx.clone(), move || {
+                    preset_files::export(&name, &gains_db)
+                });
                 continue;
             }
         };

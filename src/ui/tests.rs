@@ -2793,3 +2793,255 @@ fn the_headset_page_shows_the_time_left_under_the_battery_gauge() {
         assert!(rig.harness.query_by_label_contains("left").is_none(), "{mode}");
     }
 }
+
+// ---- WP-G: Preset sharing ----
+
+/// `src/testdata/ngenuity-preferences.json`: Footsteps+, Movie Night and Flat Out can be
+/// imported; a 5-band preset, an unnamed one and a second "movie night" are left out.
+fn ngenuity_fixture() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/ngenuity-preferences.json")
+}
+
+/// The file dialog the window asked for closes with `outcome`.
+fn preset_file_closes(rig: &mut Rig, outcome: preset_files::PresetFileOutcome) {
+    rig.events.send(WorkerEvent::PresetFile(outcome)).unwrap();
+    rig.frames(3);
+}
+
+#[test]
+fn importing_a_preset_file_adds_a_user_preset_plays_it_once_and_undoes_in_one_step() {
+    use preset_files::PresetFileOutcome;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    let before = rig.config().clone();
+    rig.click("Import preset");
+    assert!(matches!(sent_commands(&rig).as_slice(), [WorkerCommand::ImportPresetFile]));
+    // One dialog at a time.
+    for action in ["Import preset", "Export preset"] {
+        assert!(rig.harness.get_by_label(action).is_disabled(), "{action}");
+    }
+    rig.click("Import preset");
+    assert!(sent_commands(&rig).is_empty());
+
+    // The file is named like a preset the user has: the import goes next to it, not over it.
+    let boosted = [4.0, 3.0, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 6.5];
+    preset_file_closes(
+        &mut rig,
+        PresetFileOutcome::Imported(ImportedPreset {
+            name: "Late night".to_owned(),
+            gains_db: boosted,
+        }),
+    );
+    let cfg = rig.config().clone();
+    assert_eq!(cfg.preset_name, "Late night 2");
+    assert_eq!(cfg.gains_db, boosted);
+    assert_eq!(cfg.slot_desired_gains(1), Some(boosted));
+    assert_eq!(cfg.saved_gains_for_preset("Late night 2"), Some(boosted));
+    assert_eq!(
+        cfg.saved_gains_for_preset("Late night"),
+        before.saved_gains_for_preset("Late night")
+    );
+    assert!(!cfg.is_current_preset_modified());
+    assert!(rig.harness.query_by_label("Imported Late night 2").is_some());
+    assert!(
+        rig.harness
+            .query_by_role_and_label(Role::Button, "Late night 2")
+            .is_some()
+    );
+    assert!(!rig.harness.get_by_label("Import preset").is_disabled());
+
+    // Sent once, as drawn: Prevent clipping lowers it only on its way into the slot.
+    let sent = rig.applied();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].gains_db, boosted);
+    assert_eq!(sent[0].custom_presets, cfg.custom_presets);
+    assert!(sent[0].prevent_clipping);
+    assert_eq!(headroom(&rig), Headroom::Lowered(6.5));
+
+    // One undo takes the preset away and brings the previous curve back.
+    rig.click("Undo (Ctrl+Z)");
+    assert_eq!(rig.config().custom_presets, before.custom_presets);
+    assert_eq!(rig.config().preset_name, before.preset_name);
+    assert_eq!(rig.config().gains_db, before.gains_db);
+    assert_eq!(rig.applied().pop().unwrap().gains_db, before.gains_db);
+}
+
+#[test]
+fn exporting_sends_the_curve_on_screen_and_failed_or_cancelled_dialogs_change_nothing() {
+    use preset_files::PresetFileOutcome;
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.click("Late night");
+    let late_night = rig.config().gains_db;
+    let _ = sent_commands(&rig);
+    rig.click("Export preset");
+    let sent = sent_commands(&rig);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0],
+        WorkerCommand::ExportPresetFile { name, gains_db }
+            if name == "Late night" && *gains_db == late_night
+    ));
+    assert!(rig.harness.get_by_label("Import preset").is_disabled());
+    preset_file_closes(
+        &mut rig,
+        PresetFileOutcome::Exported("Late night.hxeq.json".to_owned()),
+    );
+    assert!(rig.harness.query_by_label("Exported Late night.hxeq.json").is_some());
+
+    let cfg = rig.config().clone();
+    for outcome in [
+        PresetFileOutcome::Failed("This file is too large to be a preset".to_owned()),
+        PresetFileOutcome::Cancelled,
+    ] {
+        rig.click("Import preset");
+        assert_eq!(sent_commands(&rig).len(), 1);
+        preset_file_closes(&mut rig, outcome);
+        assert_eq!(*rig.config(), cfg);
+        assert!(rig.applied().is_empty());
+        assert!(!rig.harness.get_by_label("Import preset").is_disabled());
+    }
+    assert!(
+        rig.harness
+            .query_by_label("This file is too large to be a preset")
+            .is_some()
+    );
+}
+
+#[test]
+fn the_ngenuity_picker_lists_presets_from_preferences_json_and_imports_the_picked_one() {
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    rig.harness.state_mut().ngenuity_path = ngenuity_fixture();
+    open_page(&mut rig, "Settings");
+    assert!(rig.harness.query_by_label("NGENUITY preset name").is_none(), "no free text");
+    assert!(
+        rig.harness
+            .get_by_role_and_label(Role::Button, "Import from NGENUITY")
+            .is_disabled()
+    );
+
+    rig.harness
+        .get_by_role_and_label(Role::ComboBox, "NGENUITY preset")
+        .click();
+    rig.frames(3);
+    // Each entry is a named choice for screen readers.
+    for listed in ["Footsteps+", "Movie Night", "Flat Out"] {
+        assert!(
+            rig.harness
+                .query_by_role_and_label(Role::Button, listed)
+                .is_some(),
+            "{listed}"
+        );
+    }
+    for left_out in ["Five Band", "movie night"] {
+        assert!(rig.harness.query_by_label(left_out).is_none(), "{left_out}");
+    }
+    rig.click("Movie Night");
+    assert!(rig.harness.query_by_label("Footsteps+").is_none(), "the list closes");
+
+    rig.click("Import from NGENUITY");
+    let sent = sent_commands(&rig);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(&sent[0], WorkerCommand::ImportNgenuity(name) if name == "Movie Night"));
+    let unnamed = unnamed_controls(&rig, "Settings");
+    assert!(unnamed.is_empty(), "{unnamed:?}");
+
+    // Without NGENUITY there is nothing to pick, and the row says why.
+    let mut rig = Rig::new(DEFAULT_SIZE, daemon_state());
+    open_page(&mut rig, "Settings");
+    assert!(rig.harness.query_by_label("NGENUITY is not installed").is_some());
+    assert_eq!(rig.harness.query_all_by_role(Role::ComboBox).count(), 0);
+    assert!(rig.harness.query_by_label("Import from NGENUITY").is_none());
+
+    // Installed later: its presets show up the next time Settings opens.
+    rig.harness.state_mut().ngenuity_path = ngenuity_fixture();
+    open_page(&mut rig, "Equalizer");
+    open_page(&mut rig, "Settings");
+    assert!(
+        rig.harness
+            .query_by_role_and_label(Role::ComboBox, "NGENUITY preset")
+            .is_some()
+    );
+    assert!(rig.harness.query_by_label("NGENUITY is not installed").is_none());
+}
+
+/// Import and Export sit in the presets card's heading row; the NGENUITY picker is no taller than
+/// the row it replaced and the Settings card still fits, live or with the asleep notice.
+#[test]
+fn preset_sharing_controls_fit_both_window_sizes() {
+    let mut asleep = daemon_state();
+    asleep.connection = ConnectionState::HeadsetSleeping;
+    for (size, reduced_motion) in [(DEFAULT_SIZE, false), (MIN_SIZE, false), (MIN_SIZE, true)] {
+        for (state, mode) in [(daemon_state(), "live"), (asleep.clone(), "asleep")] {
+            let tag = format!("{size:?} reduced_motion={reduced_motion} {mode}");
+            let mut rig = rig_with_motion(size, state, reduced_motion);
+            let rect = |rig: &Rig, role: Role, label: &str| {
+                to_rect(rig.harness.get_by_role_and_label(role, label).raw_bounds())
+            };
+
+            // Equalizer: left card is 264 px wide at x = 18, with 18 px padding.
+            let import = rect(&rig, Role::Button, "Import preset");
+            let export = rect(&rig, Role::Button, "Export preset");
+            let heading = rect(&rig, Role::Label, "Presets");
+            let first_row = rect(&rig, Role::Button, "Alpha 2 Clean V");
+            assert!(heading.right() < import.left(), "{tag}: heading {heading:?}");
+            assert!(import.right() < export.left(), "{tag}");
+            assert!(import.left() >= 36.0 && export.right() <= 18.0 + 264.0 - 18.0 + 0.5, "{tag}");
+            assert!(import.bottom().max(export.bottom()) < first_row.top(), "{tag}");
+
+            // Settings: the picker row is as tall as the "not installed" row before it.
+            open_page(&mut rig, "Settings");
+            rig.frames(60);
+            let troubleshooting_empty = rect(&rig, Role::Label, "Troubleshooting").top();
+            rig.harness.state_mut().ngenuity_path = ngenuity_fixture();
+            open_page(&mut rig, "Equalizer");
+            open_page(&mut rig, "Settings");
+            rig.frames(60);
+            let troubleshooting = rect(&rig, Role::Label, "Troubleshooting").top();
+            assert!((troubleshooting - troubleshooting_empty).abs() < 0.5, "{tag}");
+
+            let card_right = (size[0] - 36.0 - 16.0) * 0.5 + 18.0;
+            let card_top = rect(&rig, Role::Label, "App").top();
+            let mut seen: Vec<(String, Rect)> = Vec::new();
+            for role in [Role::Button, Role::CheckBox, Role::Label, Role::ComboBox] {
+                for node in rig.harness.query_all_by_role(role) {
+                    let name = node.label().or(node.value()).unwrap_or_default();
+                    let r = to_rect(node.raw_bounds());
+                    if r.left() >= card_right || r.top() < card_top {
+                        continue;
+                    }
+                    assert!(
+                        r.right() <= card_right && r.bottom() <= size[1] - 18.0,
+                        "{tag}: {name} leaves the card: {r:?}"
+                    );
+                    seen.push((name, r.shrink(1.0)));
+                }
+            }
+            let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+            for expected in ["NGENUITY preset", "Import from NGENUITY", "Open log file", "Release notes"] {
+                assert!(names.contains(&expected), "{tag}: {expected} missing in {names:?}");
+            }
+            for (i, (a, ra)) in seen.iter().enumerate() {
+                for (b, rb) in &seen[i + 1..] {
+                    assert!(!ra.intersects(*rb), "{tag}: {a} {ra:?} overlaps {b} {rb:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_1_1_0_config_still_on_harman_reference_shows_balanced_without_unsaved_changes() {
+    let mut state = daemon_state();
+    state.config =
+        Config::from_toml_str(include_str!("../testdata/config-1.1.0-customized.toml")).unwrap();
+    let rig = Rig::new(DEFAULT_SIZE, state);
+    assert_eq!(rig.config().preset_name, "Balanced");
+    assert_eq!(
+        rig.harness
+            .get_by_role_and_label(Role::Button, "Balanced")
+            .toggled(),
+        Some(Toggled::True)
+    );
+    for edited in ["Save", "Discard"] {
+        assert!(rig.harness.query_by_label(edited).is_none(), "{edited} is offered");
+    }
+}
